@@ -1,0 +1,153 @@
+// 简律 (Jian) 试金石示例：期货订单全生命周期 + 纯函数风控测算 + 显式副作用注入
+
+effect Clock {
+    fn now_ns() -> Int;
+}
+
+effect BrokerIo {
+    fn send_order(symbol: Str, qty: Qty) -> Bool;
+}
+
+// 纯函数：uses [] 保证编译期禁止碰时钟、IO 或任何外部状态
+fn calc_notional(px: Price, qty: Qty) -> Price
+    uses []
+    requires px > 0
+    requires qty > 0
+    ensures result > 0
+{
+    return px * qty;
+}
+
+// 精化值域类型：fee_bps 必须落在 0..=1000 bps (0% ~ 10%)
+fn calc_fee(notional: Price, fee_bps: Bps<0..=1000>) -> Price
+    uses []
+    requires notional >= 0
+    ensures result >= 0
+{
+    return notional * fee_bps;
+}
+
+fn net_cost(px: Price, qty: Qty) -> Price
+    uses []
+    requires px > 0
+    requires qty > 0
+{
+    let notional: Price = calc_notional(px, qty);
+    let fee: Price = calc_fee(notional, 5);
+    return notional + fee;
+}
+
+// 副作用显式声明：只有声明了 uses [Clock, BrokerIo] 才能读时间与发单
+fn submit_checked(symbol: Str, px: Price, qty: Qty, max_notional: Price) -> Bool
+    uses [Clock, BrokerIo]
+    requires px > 0
+    requires qty > 0
+{
+    let ts: Int = Clock.now_ns();
+    if ts <= 0 {
+        return false;
+    }
+    let notional: Price = calc_notional(px, qty);
+    if notional > max_notional {
+        return false;
+    }
+    return BrokerIo.send_order(symbol, qty);
+}
+
+// 一等公民 Typestate 状态机：每个状态只挂自己合法的字段，所有非终态必须穷尽处理所有事件
+state machine FuturesOrder {
+    initial state PendingNew {
+        intent_seq: Int,
+        qty: Qty,
+    }
+    state Accepted {
+        order_sys_id: Str,
+        leaves_qty: Qty,
+    }
+    state PendingCancel {
+        order_sys_id: Str,
+        leaves_qty: Qty,
+    }
+    terminal state Filled {
+        order_sys_id: Str,
+        filled_qty: Qty,
+    }
+    terminal state Canceled {
+        reason: Str,
+    }
+    terminal state Rejected {
+        error_code: Int,
+    }
+
+    event BrokerAck {
+        order_sys_id: Str,
+    }
+    event Fill {
+        fill_qty: Qty,
+    }
+    event RequestCancel {}
+    event CancelAck {
+        reason: Str,
+    }
+    event CancelRejected {
+        reason_code: Int,
+    }
+    event BrokerReject {
+        error_code: Int,
+    }
+
+    // PendingNew 转移
+    on PendingNew + BrokerAck -> Accepted {
+        order_sys_id: event.order_sys_id,
+        leaves_qty: state.qty,
+    }
+    on PendingNew + BrokerReject -> Rejected {
+        error_code: event.error_code,
+    }
+    on PendingNew + CancelAck -> Canceled {
+        reason: event.reason,
+    }
+    deny PendingNew + Fill;
+    deny PendingNew + RequestCancel;
+    deny PendingNew + CancelRejected;
+
+    // Accepted 转移（部分成交留 Accepted，全部成交进 Filled）
+    on Accepted + Fill when event.fill_qty >= state.leaves_qty -> Filled {
+        order_sys_id: state.order_sys_id,
+        filled_qty: state.leaves_qty,
+    }
+    on Accepted + Fill when event.fill_qty < state.leaves_qty -> Accepted {
+        order_sys_id: state.order_sys_id,
+        leaves_qty: state.leaves_qty - event.fill_qty,
+    }
+    on Accepted + RequestCancel -> PendingCancel {
+        order_sys_id: state.order_sys_id,
+        leaves_qty: state.leaves_qty,
+    }
+    on Accepted + CancelAck -> Canceled {
+        reason: event.reason,
+    }
+    deny Accepted + BrokerAck;
+    deny Accepted + CancelRejected;
+    deny Accepted + BrokerReject;
+
+    // PendingCancel 转移（撤单被拒必须回退 Accepted！）
+    on PendingCancel + CancelAck -> Canceled {
+        reason: event.reason,
+    }
+    on PendingCancel + CancelRejected -> Accepted {
+        order_sys_id: state.order_sys_id,
+        leaves_qty: state.leaves_qty,
+    }
+    on PendingCancel + Fill when event.fill_qty >= state.leaves_qty -> Filled {
+        order_sys_id: state.order_sys_id,
+        filled_qty: state.leaves_qty,
+    }
+    on PendingCancel + Fill when event.fill_qty < state.leaves_qty -> PendingCancel {
+        order_sys_id: state.order_sys_id,
+        leaves_qty: state.leaves_qty - event.fill_qty,
+    }
+    deny PendingCancel + BrokerAck;
+    deny PendingCancel + RequestCancel;
+    deny PendingCancel + BrokerReject;
+}

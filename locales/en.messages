@@ -1,0 +1,108 @@
+# Jian Compiler English Diagnostic Catalog (en)
+# Format: KEY = template string (supports {name} placeholders and \n newlines)
+
+ui.severity.error = error
+ui.severity.warning = warning
+ui.expected_found =  (expected: {expected}, found: {found})
+ui.fix_hint = hint: {hint}
+ui.check_ok = OK: {file} passed all Jian static checks.
+ui.compiled = Compiled {file} -> {out}
+ui.usage = Jian (简律) v0.1.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian>\n  jian compile [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian> [-o <out.rs>]\n  jian run [--lang zh|en] [--locale-file <catalog>] <file.jian>
+
+# Lexical diagnostics
+E_LEX_ESCAPE.msg = unsupported escape sequence '\{ch}'
+E_LEX_UNTERMINATED_STR.msg = unterminated string literal
+E_LEX_INT_OVERFLOW.msg = integer literal '{raw}' overflows i64
+E_LEX_UNEXPECTED_CHAR.msg = unexpected character '{ch}'
+
+# Parser diagnostics
+E_PARSE_EXPECTED.msg = expected {expected}
+E_PARSE_EXPECTED_IDENT.msg = expected identifier for {role}
+E_PARSE_TOP_LEVEL.msg = expected top-level `effect`, `fn`, or `state machine` declaration
+E_PARSE_EXPECTED_INT.msg = expected integer bound
+E_PARSE_UNKNOWN_TYPE.msg = unknown type '{ty}'
+E_PARSE_MISSING_USES.msg = function '{name}' must explicitly declare `uses [...]` (use `uses []` for pure functions)
+E_PARSE_MISSING_USES.hint = add `uses []` for pure functions or `uses [EffectName]` for effectful functions
+E_PARSE_SM_ITEM.msg = expected `state`, `initial state`, `terminal state`, `event`, `on`, or `deny`
+E_PARSE_EXPR.msg = expected expression
+
+# Type, range & contract diagnostics
+E_INVALID_RANGE.msg = invalid Bps range `{min}..={max}` (min > max)
+E_INVALID_RANGE.hint = ensure lower bound is <= upper bound
+E_DUP_EFFECT.msg = duplicate effect declaration '{name}'
+E_DUP_EFFECT_METHOD.msg = duplicate method '{method}' in effect '{effect}'
+E_DUP_FN.msg = duplicate function declaration '{name}'
+E_DUP_SM.msg = duplicate state machine declaration '{name}'
+E_DUP_PARAM.msg = duplicate parameter '{param}' in function '{fn_name}'
+E_UNKNOWN_EFFECT.uses.msg = unknown effect '{effect}' in `uses [...]` of '{fn_name}'
+E_UNKNOWN_EFFECT.uses.hint = declare `effect {effect} { ... }` before using it
+E_UNKNOWN_EFFECT.call.msg = undefined effect '{effect}'
+E_UNKNOWN_EFFECT_METHOD.msg = effect '{effect}' has no method '{method}'
+E_CONTRACT_TYPE.requires.msg = contract `requires` expression must evaluate to Bool
+E_CONTRACT_TYPE.ensures.msg = contract `ensures` expression must evaluate to Bool
+E_CONTRACT_UNSAT.requires.msg = `requires false` is statically unsatisfiable
+E_CONTRACT_UNSAT.ensures.msg = `ensures false` is statically unsatisfiable
+E_MISSING_RETURN.msg = function '{fn_name}' does not return on all control-flow paths
+E_MISSING_RETURN.hint = add a `return` statement returning {ret_ty}
+E_RANGE_VIOLATION.lit.msg = literal {val} is outside refinement range `Bps<{min}..={max}>`
+E_RANGE_VIOLATION.lit.hint = provide a value between {min} and {max} inclusive
+E_RANGE_VIOLATION.subrange.msg = `Bps<{fmin}..={fmax}>` is not contained within `Bps<{min}..={max}>`
+E_RANGE_VIOLATION.subrange.hint = narrow source range or widen target to `Bps<{wmin}..={wmax}>`
+E_TYPE_MISMATCH.assign.msg = type mismatch in '{context}': expected {expected}, found {found}
+E_TYPE_MISMATCH.if_cond.msg = `if` condition must be Bool
+E_TYPE_MISMATCH.neg.msg = cannot negate value of type {ty}
+E_TYPE_MISMATCH.not.msg = logical `!` requires Bool, found {ty}
+E_TYPE_MISMATCH.add_sub.msg = unit mismatch: cannot apply `{op}` to {lty} and {rty}
+E_TYPE_MISMATCH.add_sub.hint = Price, Qty, and Int are distinct units and cannot be added/subtracted directly
+E_TYPE_MISMATCH.mul.msg = unit mismatch: cannot multiply {lty} by {rty}
+E_TYPE_MISMATCH.div.msg = unit mismatch: cannot divide {lty} by {rty}
+E_TYPE_MISMATCH.cmp.msg = cannot compare {lty} with {rty}
+E_TYPE_MISMATCH.logic.msg = logical `{op}` requires Bool operands, found {lty} and {rty}
+E_TYPE_MISMATCH.guard.msg = `when` guard expression must evaluate to Bool
+E_DIV_BY_ZERO.msg = compile-time division by zero
+E_DIV_BY_ZERO.hint = divisor must be non-zero
+E_UNKNOWN_IDENT.msg = undefined variable '{name}'
+E_UNKNOWN_FN.msg = undefined function '{name}'
+E_UNKNOWN_FIELD_BASE.msg = unsupported field access '{base}.{field}'
+E_ARG_COUNT.fn.msg = function '{callee}' expects {expected} argument(s), got {found}
+E_ARG_COUNT.effect.msg = effect method '{effect}.{method}' expects {expected} argument(s), got {found}
+E_EFFECT_VIOLATION.transitive.msg = function '{context}' cannot call '{callee}' without declaring effect '{effect}' in `uses [...]`
+E_EFFECT_VIOLATION.transitive.hint = add `{effect}` to `{context}`'s `uses [...]` list, or keep `{context}` pure by removing the call
+E_EFFECT_VIOLATION.direct.msg = effect violation: '{context}' invokes `{effect}.{method}` but does not declare `{effect}` in `uses [...]`
+E_EFFECT_VIOLATION.direct.hint = add `{effect}` to `{context}`'s `uses [...]` clause, or remove the side-effect call
+
+# State machine diagnostics
+E_SM_SCOPE.state.msg = `state.<field>` is only valid inside a state machine transition
+E_SM_SCOPE.event.msg = `event.<field>` is only valid inside a state machine transition
+E_SM_UNKNOWN_FIELD.state.msg = typestate violation: state '{state}' has no field '{field}'
+E_SM_UNKNOWN_FIELD.state.hint = only fields declared on state '{state}' are accessible in this transition
+E_SM_UNKNOWN_FIELD.event.msg = event '{event}' has no field '{field}'
+E_SM_INVALID_STATE_FLAGS.msg = state '{state}' cannot be both `initial` and `terminal`
+E_SM_DUP_FIELD.state.msg = duplicate field '{field}' in state '{state}'
+E_SM_DUP_FIELD.event.msg = duplicate field '{field}' in event '{event}'
+E_SM_DUP_FIELD.init.msg = field '{field}' initialized more than once for target state '{state}'
+E_SM_DUP_STATE.msg = duplicate state '{state}' in state machine '{sm}'
+E_SM_DUP_EVENT.msg = duplicate event '{event}' in state machine '{sm}'
+E_SM_INITIAL_STATE.msg = state machine '{sm}' must declare exactly 1 `initial state` (found {count})
+E_SM_INITIAL_STATE.hint = mark exactly one state with `initial state <Name> { ... }`
+E_SM_UNKNOWN_STATE.from.msg = unknown source state '{state}' in '{sm}'
+E_SM_UNKNOWN_STATE.to.msg = unknown target state '{state}' in '{sm}'
+E_SM_UNKNOWN_STATE.deny.msg = unknown source state '{state}' in `deny`
+E_SM_TERMINAL_TRANSITION.on.msg = terminal state '{state}' cannot have outgoing transitions
+E_SM_TERMINAL_TRANSITION.deny.msg = terminal state '{state}' automatically rejects all events; remove redundant `deny`
+E_SM_UNKNOWN_EVENT.on.msg = unknown event '{event}' in '{sm}'
+E_SM_UNKNOWN_EVENT.deny.msg = unknown event '{event}' in `deny`
+E_SM_DUPLICATE_TRANSITION.on.msg = duplicate or conflicting transition for `{from} + {event}` in '{sm}'
+E_SM_DUPLICATE_TRANSITION.deny.msg = conflicting or duplicate `deny {from} + {event}`
+E_SM_EXTRA_FIELD.msg = target state '{state}' has no field '{field}'
+E_SM_MISSING_FIELD.msg = transition `{from} + {event} -> {to}` is missing required field '{field}'
+E_SM_MISSING_FIELD.hint = initialize `{field}: <expr>` inside `{to} { ... }`
+E_SM_NON_EXHAUSTIVE.msg = state '{state}' in '{sm}' does not handle event '{event}'
+E_SM_NON_EXHAUSTIVE.hint = add `on {state} + {event} -> <TargetState> { ... }` or explicitly `deny {state} + {event};`
+W_SM_UNREACHABLE_STATE.msg = state '{state}' in '{sm}' is unreachable from initial state '{initial}'
+
+# Entry & runtime diagnostics
+E_NO_MAIN.msg = cannot run program without `fn main() -> Int uses [...]`
+E_NO_MAIN.hint = define `fn main() -> Int uses [Console] { ... return 0; }`
+E_INVALID_MAIN.msg = `main` must have signature `fn main() -> Int uses [...]`
+E_UNSUPPORTED_MAIN_EFFECT.msg = `jian run` currently only auto-wires built-in `Console` effect for `main` (found `{effect}`)

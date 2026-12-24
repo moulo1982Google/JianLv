@@ -1,0 +1,244 @@
+use jian::diag::diagnostics_to_json;
+use std::fs;
+use std::process::Command;
+
+#[test]
+fn bad_case_effect_leak_is_rejected_with_json_diagnostic() {
+    let src = include_str!("../examples/bad_cases/effect_leak.jian");
+    let out = jian::check_source("effect_leak.jian", src);
+    assert!(out.has_errors());
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_EFFECT_VIOLATION"),
+        "expected E_EFFECT_VIOLATION, got: {:?}",
+        out.diagnostics
+    );
+    let json = diagnostics_to_json(&out.diagnostics);
+    assert!(json.contains("\"ok\":false"));
+    assert!(json.contains("E_EFFECT_VIOLATION"));
+    assert!(json.contains("fix_hint"));
+}
+
+#[test]
+fn bad_case_typestate_catches_illegal_field_and_missing_event() {
+    let src = include_str!("../examples/bad_cases/typestate_bug.jian");
+    let out = jian::check_source("typestate_bug.jian", src);
+    assert!(out.has_errors());
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_SM_UNKNOWN_FIELD"),
+        "expected E_SM_UNKNOWN_FIELD, got: {:?}",
+        out.diagnostics
+    );
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_SM_NON_EXHAUSTIVE"),
+        "expected E_SM_NON_EXHAUSTIVE, got: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn bad_case_unit_mismatch_and_bps_range_violation() {
+    let src = include_str!("../examples/bad_cases/unit_and_range.jian");
+    let out = jian::check_source("unit_and_range.jian", src);
+    assert!(out.has_errors());
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_TYPE_MISMATCH"),
+        "expected E_TYPE_MISMATCH, got: {:?}",
+        out.diagnostics
+    );
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_RANGE_VIOLATION"),
+        "expected E_RANGE_VIOLATION, got: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn transitive_effect_violation_is_caught() {
+    let src = r#"
+effect BrokerIo {
+    fn ping() -> Bool;
+}
+fn helper() -> Bool uses [BrokerIo] {
+    return BrokerIo.ping();
+}
+fn caller() -> Bool uses [] {
+    return helper();
+}
+"#;
+    let out = jian::check_source("transitive.jian", src);
+    assert!(out.has_errors());
+    assert!(out.diagnostics.iter().any(|d| d.code == "E_EFFECT_VIOLATION"));
+}
+
+#[test]
+fn compile_futures_order_to_rust_and_execute_with_real_rustc() {
+    let src = include_str!("../examples/futures_order.jian");
+    let (rust_code, warnings) =
+        jian::compile_to_rust("futures_order.jian", src).expect("futures_order.jian must compile");
+    assert!(warnings.is_empty(), "expected zero warnings, got: {warnings:?}");
+
+    let driver = r#"
+struct FakeClock(i64);
+impl Clock for FakeClock {
+    fn now_ns(&self) -> i64 { self.0 }
+}
+
+struct FakeBroker;
+impl BrokerIo for FakeBroker {
+    fn send_order(&self, symbol: String, qty: Qty) -> bool {
+        symbol == "rb2705" && qty.raw() > 0
+    }
+}
+
+fn main() {
+    // 1. Pure unit & refinement math
+    let px = Price::new(3000);
+    let qty = Qty::new(10);
+    assert_eq!(calc_notional(px, qty), Price::new(30000));
+    assert_eq!(calc_fee(Price::new(30000), Bps::new_checked(5, 0, 1000).unwrap()), Price::new(15));
+    assert_eq!(net_cost(px, qty), Price::new(30015));
+
+    // 2. Effectful capability-injected submission
+    let clk = FakeClock(1_798_000_000);
+    let brk = FakeBroker;
+    assert!(submit_checked(&clk, &brk, "rb2705".to_string(), px, qty, Price::new(50000)));
+    assert!(!submit_checked(&clk, &brk, "rb2705".to_string(), px, qty, Price::new(10000)));
+
+    // 3. Typestate FuturesOrder full lifecycle (including CancelRejected rollback!)
+    let s0 = FuturesOrderState::PendingNew { intent_seq: 1, qty: Qty::new(5) };
+    assert!(!s0.is_terminal());
+
+    // Denied event on PendingNew
+    let denied = s0.clone().step(FuturesOrderEvent::RequestCancel {});
+    assert_eq!(denied, Err(FuturesOrderError::Denied { state: "PendingNew", event: "RequestCancel" }));
+
+    // BrokerAck -> Accepted
+    let s1 = s0.step(FuturesOrderEvent::BrokerAck { order_sys_id: "  225880".to_string() }).unwrap();
+    assert_eq!(s1, FuturesOrderState::Accepted { order_sys_id: "  225880".to_string(), leaves_qty: Qty::new(5) });
+
+    // RequestCancel -> PendingCancel -> CancelRejected -> back to Accepted!
+    let s2 = s1.step(FuturesOrderEvent::RequestCancel {}).unwrap();
+    let s3 = s2.step(FuturesOrderEvent::CancelRejected { reason_code: 26 }).unwrap();
+    assert_eq!(s3, FuturesOrderState::Accepted { order_sys_id: "  225880".to_string(), leaves_qty: Qty::new(5) });
+
+    // Partial Fill (2 lots) -> stays Accepted with 3 leaves
+    let s4 = s3.step(FuturesOrderEvent::Fill { fill_qty: Qty::new(2) }).unwrap();
+    assert_eq!(s4, FuturesOrderState::Accepted { order_sys_id: "  225880".to_string(), leaves_qty: Qty::new(3) });
+
+    // Remaining Fill (3 lots) -> Filled (terminal)
+    let s5 = s4.step(FuturesOrderEvent::Fill { fill_qty: Qty::new(3) }).unwrap();
+    assert_eq!(s5, FuturesOrderState::Filled { order_sys_id: "  225880".to_string(), filled_qty: Qty::new(3) });
+    assert!(s5.is_terminal());
+
+    // Terminal rejects all subsequent events
+    let after_done = s5.step(FuturesOrderEvent::CancelAck { reason: "late".to_string() });
+    assert_eq!(after_done, Err(FuturesOrderError::TerminalState { state: "Filled" }));
+}
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("jian_e2e_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let rs_path = tmp_dir.join("futures_order_gen.rs");
+    let exe_path = tmp_dir.join(if cfg!(windows) {
+        "futures_order_gen.exe"
+    } else {
+        "futures_order_gen"
+    });
+
+    fs::write(&rs_path, format!("{rust_code}\n{driver}")).unwrap();
+
+    let compile = Command::new("rustc")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("failed to invoke rustc");
+    assert!(
+        compile.status.success(),
+        "generated Rust failed to compile!\nstderr:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&exe_path)
+        .output()
+        .expect("failed to execute compiled jian binary");
+    assert!(
+        run.status.success(),
+        "compiled jian binary panicked!\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hello_world_runs_and_prints_output() {
+    let src = include_str!("../examples/hello.jian");
+    let (rust_code, warnings) =
+        jian::compile_to_rust_bin("hello.jian", src).expect("hello.jian must compile");
+    assert!(warnings.is_empty());
+
+    let tmp_dir = std::env::temp_dir().join(format!("jian_hello_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let rs_path = tmp_dir.join("hello.rs");
+    let exe_path = tmp_dir.join(if cfg!(windows) { "hello.exe" } else { "hello" });
+    fs::write(&rs_path, rust_code).unwrap();
+
+    let compile = Command::new("rustc")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("rustc");
+    assert!(
+        compile.status.success(),
+        "hello.rs failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&exe_path).output().expect("run hello");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("Hello, World from Jian"),
+        "unexpected stdout: {stdout}"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn i18n_catalog_switches_zh_en_and_external_file_without_recompiling() {
+    use jian::i18n::{Locale, MessageCatalog};
+
+    let src = include_str!("../examples/bad_cases/effect_leak.jian");
+    let out = jian::check_source("effect_leak.jian", src);
+    assert_eq!(out.diagnostics.len(), 1);
+    let diag = &out.diagnostics[0];
+
+    let zh = MessageCatalog::builtin(Locale::Zh);
+    let en = MessageCatalog::builtin(Locale::En);
+    let zh_text = diag.format_text(&zh);
+    let en_text = diag.format_text(&en);
+    assert!(zh_text.contains("副作用越权"), "expected zh text, got: {zh_text}");
+    assert!(en_text.contains("effect violation"), "expected en text, got: {en_text}");
+    assert!(!zh_text.contains("<missing-i18n-key"));
+    assert!(!en_text.contains("<missing-i18n-key"));
+
+    let tmp_path = std::env::temp_dir().join(format!("jian_custom_locale_{}.messages", std::process::id()));
+    fs::write(
+        &tmp_path,
+        "E_EFFECT_VIOLATION.direct.msg = [自定义语言] {context} 偷用了 {effect}.{method}\n",
+    )
+    .unwrap();
+    let custom = MessageCatalog::from_file(&tmp_path, Locale::Zh).unwrap();
+    let custom_text = diag.format_text(&custom);
+    assert!(
+        custom_text.contains("[自定义语言] hot_path_signal 偷用了 Clock.now_ns"),
+        "expected custom override, got: {custom_text}"
+    );
+    let _ = fs::remove_file(&tmp_path);
+}

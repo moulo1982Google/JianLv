@@ -1,0 +1,29 @@
+// 反例 2：Typestate 非法字段访问 + 漏处理 CancelRejected -> E_SM_UNKNOWN_FIELD + E_SM_NON_EXHAUSTIVE
+state machine BrokenOrder {
+    initial state PendingNew {
+        qty: Qty,
+    }
+    state PendingCancel {
+        order_sys_id: Str,
+    }
+    terminal state Canceled {
+        order_sys_id: Str,
+    }
+
+    event RequestCancel {}
+    event CancelAck {}
+    event CancelRejected {}
+
+    // 错误 1：PendingNew 根本没有 order_sys_id 字段
+    on PendingNew + RequestCancel -> PendingCancel {
+        order_sys_id: state.order_sys_id,
+    }
+    deny PendingNew + CancelAck;
+    deny PendingNew + CancelRejected;
+
+    on PendingCancel + CancelAck -> Canceled {
+        order_sys_id: state.order_sys_id,
+    }
+    deny PendingCancel + RequestCancel;
+    // 错误 2：刻意漏掉 PendingCancel + CancelRejected，触发穷尽性报错
+}

@@ -1,0 +1,108 @@
+# 简律 (Jian) 编译器中文诊断配置表 (zh)
+# 语法：KEY = 模板文本（支持 {name} 占位符与 \n 换行）
+
+ui.severity.error = 错误
+ui.severity.warning = 警告
+ui.expected_found = （期望：{expected}，实际：{found}）
+ui.fix_hint = 修复建议：{hint}
+ui.check_ok = 通过：{file} 已完成全部静态检查。
+ui.compiled = 已编译：{file} -> {out}
+ui.usage = 简律 (Jian) v0.1.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian>\n  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian> [-o <输出.rs>]\n  jian run [--lang zh|en] [--locale-file <配置表>] <文件.jian>
+
+# 词法诊断
+E_LEX_ESCAPE.msg = 不支持的转义字符 '\{ch}'
+E_LEX_UNTERMINATED_STR.msg = 字符串字面量未闭合
+E_LEX_INT_OVERFLOW.msg = 整数字面量 '{raw}' 超出 i64 范围
+E_LEX_UNEXPECTED_CHAR.msg = 非法字符 '{ch}'
+
+# 语法诊断
+E_PARSE_EXPECTED.msg = 语法错误：此处应为 {expected}
+E_PARSE_EXPECTED_IDENT.msg = 语法错误：此处应为标识符（{role}）
+E_PARSE_TOP_LEVEL.msg = 顶层仅允许声明 `effect`、`fn` 或 `state machine`
+E_PARSE_EXPECTED_INT.msg = 此处应为整数边界值
+E_PARSE_UNKNOWN_TYPE.msg = 未知类型 '{ty}'
+E_PARSE_MISSING_USES.msg = 函数 '{name}' 必须显式声明副作用 `uses [...]`（纯函数请写 `uses []`）
+E_PARSE_MISSING_USES.hint = 纯函数请补充 `uses []`，带副作用的函数请写 `uses [EffectName]`
+E_PARSE_SM_ITEM.msg = 状态机内仅允许声明 `state`、`initial state`、`terminal state`、`event`、`on` 或 `deny`
+E_PARSE_EXPR.msg = 此处应为表达式
+
+# 类型、区间与契约诊断
+E_INVALID_RANGE.msg = 非法 Bps 区间 `{min}..={max}`（下界不能大于上界）
+E_INVALID_RANGE.hint = 请确保区间满足 min <= max
+E_DUP_EFFECT.msg = 重复声明副作用 '{name}'
+E_DUP_EFFECT_METHOD.msg = 副作用 '{effect}' 中重复声明方法 '{method}'
+E_DUP_FN.msg = 重复声明函数 '{name}'
+E_DUP_SM.msg = 重复声明状态机 '{name}'
+E_DUP_PARAM.msg = 函数 '{fn_name}' 存在重复参数 '{param}'
+E_UNKNOWN_EFFECT.uses.msg = 函数 '{fn_name}' 的 `uses [...]` 引用了未声明的副作用 '{effect}'
+E_UNKNOWN_EFFECT.uses.hint = 请先声明 `effect {effect} { ... }` 再使用
+E_UNKNOWN_EFFECT.call.msg = 未定义的副作用 '{effect}'
+E_UNKNOWN_EFFECT_METHOD.msg = 副作用 '{effect}' 不包含方法 '{method}'
+E_CONTRACT_TYPE.requires.msg = 前置契约 `requires` 表达式必须返回 Bool 类型
+E_CONTRACT_TYPE.ensures.msg = 后置契约 `ensures` 表达式必须返回 Bool 类型
+E_CONTRACT_UNSAT.requires.msg = `requires false` 恒为假，编译期判定永不可满足
+E_CONTRACT_UNSAT.ensures.msg = `ensures false` 恒为假，编译期判定永不可满足
+E_MISSING_RETURN.msg = 函数 '{fn_name}' 并非所有执行路径都有 `return` 返回值
+E_MISSING_RETURN.hint = 请补齐返回 {ret_ty} 类型的 `return` 语句
+E_RANGE_VIOLATION.lit.msg = 值域越界：字面量 {val} 超出精化类型 `Bps<{min}..={max}>` 允许范围
+E_RANGE_VIOLATION.lit.hint = 请传入 [{min}, {max}] 闭区间内的整数
+E_RANGE_VIOLATION.subrange.msg = 区间不兼容：`Bps<{fmin}..={fmax}>` 未被包含在目标 `Bps<{min}..={max}>` 内
+E_RANGE_VIOLATION.subrange.hint = 请收窄来源区间或将目标放宽至 `Bps<{wmin}..={wmax}>`
+E_TYPE_MISMATCH.assign.msg = 类型不匹配（位于 '{context}'）：期望 {expected}，实际为 {found}
+E_TYPE_MISMATCH.if_cond.msg = `if` 条件表达式必须为 Bool 类型
+E_TYPE_MISMATCH.neg.msg = 不能对 {ty} 类型取负
+E_TYPE_MISMATCH.not.msg = 逻辑非 `!` 需要 Bool 类型，实际为 {ty}
+E_TYPE_MISMATCH.add_sub.msg = 量纲不匹配：不能对 {lty} 和 {rty} 直接执行 `{op}` 运算
+E_TYPE_MISMATCH.add_sub.hint = Price、Qty、Int 属于不同量纲，禁止直接加减混算
+E_TYPE_MISMATCH.mul.msg = 量纲不匹配：不能将 {lty} 与 {rty} 相乘
+E_TYPE_MISMATCH.div.msg = 量纲不匹配：不能将 {lty} 除以 {rty}
+E_TYPE_MISMATCH.cmp.msg = 不能将 {lty} 与 {rty} 直接比较
+E_TYPE_MISMATCH.logic.msg = 逻辑运算符 `{op}` 两侧必须为 Bool，实际为 {lty} 与 {rty}
+E_TYPE_MISMATCH.guard.msg = `when` 守卫条件表达式必须返回 Bool 类型
+E_DIV_BY_ZERO.msg = 编译期拦截除零错误
+E_DIV_BY_ZERO.hint = 除数必须为非零值
+E_UNKNOWN_IDENT.msg = 未定义的变量 '{name}'
+E_UNKNOWN_FN.msg = 未定义的函数 '{name}'
+E_UNKNOWN_FIELD_BASE.msg = 不支持的字段访问 '{base}.{field}'
+E_ARG_COUNT.fn.msg = 函数 '{callee}' 需要 {expected} 个参数，实际传入 {found} 个
+E_ARG_COUNT.effect.msg = 副作用方法 '{effect}.{method}' 需要 {expected} 个参数，实际传入 {found} 个
+E_EFFECT_VIOLATION.transitive.msg = 副作用越权：'{context}' 调用了带副作用的函数 '{callee}'，却未在 `uses [...]` 中声明 '{effect}'
+E_EFFECT_VIOLATION.transitive.hint = 请在 '{context}' 的 `uses [...]` 中加入 `{effect}`，或移除该调用以保持纯函数
+E_EFFECT_VIOLATION.direct.msg = 副作用越权：'{context}' 调用了 `{effect}.{method}`，却未在 `uses [...]` 中声明 `{effect}`
+E_EFFECT_VIOLATION.direct.hint = 请在 '{context}' 的 `uses [...]` 中加入 `{effect}`，或移除该副作用调用
+
+# 状态机诊断
+E_SM_SCOPE.state.msg = `state.<字段>` 仅允许在状态机转移规则内使用
+E_SM_SCOPE.event.msg = `event.<字段>` 仅允许在状态机转移规则内使用
+E_SM_UNKNOWN_FIELD.state.msg = Typestate 越权访问：状态 '{state}' 并不包含字段 '{field}'
+E_SM_UNKNOWN_FIELD.state.hint = 此转移只能访问状态 '{state}' 自身声明的字段
+E_SM_UNKNOWN_FIELD.event.msg = 事件 '{event}' 并不包含字段 '{field}'
+E_SM_INVALID_STATE_FLAGS.msg = 状态 '{state}' 不能同时标记为 `initial` 和 `terminal`
+E_SM_DUP_FIELD.state.msg = 状态 '{state}' 存在重复字段 '{field}'
+E_SM_DUP_FIELD.event.msg = 事件 '{event}' 存在重复字段 '{field}'
+E_SM_DUP_FIELD.init.msg = 目标状态 '{state}' 的字段 '{field}' 被重复初始化
+E_SM_DUP_STATE.msg = 状态机 '{sm}' 存在重复状态 '{state}'
+E_SM_DUP_EVENT.msg = 状态机 '{sm}' 存在重复事件 '{event}'
+E_SM_INITIAL_STATE.msg = 状态机 '{sm}' 必须且只能声明 1 个初始态 `initial state`（当前 {count} 个）
+E_SM_INITIAL_STATE.hint = 请仅给唯一初始状态标注 `initial state <状态名> { ... }`
+E_SM_UNKNOWN_STATE.from.msg = 状态机 '{sm}' 中未定义源状态 '{state}'
+E_SM_UNKNOWN_STATE.to.msg = 状态机 '{sm}' 中未定义目标状态 '{state}'
+E_SM_UNKNOWN_STATE.deny.msg = `deny` 中引用了未定义源状态 '{state}'
+E_SM_TERMINAL_TRANSITION.on.msg = 终态 '{state}' 禁止配置出边转移
+E_SM_TERMINAL_TRANSITION.deny.msg = 终态 '{state}' 默认拒绝一切事件，无需冗余声明 `deny`
+E_SM_UNKNOWN_EVENT.on.msg = 状态机 '{sm}' 中未定义事件 '{event}'
+E_SM_UNKNOWN_EVENT.deny.msg = `deny` 中引用了未定义事件 '{event}'
+E_SM_DUPLICATE_TRANSITION.on.msg = 状态机 '{sm}' 存在重复或冲突的转移规则 `{from} + {event}`
+E_SM_DUPLICATE_TRANSITION.deny.msg = 重复或冲突的 `deny {from} + {event}`
+E_SM_EXTRA_FIELD.msg = 目标状态 '{state}' 并不包含字段 '{field}'
+E_SM_MISSING_FIELD.msg = 状态转移 `{from} + {event} -> {to}` 漏填了必填字段 '{field}'
+E_SM_MISSING_FIELD.hint = 请在 `{to} { ... }` 中补全 `{field}: <表达式>`
+E_SM_NON_EXHAUSTIVE.msg = 状态机 '{sm}' 的非终态 '{state}' 漏处理了事件 '{event}'
+E_SM_NON_EXHAUSTIVE.hint = 请补充 `on {state} + {event} -> <目标状态> { ... }` 或显式声明 `deny {state} + {event};`
+W_SM_UNREACHABLE_STATE.msg = 状态机 '{sm}' 中的状态 '{state}' 从初始态 '{initial}' 不可达
+
+# 入口与运行期诊断
+E_NO_MAIN.msg = 缺少入口函数，无法运行程序（需要 `fn main() -> Int uses [...]`）
+E_NO_MAIN.hint = 请定义 `fn main() -> Int uses [Console] { ... return 0; }`
+E_INVALID_MAIN.msg = `main` 函数签名必须为 `fn main() -> Int uses [...]`
+E_UNSUPPORTED_MAIN_EFFECT.msg = `jian run` 当前仅自动装配内置 `Console` 副作用（检测到 `{effect}`）

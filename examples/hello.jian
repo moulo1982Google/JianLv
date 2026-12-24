@@ -1,0 +1,7 @@
+// 简律 (Jian) 的 Hello World！
+// 试试把 uses [Console] 改成 uses []，看看编译器怎么拦住纯函数偷打日志
+
+fn main() -> Int uses [Console] {
+    Console.println("Hello, World from Jian (简律)!");
+    return 0;
+}

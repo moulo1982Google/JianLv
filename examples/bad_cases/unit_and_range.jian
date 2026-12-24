@@ -1,0 +1,10 @@
+// 反例 3：量纲混算 (Price + Qty) + Bps 越界字面量 -> E_TYPE_MISMATCH + E_RANGE_VIOLATION
+fn apply_fee(notional: Price, fee_bps: Bps<0..=1000>) -> Price uses [] {
+    return notional * fee_bps;
+}
+
+fn broken_math(px: Price, qty: Qty) -> Price uses [] {
+    let bad_sum: Price = px + qty;
+    let bad_fee: Price = apply_fee(px, 15000);
+    return bad_sum + bad_fee;
+}
