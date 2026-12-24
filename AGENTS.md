@@ -8,7 +8,8 @@
    - 当前版本真实规范见 [`docs/design-0.1.0.md`](./docs/design-0.1.0.md)；
    - 0.1.0 → 1.0.0 九阶段路线图与硬门槛见 [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)；
    - 凡修改语法、类型、错误码或 CLI，必须同步更新 `SKILL.md` 与对应设计文档。
-4. **提交前全量门禁**：
+4. **代码注释与 Git 提交一律使用中文**：本仓新增/修改的代码注释及所有 `git commit` 提交说明均须使用简体中文（Conventional Commits 前缀后跟中文描述，如 `feat: 新增结构体与枚举语法解析`），严禁夹带人设语气。
+5. **提交前全量门禁**：
    ```powershell
    cargo test
    cargo clippy --all-targets -- -D warnings
