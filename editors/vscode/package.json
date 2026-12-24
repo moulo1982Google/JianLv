@@ -25,10 +25,85 @@
     "lsp"
   ],
   "activationEvents": [
-    "onLanguage:jian"
+    "onLanguage:jian",
+    "onDebugInitialConfigurations",
+    "onDebugResolve:jian"
   ],
   "main": "./extension.js",
   "contributes": {
+    "debuggers": [
+      {
+        "type": "jian",
+        "label": "Jian (简律)",
+        "languages": [
+          "jian"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "要运行的 .jian 源文件路径（默认当前打开文件 ${file}）。",
+                "default": "${file}"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "运行时的工作目录。",
+                "default": "${workspaceFolder}"
+              },
+              "lang": {
+                "type": "string",
+                "enum": [
+                  "zh",
+                  "en"
+                ],
+                "description": "覆盖编译器与诊断输出语言（默认沿用 jian.lang 设置）。"
+              },
+              "localeFile": {
+                "type": "string",
+                "description": "可选：外置自定义诊断配置表路径（.messages）。"
+              },
+              "console": {
+                "type": "string",
+                "enum": [
+                  "debugConsole",
+                  "integratedTerminal"
+                ],
+                "default": "debugConsole",
+                "description": "运行输出位置：debugConsole（调试控制台实时流式输出）或 integratedTerminal（集成终端）。"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "jian",
+            "request": "launch",
+            "name": "Jian: 运行当前文件",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "console": "debugConsole"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Jian: 运行当前 .jian 文件",
+            "description": "添加一条简律 (Jian) F5 运行配置",
+            "body": {
+              "type": "jian",
+              "request": "launch",
+              "name": "${1:Jian: 运行当前文件}",
+              "program": "^\"\\${file}\"",
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "console": "debugConsole"
+            }
+          }
+        ]
+      }
+    ],
     "languages": [
       {
         "id": "jian",

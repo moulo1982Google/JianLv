@@ -92,7 +92,7 @@ flowchart LR
 
 - **编译器前端与多语言配置表**：手写词法/语法/类型/效应/Typestate 检查器（`src/{lexer,parser,ast,checker,diag,i18n}.rs`）；源码零自然语言报错硬编码，全量诊断词条外置至 `locales/zh.messages` 与 `locales/en.messages`（支持 `--lang zh|en`、`JIAN_LANG`、`--locale-file` 热替换与 100% Key 一致性单测）。
 - **已落地基础语义**：6 种基础类型（`Int`/`Bool`/`Str`/`Price`/`Qty`/`Bps<min..=max>`）、强制显式 `uses [...]`（内置 `Console`）、一等 `state machine`（跨状态字段隔离、非终态×全事件穷尽、初态可达告警）、可执行契约 `requires`/`ensures` 与安全 Rust 临时引导后端（`#![forbid(unsafe_code)]`，将于 Step 2 退役）。
-- **已提前落地内置 `jian lsp` 与本地 VS Code 插件（V0）**：零依赖 `src/lsp.rs`（标准 stdio JSON-RPC `Content-Length` 帧，支持实时 UTF-16 精准诊断、悬停文档、大纲、跳转定义、`Console.`/自定义 `effect.` 补全）及 `editors/vscode/`（TextMate 高亮、代码片段、一键运行按钮、`jian.lang` 热切换与零依赖离线 VSIX 打包脚本 `editors/vscode/scripts/package-vsix.mjs`，实测已产出内置 `jian.exe` 的 `jian-lang-0.1.0.vsix`）。
+- **已提前落地内置 `jian lsp` 与本地 VS Code 插件（V0）**：零依赖 `src/lsp.rs`（标准 stdio JSON-RPC `Content-Length` 帧，支持实时 UTF-16 精准诊断、悬停文档、大纲、跳转定义、`Console.`/自定义 `effect.` 补全）及 `editors/vscode/`（TextMate 高亮、代码片段、右上角一键运行、**`F5` 启动运行与 `launch.json` (`type: "jian"`) 配置生成**、`jian.lang` 热切换与零依赖离线 VSIX 打包脚本 `editors/vscode/scripts/package-vsix.mjs`，实测已产出内置 `jian.exe` 的 `jian-lang-0.1.0.vsix`）。注：当前 `F5` 仅负责运行与输出流展示，真实源码断点与单步调试规划于 Step 7 (`v0.8.0`)。
 - **工程防跑偏与规范基建**：仓根 `SKILL.md`、`AGENTS.md`、人性化 `README.md`、本地与 GitHub `JianLv.git` 远端同步，以及全仓简体中文代码注释与 Git 提交规范。
 
 ---
@@ -162,7 +162,7 @@ flowchart LR
 - **函数级增量查询与零级联重编**：构建 Salsa 风格按需查询图 + `.jian-cache/proofs.db`（BLAKE3 SMT 证明缓存）；结合 `.jbc` 头部接口签名表，修改函数体不重检调用方、改包内部实现不重编下游包。
 - **编辑器与 AI 闭环全面升级**：
   - 容错解析器改造；
-  - 升级既有 `jian lsp` 与 `editors/vscode` `.vsix`：补齐跨文件跳转、重命名、基于精确 `TextEdit` 的一键 QuickFix、SMT 反例悬浮窗，并新增 **DAP（Debug Adapter Protocol）断点单步调试**（直接观察状态机字段与协程帧）；
+  - 升级既有 `jian lsp` 与 `editors/vscode` `.vsix`：补齐跨文件跳转、重命名、基于精确 `TextEdit` 的一键 QuickFix、SMT 反例悬浮窗，并将 `v0.1.0` 的 `F5` 纯运行启动器平滑升级为**完整 DAP（Debug Adapter Protocol）源码级调试器**（支持源码断点/条件断点、单步步过/步入/跳出、基于 JIT SourceMap 的调用栈回溯、局部变量与冷层 `state machine` 状态字段实时透视、以及挂起中无栈协程帧清单查看）；
   - AI JSON 修复协议 v2：支持 `suggested_edits`、`counterexample` 与证明孔洞 `??`，并接入 CI 门禁自动校验 `locales/*.messages`、`std` 索引卡与 `SKILL.md` 零漂移。
 - **硬门槛**：50 模块 / 15,000 行工程单函数改体增量验证 P95 `< 50ms`；`RepairBench-200` 上 AI 代理 `<= 3` 轮修复证毕率 `>= 95%`。
 

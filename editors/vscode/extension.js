@@ -523,20 +523,257 @@ async function activate(context) {
         await editor.document.save();
       }
       const binary = resolveJianBinary(context);
-      const lang = vscode.workspace.getConfiguration("jian").get("lang") || "zh";
+      const cfg = vscode.workspace.getConfiguration("jian");
+      const lang = cfg.get("lang") || "zh";
+      const localeFile = (cfg.get("localeFile") || "").trim();
       const filePath = editor.document.uri.fsPath;
-      if (!runTerminal || runTerminal.exitStatus !== undefined) {
-        runTerminal = vscode.window.createTerminal("Jian Run");
-      }
-      runTerminal.show(true);
-      const quote = (s) => `"${s.replace(/"/g, '\\"')}"`;
-      const cmd =
-        process.platform === "win32"
-          ? `& ${quote(binary)} run --lang ${lang} ${quote(filePath)}`
-          : `${quote(binary)} run --lang ${lang} ${quote(filePath)}`;
-      runTerminal.sendText(cmd, true);
+      runInIntegratedTerminal(binary, filePath, lang, localeFile);
+    }),
+    vscode.debug.registerDebugConfigurationProvider("jian", {
+      provideDebugConfigurations() {
+        return [
+          {
+            type: "jian",
+            request: "launch",
+            name: "Jian: 运行当前文件",
+            program: "${file}",
+            cwd: "${workspaceFolder}",
+            console: "debugConsole",
+          },
+        ];
+      },
+      async resolveDebugConfiguration(folder, config) {
+        // 未创建 launch.json 直接按 F5 时，自动以当前激活的 .jian 文件填充运行配置
+        if (!config.type && !config.request && !config.name) {
+          const editor = vscode.window.activeTextEditor;
+          if (!editor || editor.document.languageId !== "jian") {
+            vscode.window.showWarningMessage("请先打开一个 .jian 文件后再按 F5 运行。");
+            return undefined;
+          }
+          config.type = "jian";
+          config.name = "Jian: 运行当前文件";
+          config.request = "launch";
+          config.program = editor.document.uri.fsPath;
+          config.cwd = folder ? folder.uri.fsPath : path.dirname(config.program);
+          config.console = "debugConsole";
+        }
+        if (!config.program) {
+          const editor = vscode.window.activeTextEditor;
+          if (editor && editor.document.languageId === "jian") {
+            config.program = editor.document.uri.fsPath;
+          } else {
+            vscode.window.showErrorMessage("launch.json 缺少 program 字段，请指定要运行的 .jian 文件。");
+            return undefined;
+          }
+        }
+        // 运行前自动保存对应未保存的 .jian 缓冲
+        for (const doc of vscode.workspace.textDocuments) {
+          if (doc.uri.fsPath === config.program && doc.isDirty) {
+            await doc.save();
+          }
+        }
+        return config;
+      },
+    }),
+    vscode.debug.registerDebugAdapterDescriptorFactory("jian", {
+      createDebugAdapterDescriptor() {
+        return new vscode.DebugAdapterInlineImplementation(
+          new JianRunDebugAdapter(context, outputChannel)
+        );
+      },
     })
   );
+}
+
+/**
+ * 在 VS Code 集成终端中执行 `jian run`。
+ * @param {string} binary
+ * @param {string} filePath
+ * @param {string} lang
+ * @param {string} localeFile
+ * @param {string} [cwd]
+ */
+function runInIntegratedTerminal(binary, filePath, lang, localeFile, cwd) {
+  if (!runTerminal || runTerminal.exitStatus !== undefined) {
+    runTerminal = vscode.window.createTerminal({ name: "Jian Run", cwd });
+  }
+  runTerminal.show(true);
+  const quote = (s) => `"${s.replace(/"/g, '\\"')}"`;
+  const extra = localeFile ? ` --locale-file ${quote(localeFile)}` : "";
+  const cmd =
+    process.platform === "win32"
+      ? `& ${quote(binary)} run --lang ${lang}${extra} ${quote(filePath)}`
+      : `${quote(binary)} run --lang ${lang}${extra} ${quote(filePath)}`;
+  runTerminal.sendText(cmd, true);
+}
+
+/**
+ * v0.1.0 轻量级内联运行适配器（支持 F5 与 launch.json 配置运行）。
+ * 说明：源码级断点、单步与状态机/协程帧检查规划于路线图 Step 7 (v0.8.0) DAP 正式落地。
+ */
+class JianRunDebugAdapter {
+  /**
+   * @param {vscode.ExtensionContext} context
+   * @param {vscode.OutputChannel} log
+   */
+  constructor(context, log) {
+    this.context = context;
+    this.log = log;
+    this.emitter = new vscode.EventEmitter();
+    this.onDidSendMessage = this.emitter.event;
+    this.seq = 1;
+    this.child = null;
+    this.sawBreakpoints = false;
+  }
+
+  sendResponse(req, body) {
+    this.emitter.fire({
+      seq: this.seq++,
+      type: "response",
+      request_seq: req.seq,
+      success: true,
+      command: req.command,
+      body: body || {},
+    });
+  }
+
+  sendEvent(event, body) {
+    this.emitter.fire({
+      seq: this.seq++,
+      type: "event",
+      event,
+      body: body || {},
+    });
+  }
+
+  output(text, category = "console") {
+    this.sendEvent("output", { category, output: text });
+  }
+
+  handleMessage(msg) {
+    if (msg.type !== "request") {
+      return;
+    }
+    switch (msg.command) {
+      case "initialize": {
+        this.sendResponse(msg, {
+          supportsConfigurationDoneRequest: true,
+          supportsTerminateRequest: true,
+        });
+        this.sendEvent("initialized");
+        break;
+      }
+      case "setBreakpoints": {
+        const bps = (msg.arguments && msg.arguments.breakpoints) || [];
+        if (bps.length > 0) {
+          this.sawBreakpoints = true;
+        }
+        this.sendResponse(msg, {
+          breakpoints: bps.map((bp) => ({
+            verified: false,
+            line: bp.line,
+            message: "v0.1.0 当前为运行模式，真实断点调试规划于路线图 Step 7 (v0.8.0)",
+          })),
+        });
+        break;
+      }
+      case "configurationDone": {
+        this.sendResponse(msg);
+        break;
+      }
+      case "threads": {
+        this.sendResponse(msg, {
+          threads: [{ id: 1, name: "jian-main" }],
+        });
+        break;
+      }
+      case "launch": {
+        this.sendResponse(msg);
+        this.startRun(msg.arguments || {});
+        break;
+      }
+      case "terminate":
+      case "disconnect": {
+        this.killChild();
+        this.sendResponse(msg);
+        this.sendEvent("terminated");
+        break;
+      }
+      default: {
+        this.sendResponse(msg, {});
+        break;
+      }
+    }
+  }
+
+  /** @param {any} args */
+  startRun(args) {
+    const binary = resolveJianBinary(this.context);
+    const cfg = vscode.workspace.getConfiguration("jian");
+    const lang = args.lang || cfg.get("lang") || "zh";
+    const localeFile = (args.localeFile ?? cfg.get("localeFile") ?? "").trim();
+    const program = args.program;
+    const cwd = args.cwd || path.dirname(program);
+    const consoleMode = args.console || "debugConsole";
+
+    if (this.sawBreakpoints) {
+      this.output(
+        "[Jian] 提示：当前 v0.1.0 F5 为运行模式，真实断点单步调试规划于 Step 7 (v0.8.0) DAP。\n",
+        "console"
+      );
+    }
+
+    if (consoleMode === "integratedTerminal") {
+      runInIntegratedTerminal(binary, program, lang, localeFile, cwd);
+      this.sendEvent("exited", { exitCode: 0 });
+      this.sendEvent("terminated");
+      return;
+    }
+
+    const runArgs = ["run", "--lang", lang];
+    if (localeFile) {
+      runArgs.push("--locale-file", localeFile);
+    }
+    runArgs.push(program);
+
+    this.output(`[Jian] 运行: ${path.basename(program)}\n`, "console");
+    this.child = cp.spawn(binary, runArgs, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+
+    this.child.stdout.on("data", (chunk) => {
+      this.output(chunk.toString("utf8"), "stdout");
+    });
+    this.child.stderr.on("data", (chunk) => {
+      this.output(chunk.toString("utf8"), "stderr");
+    });
+    this.child.on("error", (err) => {
+      this.output(`[Jian] 启动失败 (${binary}): ${err.message}\n`, "stderr");
+      this.sendEvent("exited", { exitCode: 1 });
+      this.sendEvent("terminated");
+    });
+    this.child.on("close", (code) => {
+      const exitCode = typeof code === "number" ? code : 1;
+      this.output(`\n[Jian] 程序已退出，退出码: ${exitCode}\n`, "console");
+      this.child = null;
+      this.sendEvent("exited", { exitCode });
+      this.sendEvent("terminated");
+    });
+  }
+
+  killChild() {
+    if (this.child) {
+      try {
+        this.child.kill();
+      } catch {
+        // 忽略已结束子进程
+      }
+      this.child = null;
+    }
+  }
+
+  dispose() {
+    this.killChild();
+    this.emitter.dispose();
+  }
 }
 
 async function deactivate() {
