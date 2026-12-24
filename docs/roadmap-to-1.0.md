@@ -1,6 +1,6 @@
-# 简律 (Jian) `v0.1.0 -> v1.0.0` 工程演进路线图与 `1.0.0` 设计展望
+# 简律 (Jian) `v0.1.0 -> v1.0.0` 工程演进路线图与 `1.0.0` 设计展望（Rev.2）
 
-> **文档定位**：本文档基于 `jian` `v0.1.0` 真实编译器代码库（`src/lexer.rs`、`src/parser.rs`、`src/ast.rs`、`src/checker.rs`、`src/codegen.rs`、`src/diag.rs`）与真实生产级试金石项目 `rust_quant`（`10^8` 定点算术、单线程确定性期货量化交易引擎），制定从 `v0.1.0` 原型迈向 `v1.0.0` 生产就绪的 **8 阶段工程演进路线图**，并给出 `v1.0.0` 语言、编译器与人机协同工程范式的完整设计展望。
+> **文档定位**：本文档基于 `jian` `v0.1.0` 真实编译器代码库（`src/lexer.rs`、`src/parser.rs`、`src/ast.rs`、`src/checker.rs`、`src/codegen.rs`、`src/diag.rs`、`src/i18n.rs`、`locales/*.messages`、`SKILL.md`）与真实生产级试金石项目 `rust_quant`（`10^8` 定点算术、单线程确定性期货量化交易引擎），制定从 `v0.1.0` 原型迈向 `v1.0.0` 生产就绪的 **9 阶段工程演进路线图**，纳入**「冷状态模块 (`state module`) 与同源可热更逻辑脚本 (`hotfix module` + 隔离轻量 GC 字节码 VM) 原生分离」**核心支柱，并给出 `v1.0.0` 语言、编译器与人机协同工程范式的完整设计展望。
 
 ---
 
@@ -8,41 +8,44 @@
 
 ### 1.1 核心演进主线
 
-`jian`（简律）并非另一门追求通用语法表现力的脚本或系统语言，而是一门面向**高可靠状态系统与金融/关键基础设施核心逻辑**的 **AI-First 形式化领域系统语言**。其核心架构假设是：
+`jian`（简律）并非另一门追求通用语法表现力的脚本或系统语言，而是一门面向**7×24 常驻高可靠有状态系统（金融量化引擎、游戏服务器核心、实时风控网关）**的 **AI-First 形式化领域系统语言**。其五大核心架构支柱是：
 
-1. **单一规范语法（Canonical Single-Style Grammar）**：消除同义语法糖与隐式转换，使大语言模型生成与 AST 补丁修复的搜索空间高度收敛。
+1. **单一规范语法 + 防跑偏宪法卡（Canonical Grammar & `SKILL.md`）**：消除同义语法糖与隐式转换，配合外置多语言诊断配置表（`locales/*.messages`）与仓库级 `SKILL.md`/`AGENTS.md`，使 AI 生成与 AST 补丁修复的搜索空间高度收敛。
 2. **能力与副作用显式化（Explicit Capability / Effect Discipline）**：一切外部时钟、存储、网络与内存分配均受控于函数签名中的 `uses [...]`，从根源上保证核心计算与回放的确定性。
 3. **一等公民 Typestate 与可判定形式化契约（Typestate & Decidable SMT Contracts）**：将业务中极易出错的状态迁移（如期货委托撤单被拒回退、部分成交数量守恒）与事前硬风控边界提升至编译期静态可证明层。
-4. **宿主生态零拷贝共生（Zero-Copy Rust Host Symbiosis）**：不重复发明操作系统内核、异步网络栈或硬件驱动，而是与宿主 Rust（如 `rust_quant` 中的 `rtrb`、`tokio`、`ctp-rs`）实现 `#[repr(C)]` / `#[repr(transparent)]` 零开销双向嵌入。
+4. **冷状态与热逻辑原生分离（Cold `state module` + 同源 `hotfix module` VM）**：在语言设计之初即分离“不可热更的冷状态底座（0 GC / 静态编译 / 守恒证明）”与“可毫秒级在线热更的同源逻辑脚本（隔离字节码 VM + Arena/定额步进 GC）”。热更脚本严禁持有持久状态、只读 `StateView` 快照并输出纯值 `Event`/`Command`，彻底终结“改一行策略或活动逻辑就必须停服重启、丢失 K 线或在线热态”的工程痛点。
+5. **宿主生态零拷贝共生（Zero-Copy Rust Host Symbiosis）**：不重复发明操作系统内核、异步网络栈或硬件驱动，而是与宿主 Rust（如 `rust_quant` 中的 `rtrb`、`tokio`、`ctp-rs`）实现 `#[repr(C)]` / `#[repr(transparent)]` 零开销双向嵌入。
 
-### 1.2 八阶段演进总览（`v0.1.0 -> v1.0.0`）
+### 1.2 九阶段演进总览（`v0.1.0 -> v1.0.0`）
 
-从 `v0.1.0` 最小闭环原型到 `v1.0.0` 生产版，共划分为 **8 个严格递进的工程阶段（Step 1 `v0.2.0` 至 Step 8 `v1.0.0`）**。每个阶段均设有明确的准入前提与可量化、可自动执行的硬性准出门槛（Hard Exit Gate），并以逐步接管 `rust_quant` 核心子系统（`quant-core` -> `quant-risk` -> OMS 状态机 -> `quant-strategy` -> `quant-engine` 集成验收）作为真实工程标尺。
+从 `v0.1.0` 最小闭环原型到 `v1.0.0` 生产版，共划分为 **9 个严格递进的工程阶段（Step 1 `v0.2.0` 至 Step 9 `v1.0.0`）**。每个阶段均设有明确的准入前提与可量化、可自动执行的硬性准出门槛（Hard Exit Gate），并以逐步接管 `rust_quant` 核心子系统及在线无停机热更策略作为真实工程标尺。
 
 ```mermaid
 flowchart LR
-    B0["v0.1.0 基线: 单文件原型 / 显式 uses / 基础 Typestate / Rust 源码生成"] --> S1["Step 1 (v0.2.0): ADTs / 10^8 定点量纲 / 模块化与 jian fmt"]
+    B0["v0.1.0 基线: 显式 uses / Typestate / 外置 i18n / SKILL.md / Git"] --> S1["Step 1 (v0.2.0): ADTs / 10^8 定点 / state 与 hotfix 模块边界"]
     S1 --> S2["Step 2 (v0.3.0): 单态化零成本能力 / with 处理器 / 同步核-异步壳"]
-    S2 --> S3["Step 3 (v0.4.0): VIR + SMT 精化与契约静态证明 / 属性测试合成"]
+    S2 --> S3["Step 3 (v0.4.0): VIR + SMT 精化与契约静态证明 / 属性测试"]
     S3 --> S4["Step 4 (v0.5.0): Typestate 守卫完备互斥证明 / 守恒律与组合状态机"]
-    S4 --> S5["Step 5 (v0.6.0): 函数级增量编译器 / LSP / AI 结构化 JSON 自修复"]
-    S5 --> S6["Step 6 (v0.7.0): 零拷贝 Rust 互操作 / no_alloc 热路径 / rust_quant 替换"]
-    S6 --> S7["Step 7 (v0.8.0): Jian-MIR / Cranelift 快编后端 + Rust 生产双后端"]
-    S7 --> S8["Step 8 (v1.0.0): 规范与 JSON ABI 冻结 / 差分模糊自检 / 生产级发布"]
+    S4 --> S5["Step 5 (v0.6.0): 同源 hotfix 字节码 VM / Arena+步进 GC / 安全点热更"]
+    S5 --> S6["Step 6 (v0.7.0): 函数级增量编译器 / LSP / AI JSON 自修复闭环"]
+    S6 --> S7["Step 7 (v0.8.0): 零拷贝 Rust 互操作 / rust_quant 冷核+热脚本替换"]
+    S7 --> S8["Step 8 (v0.9.0): Jian-MIR / 三轨后端 (Rust+Cranelift+VM) / 跨热更回放"]
+    S8 --> S9["Step 9 (v1.0.0): 规范与 ABI 冻结 / 核心自证 / 72h 含热更总验收"]
 ```
 
-### 1.3 路线图里程碑总表（共 8 个 Step）
+### 1.3 路线图里程碑总表（共 9 个 Step）
 
 | 阶段 (Step) | 目标版本 | 核心主题 (Core Theme) | 关键交付物 (Key Deliverables) | 硬性准出门槛 (Hard Exit Gate) | 风险等级 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Step 1** | `v0.2.0` | 核心代数类型、定点量纲与模块化基座 | `struct`/`enum`/`match`/`Unit`、定长栈集合 (`Array<T,N>`/`FixedStr<N>`)、有界循环、可配置定点量纲 (`SCALE = 10^8`)、状态机一等类型化、`mod`/`import`/`Jian.toml`、`jian fmt` | 等价重写 `rust_quant::quant_core` 定点原语与交易时段日历，测试向量 100% 位级一致；热路径消除 `String::clone`；`jian fmt --check` 100% 幂等 | 低-中 |
+| **Step 1** | `v0.2.0` | 代数类型、定点量纲与冷/热模块语法基座 | `struct`/`enum`/`match`/`Unit`、定长栈集合 (`Array<T,N>`/`FixedStr<N>`)、有界循环、`10^8` 定点量纲、状态机一等类型化、`state module` / `hotfix module` 语法分层、`Jian.toml`、`jian fmt` | 等价重写 `rust_quant::quant_core` 定点原语与交易时段日历，测试向量 100% 位级一致；静态拦截 `hotfix module` 内声明持久状态（`E_HOTFIX_STATEFUL`）；`jian fmt --check` 100% 幂等 | 低-中 |
 | **Step 2** | `v0.3.0` | 零成本能力系统、代数效应与确定性 IO 边界 | 单态化静态能力泛型（消除热路径 `&dyn`）、尾恢复效应处理器 (`with Effect => Handler`)、同步纯内核与 `async effect` 边缘壳隔离、效应轨迹录制与回放协议 | 热路径生成代码零虚表间接调用；10 万 Tick + 柜台事件轨迹跨平台位级一致回放；退役 `E_UNSUPPORTED_MAIN_EFFECT` | 中 |
 | **Step 3** | `v0.4.0` | SMT 精化类型、静态契约证明与属性测试合成 | 验证中间表示 (`VIR`)、`QF_LIA`/`QF_BV` SMT 求解器集成、调用点 `requires`/`ensures`/`old()`/`invariant` 静态证明与 JSON 反例合成、已证明断言零开销擦除、`jian test --proptest` | 单函数 SMT 求解确定性 `rlimit` 换算耗时 `<= 200ms`；全量重写 `quant-risk` 10+ 重事前风控，实现零运行时 `assert!` 残留与 100% 静态无溢出证明 | 高 |
 | **Step 4** | `v0.5.0` | 高阶 Typestate 完备性证明、守恒律与组合状态机 | `when` 守卫互斥性与完备性 SMT 证明（根除运行时 `NoMatchingGuard`）、跨转移数量/资金守恒不变量、无死锁终态可达证明、`shared` 状态头字段与组合状态机 | 编译产物彻底移除 `NoMatchingGuard` 错误分支；完整证明 `rust_quant` OMS 订单生命周期（含部分成交、`CancelRejected` 回退、迟到成交窗口与强平监督器）零透支无死锁 | 高 |
-| **Step 5** | `v0.6.0` | 函数级增量编译器、LSP 与 AI 结构化自修复闭环 | Query 驱动的函数级增量编译与 SMT 证明指纹缓存、容错语法恢复解析器、`jian lsp` 语言服务器、含精确 `TextEdit` 与孔洞 (`??`) 证明义务的 JSON 修复协议 v2 | 单函数修改增量类型检查 + SMT 重验 P95 `< 50ms`；200 组缺陷语料库上 AI 代理在 `<= 3` 轮交互内自动修复并证明通过率 `>= 95%` | 中-高 |
-| **Step 6** | `v0.7.0` | 零开销 Rust 双向互操作与 `rust_quant` 生产替换 | `#[repr(C)]`/`#[repr(transparent)]` ABI 映射、`#![no_std]` 与 `@hot_path(no_alloc, no_panic)` 静态校验、`jian build --rust-crate`、`extern rust` 类型安全导入 | Jian 编译生成的风控、OMS 与策略（OBI/ATR/GLFT）直接链入 `rust_quant::DeterministicEngine`，Criterion 基准测试延迟劣化 `<= 2%`，热路径 0 次堆分配 | 中-高 |
-| **Step 7** | `v0.8.0` | 原生后端架构决断、Cranelift 快编后端与回放调试器 | 统一确定性中端 `Jian-MIR`、Rust/Cranelift/LLVM 三路线量化选型落地（Rust 生产互操作后端 + Cranelift 毫秒级原生开发后端）、`jian replay` 时间旅行调试器 | `jian test` 编译启动延迟较调用外部 `rustc` 提速 `>= 10x`；Rust 后端与 Cranelift 后端通过 100 万轮差分模糊测试（Differential Fuzzing）零语义偏差 | 高 |
-| **Step 8** | `v1.0.0` | 语言规范与 JSON ABI 冻结、编译器自验证与正式发布 | 语法/类型/效应/JSON 诊断 Schema 1.0 稳定性承诺、编译器核心 Pass 契约化与差分验证套件、合规证明审计包 (`jian verify --bundle`)、`rust_quant` 全链路验收 | `rust_quant` 72 小时连续确定性历史回放与 SimNow 模拟盘零崩溃、零契约违例、P99 Tick-to-Trade 延迟达标；语言规范一致性测试套件 100% 绿灯 | 中 |
+| **Step 5** | `v0.6.0` | 同源可热更脚本引擎（`hotfix` 字节码 VM 与隔离 GC） | 紧凑确定性字节码编译器与嵌入式 `jian-vm`、只读 `StateView` 投影接口、安全点原子热替换函数表与一键版本回滚、单次调用 Arena 归零 + `< 100µs` 有界步进式增量 GC | 在线热更策略阈值与入场逻辑耗时 `< 5ms`、0 丢内存状态（K 线/持仓零重置）；缺陷热更脚本 100% 被冷层风控/沙箱拦截零崩溃；冷层 P99 延迟不受热更 GC 波动影响 | 中-高 |
+| **Step 6** | `v0.7.0` | 函数级增量编译器、LSP 与 AI 结构化自修复闭环 | Query 驱动的函数级增量编译与 BLAKE3 SMT 证明缓存、容错解析器、`jian lsp`、含精确 `TextEdit` 与孔洞 (`??`) 的 JSON 修复协议 v2、多语言配置表与 `SKILL.md` 自动同步检查 | 单函数修改增量类型检查 + SMT 重验 P95 `< 50ms`；200 组缺陷语料库上 AI 代理在 `<= 3` 轮交互内自动修复并证明通过率 `>= 95%` | 中-高 |
+| **Step 7** | `v0.8.0` | 零开销 Rust 双向互操作与 `rust_quant` 生产替换 | `#[repr(C)]`/`#[repr(transparent)]` ABI 映射、`#![no_std]` 与 `@hot_path(no_alloc, no_panic)` 静态校验、`jian build --rust-crate`、`extern rust` 导入、`jian-vm` 嵌入式宿主桥接 | Jian 冷核风控/OMS + `hotfix` 策略直接链入 `rust_quant::DeterministicEngine`，Criterion 延迟劣化 `<= 2%`，冷层热路径 0 次堆分配，支持盘中热更 `ATR`/网格参数不断连 | 中-高 |
+| **Step 8** | `v0.9.0` | 三轨后端落地（Rust / Cranelift / Hotfix VM）与跨热更回放 | 统一确定性中端 `Jian-MIR`、Verified Rust 生产冷核 + Cranelift 亚 10ms 开发快编 + Hotfix 字节码 VM 三轨一致、效应 WAL 附带 `hotfix_rev` 版本锚点实现跨热更时间旅行回放 | `jian test` 较调起外部 `rustc` 提速 `>= 10x`；Rust/Cranelift/Hotfix VM 三端通过 100 万轮差分模糊测试零语义偏差；跨 3 次在线热更的历史 WAL 100% 位级复现 | 高 |
+| **Step 9** | `v1.0.0` | 规范/ABI 冻结、核心自证与 72h 含热更总验收 | 冻结语法、JSON 诊断 Schema 1.0 与 Hotfix 字节码 ABI 1.0、核心验证器自举、合规证明审计包 (`jian verify --bundle`)、`rust_quant` 72 小时回放/SimNow 含在线热更总验收 | `rust_quant` 72 小时连续压力回放 + SimNow 实盘演练（穿插 20 次在线热更与回滚）零崩溃、零契约违例、账实守恒 100%、P99 延迟达标 | 中 |
 
 ---
 
@@ -52,22 +55,23 @@ flowchart LR
 
 路线图的每一步均严格建立在 `jian` `v0.1.0` 当前已实现能力与真实缺口之上，不做任何脱离代码现状的空想假设。
 
-**`v0.1.0` 已落地的核心能力（零外部依赖 Rust 实现）：**
-- **前端与诊断基础设施**：手写词法/语法分析器（`src/lexer.rs`、`src/parser.rs`）与零依赖 JSON 诊断序列化器（`src/diag.rs`），支持 `jian check`、`jian compile`、`jian run` 三大 CLI 子命令及 `--format json|text` 输出。
-- **基础类型与金融量纲原型**：内置 `Int`（`i64`）、`Bool`、`Str`（`String`）、`Price`、`Qty` 与区间精化类型 `Bps<min..=max>`；静态拦截量纲混算（如 `Price + Qty` 报 `E_TYPE_MISMATCH`）、编译期常量除零（`E_DIV_BY_ZERO`）以及 `Bps` 字面量/子区间越界（`E_INVALID_RANGE`、`E_RANGE_VIOLATION`）。
+**`v0.1.0` 已落地的核心能力（零外部依赖 Rust 实现，8/8 测试与 `clippy -D warnings` 全绿）：**
+- **前端、外置多语言诊断与 AI 防跑偏基建**：手写词法/语法分析器（`src/lexer.rs`、`src/parser.rs`）、外置多语言诊断配置表引擎（`src/i18n.rs` + `locales/zh.messages` + `locales/en.messages`，源码零自然语言报错硬编码，支持 `--lang zh|en`、`JIAN_LANG` 与 `--locale-file` 运行时热覆盖及 100% Key 一致性单测）、零依赖 JSON 诊断序列化器（`src/diag.rs`），以及仓根 `SKILL.md` / `AGENTS.md` AI 编写防跑偏规范与本地 Git 基线。
+- **基础类型与金融量纲原型**：内置 `Int`（`i64`）、`Bool`、`Str`（`String`）、`Price`、`Qty` 与区间精化类型 `Bps<min..=max>`；静态拦截量纲混算（`E_TYPE_MISMATCH`）、编译期常量除零（`E_DIV_BY_ZERO`）以及 `Bps` 字面量/子区间越界（`E_INVALID_RANGE`、`E_RANGE_VIOLATION`）。
 - **强制副作用声明**：所有 `fn` 必须显式标注 `uses [...]`（缺失报 `E_PARSE_MISSING_USES`），内置 `Console` 效应（`println`/`print`），静态实施直接与传递性副作用封闭检查（`E_EFFECT_VIOLATION`），契约与状态机转移强制在空效应集下求值。
 - **一等公民 Typestate 状态机原型**：支持 `initial state`、`state`、`terminal state`、`event`、`on S + E [when guard] -> T { ... }` 与 `deny S + E;`；实施跨状态字段隔离（`E_SM_UNKNOWN_FIELD`）、目标字段完整性校验（`E_SM_MISSING_FIELD`/`E_SM_EXTRA_FIELD`）、非终态×全事件穷尽性检查（`E_SM_NON_EXHAUSTIVE`）与初态 BFS 不可达告警（`W_SM_UNREACHABLE_STATE`）。
-- **可执行契约与安全 Rust 后端**：`requires`/`ensures`（支持 `result` 绑定）生成运行时 `assert!`，整份输出强制 `#![forbid(unsafe_code)]`，效应编译为 `&dyn Trait` 参数注入，状态机编译为 `State::step(self, event) -> Result<Self, Error>`。
+- **可执行契约、安全 Rust 后端与一键运行**：`requires`/`ensures`（支持 `result` 绑定）生成运行时 `assert!`，整份输出强制 `#![forbid(unsafe_code)]`，效应编译为 `&dyn Trait` 参数注入，状态机编译为 `State::step(self, event) -> Result<Self, Error>`，支持 `jian check`、`jian compile` 与 `jian run`（含 `examples/hello.jian`）。
 
-**`v0.1.0` 亟待突破的 8 项真实工程边界（Step 1 的精确起点）：**
-1. **类型与量纲表达力受限**：仅硬编码 6 种内置类型，缺乏 `Unit`、`struct`、`enum`、模式匹配、定长数组与有界循环；`Price * Qty` 在 `src/codegen.rs` 中直接计算 `(self.0 as i128 * q.0 as i128) as i64` 而未对齐 `rust_quant` 的 `SCALE = 100_000_000`（`10^8`）定点缩放；`Str` 映射为堆分配 `String` 并在每次变量/字段读取时调用 `.clone()`。
-2. **状态机尚未融入函数类型系统**：`parse_type` 仅识别 6 种内置类型，尚未允许在 `fn` 参数、局部变量或返回值中持有和驱动 `state machine` 实例（会触发 `E_PARSE_UNKNOWN_TYPE`），且字段访问 `base.field` 仅硬编码放行 `state.<f>` 与 `event.<f>`（其余触发 `E_UNKNOWN_FIELD_BASE`）。
-3. **单文件架构与单行 `Span`**：缺乏模块导入与包管理，`Span { line, col, end_col }` 尚无 `FileId` 与字节偏移。
-4. **动态分发效应开销与模拟限制**：`&dyn Effect` 虚表调用阻碍热路径内联；`jian run` 仅硬编码注入 `__JianStdConsole`，自定义效应在 `main` 中会触发 `E_UNSUPPORTED_MAIN_EFFECT`。
-5. **契约缺乏静态可满足性与调用点证明**：`E_CONTRACT_UNSAT` 仅匹配字面量 `requires false` / `ensures false`，对 `requires px > 0 && px < 0`、算术溢出及动态 `Int -> Bps` 赋值均无静态求解能力。
-6. **状态机 `when` 守卫存在运行时漏洞**：当 `(State, Event)` 仅由多条带 `when` 的规则处理时，`v0.1.0` 仅统计 `guarded_count > 0` 即放行穷尽性检查，既不证明守卫覆盖全集（兜底生成运行时 `Err(NoMatchingGuard)`），也不检查多条守卫重叠导致的顺序依赖歧义。
-7. **全量批处理编译与文本级修复提示**：解析器遇错按顶层块跳过（`sync_top_level`），无增量缓存、无 LSP，且 `fix_hint` 为自然语言提示而非机器可直接应用的 AST/文本补丁。
-8. **缺乏 Cargo/FFI 互操作与快速原生执行后端**：无法直接产出零拷贝接入 `rust_quant` 的 `#![no_std]` crate，且 `jian run` 每次均需调起外部 `rustc` 子进程编译临时文件。
+**`v0.1.0` 亟待突破的 9 项真实工程边界（Step 1 的精确起点）：**
+1. **类型与量纲表达力受限**：仅硬编码 6 种内置类型，缺乏 `Unit`、`struct`、`enum`、模式匹配、定长数组与有界循环；`Price * Qty` 尚未对齐 `rust_quant` 的 `SCALE = 100_000_000`（`10^8`）定点缩放；`Str` 映射为堆分配 `String` 并在读取时调用 `.clone()`。
+2. **状态机尚未融入函数类型系统**：`parse_type` 仅识别 6 种内置类型，尚未允许在 `fn` 参数、局部变量或返回值中持有和驱动 `state machine` 实例，且字段访问仅硬编码放行 `state.<f>` 与 `event.<f>`。
+3. **单文件架构与冷/热模块未分离**：缺乏多文件模块导入、包清单 `Jian.toml` 以及语言原生的 `state module` / `hotfix module` 边界约束；`Span` 尚无 `FileId` 与字节偏移。
+4. **动态分发效应开销与模拟限制**：`&dyn Effect` 虚表调用阻碍热路径内联；`jian run` 仅硬编码注入 `__JianStdConsole`。
+5. **契约缺乏静态可满足性与调用点证明**：`E_CONTRACT_UNSAT` 仅匹配字面量 `requires false` / `ensures false`，对算术溢出与动态 `Int -> Bps` 赋值尚无静态求解能力。
+6. **状态机 `when` 守卫存在运行时漏洞**：多条 `when` 规则尚不证明覆盖全集与互斥性（兜底生成运行时 `Err(NoMatchingGuard)`）。
+7. **尚无在线热更逻辑能力**：修改策略参数或决策逻辑仍需重编并重启整个服务进程，导致内存中积累数小时的 K 线、指标与会话热态重置。
+8. **全量批处理编译与文本级修复提示**：解析器遇错按顶层块跳过，无增量缓存、无 LSP，且 `fix_hint` 尚非机器可直接应用的 `TextEdit` 补丁。
+9. **缺乏 Cargo/FFI 互操作与快速原生执行后端**：无法直接产出零拷贝接入 `rust_quant` 的 `#![no_std]` crate，且 `jian run` 每次均需调起外部 `rustc` 子进程编译临时文件。
 
 ---
 
@@ -213,7 +217,42 @@ flowchart LR
 
 ---
 
-### 2.5 Step 5 (`v0.6.0`)：函数级增量编译器、LSP 与 AI 结构化自修复闭环
+### 2.5 Step 5 (`v0.6.0`)：同源可热更脚本引擎（`hotfix module` + 隔离字节码 VM + 轻量 GC）
+
+#### 1) 阶段目标
+将「**冷状态不热更、只热更纯逻辑**（State-Code Separation）」落为 Jian 的一等语言与运行期能力：让 7×24 运行的量化引擎、游戏服务器或规则网关在不重启、不丢内存热态（如已累积 5 小时的 K 线缓存、活跃持仓与玩家在线会话）的前提下，以毫秒级速度安全热更策略信号、参数阈值与路由规则，同时确保冷层核心永远零 GC 停顿、零状态破坏。
+
+#### 2) 语言、编译器与运行时新增特性
+- **冷/热模块编译期强分离（`state module` vs `hotfix module`）**：
+  - `state module`（冷模块）：承载全部持久化内存布局（`state machine`、账本、环形缓存、硬风控红线），编译为 0-GC 原生/Rust 代码并固化内存 ABI 哈希，启动后锁定不热更；
+  - `hotfix module`（热模块）：**同源复用 Jian 语法、`uses [...]` 权限检查与 `SKILL.md` 规范**，但在编译器层强制执行三条铁律：
+    1. **严禁声明任何持久状态字段或可变全局状态**（违者编译期报 `E_HOTFIX_STATEFUL`）；
+    2. **严禁裸写冷层内存**：仅允许通过显式声明 `reads [StateView]` 获取冷层状态的只读快照视图；
+    3. **只产出标准化 `Event` / `Command` 纯值**：热更脚本吐出的任何下单/改单/路由指令，仍必须穿过冷层 `state machine` 与 SMT 证毕的事前硬风控闸门。
+- **紧凑同源字节码与嵌入式 `jian-vm`**：
+  - 为 `hotfix module` 新增极速字节码编译通道（`jian hotfix build` 输出带 ABI 指纹与签名的 `.jbc` 热更包，单模块编译 `< 5ms`，完全不惊动 `rustc`）；
+  - 宿主通过嵌入式 `jian-vm` 在两个事件间隙的**安全点（Safepoint）原子切换函数分发表指针**；保留上一版本字节码句柄，热更逻辑表现异常时可 `< 1ms` 原子回滚。
+- **与冷层物理隔离的轻量 GC（Arena 优先 + 有界步进式增量 GC）**：
+  - `hotfix module` 允许使用动态字符串、动态列表与表结构方便编写复杂业务/活动逻辑，但其内存托管严格隔离在 `jian-vm` 私有堆内，永不触碰冷层堆栈：
+    1. **默认单次调用 Arena 归零（Epoch Bump-Reset）**：一次 `on_tick()` / `on_request()` 执行结束，整块临时对象区 `O(1)` 指针复位回收，零扫描开销；
+    2. **可选定额步进式增量 GC（Budgeted Incremental GC）**：仅对跨帧轻量临时对象启用，每次事件间隙严格受限于 `<= 100µs` 步进预算，彻底杜绝传统 STW 停顿。
+  - 附带指令步数上限（Gas / Fuel Limit），防止错误热更脚本拖慢事件循环。
+
+#### 3) 准入前提
+- Step 1–4 就绪（冷层 `state machine`、单态化效应与 SMT 事前风控门禁已完全固化，足以充当热更脚本的绝对安全底座）。
+
+#### 4) 硬性准出验证门槛（Hard Exit Gate）
+1. **无感热更零丢态门禁**：对连续运行中的 `ATR` 突破策略热更入场信号条件与动态阈值，验证热替换耗时 `< 5ms`、0 次断连、冷层 20 根 K 线环形缓存与订单状态 100% 保持连续。
+2. **故障热更绝对隔离门禁**：向运行中的 `jian-vm` 注入 30 组故意编写的缺陷热更脚本（超限下单、越界价格、耗尽 Fuel 预算、触发除零异常），冷层风控与 VM 沙箱 100% 拦截并自动回滚至上一版健康字节码，主进程 **0 崩溃、账本 0 污染**。
+3. **冷层尾延迟无干扰门禁**：在每秒 10,000 次热更脚本决策负载下，冷层无 GC 状态机与硬风控的 P99.9 延迟波动 `< 5%`。
+
+#### 5) 架构权衡与避坑指南
+- **拒绝“双语割裂”（如底层 Rust + 上层 Lua/JS）**：双语架构迫使开发者与 AI 维护两套语法、两套类型系统与脆弱的 FFI 桥接代码。同源 `hotfix module` 共享同一前端检查器与 `SKILL.md`，只是后端目标不同（冷层编原生、热层编字节码），让 AI 写完热更逻辑在 10ms 内完成类型/效应校验并安全热推。
+- **严禁热更冷层数据结构内存布局**：试图在运行期迁移 `struct` 内存字段布局（类似 Erlang 热代码升级中的 `code_change`）是复杂度与线上事故的无底洞。Jian 坚守“**状态表结构变动走灰度重启，纯逻辑/参数/规则变动走毫秒级热更**”的清晰分界。
+
+---
+
+### 2.6 Step 6 (`v0.7.0`)：函数级增量编译器、LSP 与 AI 结构化自修复闭环
 
 #### 1) 阶段目标
 将 `v0.1.0` 的全量单次批处理编译器重构为**按需查询（Query-Driven）的函数级增量编译器**，配备容错语法树、实时语言服务器（`jian lsp`）以及专为 AI 编码代理设计的**机器可应用 JSON 补丁与证明义务孔洞协议**，把“AI 生成 -> 编译器/SMT 校验 -> AI 定向修复”的单轮反馈延迟压缩至 50 毫秒以内。
@@ -233,7 +272,7 @@ flowchart LR
     - **类型与证明孔洞（Typed Proof Holes `??`）**：支持 AI 或人类在复杂分支中写 `??`，运行 `jian check --format json` 时，编译器不报模糊语法错，而是返回该位置精确的上下文环境、目标期望类型、可用效应集以及**待满足的剩余 SMT 后置条件谓词**，引导 AI 一次性填入正确表达式。
 
 #### 3) 准入前提
-- Step 1–4 的前端语法、类型/效应检查与 `VIR`/SMT 证明语义趋于稳定（避免频繁重构增量查询缓存 Schema）。
+- Step 1–5 的前端语法、类型/效应检查、`VIR`/SMT 证明与 `hotfix` 字节码语义趋于稳定（避免频繁重构增量查询缓存 Schema）。
 
 #### 4) 硬性准出验证门槛（Hard Exit Gate）
 1. **毫秒级增量响应门禁**：在包含 50 个模块、15,000 行 Jian 代码与 400 条 SMT 契约的基准工程中，修改单个函数的内部语句后执行增量 `jian check --format json`，P95 响应时间 `< 50ms`，SMT 缓存未失效函数的命中率 `100%`。
@@ -244,7 +283,7 @@ flowchart LR
 
 ---
 
-### 2.6 Step 6 (`v0.7.0`)：零开销 Rust 双向互操作与 `rust_quant` 生产替换
+### 2.7 Step 7 (`v0.8.0`)：零开销 Rust 双向互操作与 `rust_quant` 生产替换
 
 #### 1) 阶段目标
 打通 Jian 与宿主 Rust 工程（特别是 `rust_quant`）之间的**零序列化、零拷贝、零堆分配二进制与源码级互操作桥梁**，引入编译期硬实时热路径约束 `@hot_path(no_alloc, no_panic)`，并在 `rust_quant` 真实引擎中完成核心风控、OMS 与量化策略模块的生产级替换验证。
@@ -260,7 +299,7 @@ flowchart LR
   - **类型安全导入宿主 Rust 原语（`extern rust`）**：允许在 Jian 中声明宿主 Rust crate 的零拷贝值类型与纯函数接口（附带契约假定 `assumes`），编译器自动生成编译期 `const _: () = assert!(size_of::<...>() == ...);` 内存布局静态校验断言，杜绝手工 FFI 签名错位。
 
 #### 3) 准入前提
-- Step 3–5 静态无恐慌证明、完备状态机与增量构建工具链就绪。
+- Step 3–6 的静态无恐慌证明、完备状态机、同源 `jian-vm` 嵌入式宿主接口与增量构建工具链就绪。
 
 #### 4) 硬性准出验证门槛（Hard Exit Gate）
 1. **`rust_quant` 三大核心层无缝嵌入验收**：将用 Jian 编写并经形式化证明的以下三大模块编译为 Rust crate，直接接入 `d:\UGit\Rust\rust_quant` 的 `DeterministicEngine`：
@@ -275,14 +314,14 @@ flowchart LR
 
 ---
 
-### 2.7 Step 7 (`v0.8.0`)：原生后端架构决断、Cranelift 快编后端与回放调试器
+### 2.8 Step 8 (`v0.9.0`)：三轨后端落地（Rust / Cranelift / Hotfix VM）与跨热更回放调试器
 
 #### 1) 阶段目标
-引入统一低级确定性中间表示 `Jian-MIR`，对 **Rust 转译后端 vs Cranelift 原生后端 vs LLVM IR 后端** 进行严谨的量化工程选型，落地**“Cranelift 毫秒级开发/验证后端 + Verified Rust 生产互操作后端”双轨架构**，并交付时间旅行效应回放调试器 `jian replay`。
+引入统一低级确定性中间表示 `Jian-MIR`，对 **Rust 转译后端 vs Cranelift 原生后端 vs LLVM IR 后端** 进行严谨的量化工程选型，落地**“Verified Rust 生产冷核 + Cranelift 亚 10ms 开发快编 + Hotfix 字节码 VM”三轨架构**，并交付支持跨热更版本回放的时间旅行调试器 `jian replay`。
 
 #### 2) 原生后端技术路线选型评估（Rust Transpiler vs Cranelift vs LLVM IR）
 
-在编译器演进至 `v0.8.0` 时，后端路线是决定团队生死与工具链体验的关键架构分水岭。三类技术路线的工程对比如下：
+在编译器演进至 `v0.9.0` 时，后端路线是决定团队生死与工具链体验的关键架构分水岭。三类技术路线的工程对比如下：
 
 | 评估维度 | 路线 A：Verified Rust 源码/Crate 后端（由 `rustc`+LLVM 收尾） | 路线 B：纯 Rust Cranelift 原生机器码后端（JIT / Object AOT） | 路线 C：直接绑定 C++ LLVM IR 后端（`llvm-sys` / `inkwell`） |
 | :--- | :--- | :--- | :--- |
@@ -293,10 +332,11 @@ flowchart LR
 
 **架构决断结论**：
 - **坚决拒绝在 1.0 周期内直接绑定 C++ LLVM（路线 C）**：直接维护 `llvm-sys` 不仅带来沉重的 C++ 构建泥潭和版本碎片化，而且其唯一优势（LLVM `-O3` 峰值优化）已经被路线 A（生成 `#![forbid(unsafe_code)]` Rust 交由 `rustc` 的 LLVM 后端结合 `lto = "fat"` 编译）100% 覆盖且更安全、更易与 `rust_quant` 内联！
-- **确立基于统一 `Jian-MIR` 的双后端协同架构（路线 A + 路线 B）**：
+- **确立基于统一 `Jian-MIR` 的三轨后端协同架构（路线 A + 路线 B + Step 5 Hotfix VM）**：
   1. **统一中端 `Jian-MIR`**：所有语法糖、泛型单态化、量纲缩放指令、状态机跳转表与已证明断言擦除均在唯一、确定性的基本块控制流图 `Jian-MIR` 层完成。
   2. **开发与 AI 验证快通道 —— Cranelift 原生后端**：驱动 `jian run`、`jian test --proptest`、`jian replay` 与 AI 高频自修复执行验证，彻底摆脱 `v0.1.0` 每次写临时目录调 `rustc.exe` 的进程开销，实现亚 10 毫秒级即改即跑。
-  3. **生产发布与宿主融合通道 —— Verified Rust Crate 后端**：驱动 `jian build --release` 与 `rust_quant` 生产集成，既保留人类安全审计可读的 `#![forbid(unsafe_code)]` Rust 产物，又获得 `rustc` + LLVM LTO 的极致机器码性能。
+  3. **生产发布与宿主融合通道 —— Verified Rust Crate 后端**：驱动 `state module` 生产冷核构建与 `rust_quant` 集成，既保留人类安全审计可读的 `#![forbid(unsafe_code)]` Rust 产物，又获得 `rustc` + LLVM LTO 的极致机器码性能。
+  4. **在线热更逻辑通道 —— Hotfix 字节码 VM**：从同一 `Jian-MIR` 降低为 `.jbc` 紧凑字节码，与冷核和开发快编共享 100% 一致的定点/状态机语义。
 
 #### 3) 语言、编译器与运行时新增特性
 - **`Jian-MIR` 确定性中端与优化 Pass**：实现基本块 CFG、显式溢出语义指令（`CheckedMulScaled` vs 已由 SMT 证毕的 `ProvenMulScaled`）、状态机二维跳转表（`StateId × EventId` 常数时间分发）与死代码消除。
@@ -304,21 +344,22 @@ flowchart LR
 - **时间旅行回放调试器 `jian replay`**：加载 Step 2 录制的二进制效应 WAL 轨迹（或 `rust_quant` 实盘录制的事件流），依托 Cranelift 后端实现按事件序号任意快进、倒退观察每一步状态机字段快照、契约裕度（如当前离价格笼子触发还剩多少 `bps`）及触发分支。
 
 #### 4) 准入前提
-- Step 6 (`v0.7.0`) `#[repr(C)]` 内存布局规则与 `@hot_path` 语义定型。
+- Step 7 (`v0.8.0`) `#[repr(C)]` 内存布局规则、`@hot_path` 语义与宿主 `jian-vm` 桥接定型。
 
 #### 5) 硬性准出验证门槛（Hard Exit Gate）
-1. **双后端百万级差分模糊测试（Differential Fuzzing Gate）**：使用随机 AST/MIR 生成器产出 1,000,000 组覆盖定点边界算术、复杂嵌套 `match` 与多状态机联动的合法 Jian 程序，同时在 **Cranelift 后端** 与 **Verified Rust (`rustc -O`) 后端** 执行，输出返回值、状态快照与效应调用序列必须 **100% 零差异（Zero Divergence）**！
+1. **三轨后端百万级差分模糊测试（Differential Fuzzing Gate）**：使用随机 AST/MIR 生成器产出 1,000,000 组覆盖定点边界算术、复杂嵌套 `match` 与多状态机联动的合法 Jian 程序，同时在 **Verified Rust (`rustc -O`)**、**Cranelift 原生后端** 与 **Hotfix 字节码 VM** 执行，输出返回值、状态快照与效应调用序列必须 **100% 零差异（Zero Divergence）**！
 2. **极速内循环编译性能门禁**：执行含 100 个单元测试用例的模块，`jian test`（Cranelift 后端）从源码变更到全部用例执行完毕的总耗时 `< 80ms`（较调起外部 `rustc` 提速 `>= 10x`）。
+3. **跨热更版本确定性回放门禁**：效应 WAL 自动记录每次安全点切换的 `hotfix_rev` 与字节码哈希，针对穿插 3 次在线热更的历史行情轨迹，`jian replay` 100% 位级精确复现线上结果。
 
 #### 6) 架构权衡与避坑指南
-- **严禁双后端各自实现语义逻辑**：任何算术舍入、状态机分发或效应参数传递若在 Rust 后端和 Cranelift 后端分别编码，必然滋生微妙的语义分裂（Backend Miscompilation Divergence）。一切高层语义必须在 `Jian-MIR` 完全降级为无歧义的原语指令，两个后端只能是 `Jian-MIR` 的薄机械翻译层，并由 CI 中的差分模糊测试永久锁死一致性。
+- **严禁多后端各自实现语义逻辑**：任何算术舍入、状态机分发或效应参数传递若在 Rust 后端、Cranelift 后端与 Hotfix VM 分别编码，必然滋生微妙的语义分裂（Backend Miscompilation Divergence）。一切高层语义必须在 `Jian-MIR` 完全降级为无歧义的原语指令，三套后端只能是 `Jian-MIR` 的薄机械翻译层，并由 CI 中的差分模糊测试永久锁死一致性。
 
 ---
 
-### 2.8 Step 8 (`v1.0.0`)：语言规范与 JSON ABI 冻结、编译器自验证与正式发布
+### 2.9 Step 9 (`v1.0.0`)：语言规范与 ABI 冻结、核心自证与正式发布
 
 #### 1) 阶段目标
-冻结 Jian `1.0.0` 语言语法、标准能力接口与 AI JSON 诊断协议的向后兼容性承诺，对编译器关键验证 Pass 实施高强度自检与形式化加固，并在 `rust_quant` 上完成对标实盘标准的 72 小时全链路稳定性与性能总验收。
+冻结 Jian `1.0.0` 语言语法、标准能力接口、AI JSON 诊断协议与 Hotfix 字节码 ABI 的向后兼容性承诺，对编译器关键验证 Pass 实施高强度自检与形式化加固，并在 `rust_quant` 上完成对标实盘标准的 72 小时全链路（含多次在线策略热更与回滚）总验收。
 
 #### 2) 语言、编译器与运行时交付特性
 - **`Jian 1.0.0` 语言规范与诊断 Schema 冻结**：
@@ -329,12 +370,12 @@ flowchart LR
   - 面向金融机构风控合规审计需求，一键产出可复现验证包（包含规范化源码哈希、生成的 `VIR` 验证条件集、SMT `UNSAT` 证明证书摘要、属性测试种子报告以及无 `unsafe`/无 `panic` 的目标 Rust 代码哈希），第三方审计环境无需重新运行昂贵搜索即可在秒级独立核验所有风控红线已获数学证明。
 
 #### 3) 准入前提
-- Step 1–7 全部硬性准出门槛达成，且在 `v0.9.0-rc` 候选期内至少经历 4 周无语法/IR 破坏性变更。
+- Step 1–8 全部硬性准出门槛达成，且在 `v0.9.x-rc` 候选期内至少经历 4 周无语法/IR/字节码 ABI 破坏性变更。
 
 #### 4) 硬性准出验证门槛（Hard Exit Gate）
-1. **`rust_quant` 生产级全链路终极验收**：
-   - 将 Jian 1.0.0 编译产出的 `quant-core`（部分定点/日历层）、`quant-risk`（全量事前硬风控）、OMS 订单状态机及 `quant-strategy` 核心策略接入 `rust_quant`；
-   - 连续运行 **72 小时** 多品种高压力确定性历史 Tick 重放 + CTP/SimNow 模拟盘乱序/断线重连故障注入测试：**0 次进程崩溃、0 次内存泄漏、0 次账实不符（仓位/冻结资金守恒率 100%）、Tick-to-Trade P99 延迟满足 `rust_quant` 实盘基线红线**。
+1. **`rust_quant` 生产级全链路含热更终极验收**：
+   - 将 Jian 1.0.0 编译产出的冷核 `quant-core`（定点/日历）、`quant-risk`（全量事前硬风控）、OMS 订单状态机及 `hotfix module` 策略层接入 `rust_quant`；
+   - 连续运行 **72 小时** 多品种高压力确定性历史 Tick 重放 + CTP/SimNow 模拟盘故障注入，期间穿插 **20 次在线热更与回滚**：**0 次进程崩溃、0 次内存泄漏、0 次账实不符（仓位/冻结资金守恒率 100%）、K 线热态 0 丢失、Tick-to-Trade P99 延迟满足 `rust_quant` 实盘基线红线**。
 2. **编译器可靠性与可复现构建门禁**：
    - 面对 10,000,000 轮随机变异字节流/语法树 Fuzzing（`cargo-fuzz`），`jian` 编译器本身 **0 次 ICE（Internal Compiler Error / `panic!`）**；
    - Windows 与 Linux 构建同一份 Jian 工程产出的 Rust 源码与证明审计包 SHA-256 哈希 **100% 字节级可复现（Bit-for-Bit Reproducible）**。
@@ -561,6 +602,38 @@ pub fn process_order_event(
 }
 ```
 
+**同源热更脚本预览（`atr_signal.hotfix.jian` —— 不含任何持久状态，盘中毫秒级热替换，绝不丢 K 线热态）：**
+
+```jian
+hotfix module quant::atr_signal_hotfix;
+
+// 只读冷层状态视图（编译器禁止修改冷层内存，违者直接报错）
+reads [MarketBarView, PositionView];
+
+// 热更模块内可使用受控临时列表/字符串（由隔离 Arena 在函数返回后 O(1) 归零），
+// 但任何输出决策均须封装为纯值 SignalIntent 交回冷层风控与状态机裁决。
+pub fn evaluate_breakout(
+    last_px: PosPrice,
+    bars: MarketBarView,
+    pos: PositionView,
+) -> Option<SignalIntent>
+    uses []
+{
+    if !bars.is_warmed_up() {
+        return None;
+    }
+    let upper: Price = bars.channel_high() + bars.atr() * 2500_bps;
+    let lower: Price = bars.channel_low() - bars.atr() * 2500_bps;
+    if pos.net_qty() == 0.00_qty && last_px > upper {
+        return Some(SignalIntent.OpenLong { qty: 1.00_qty });
+    }
+    if pos.net_qty() > 0.00_qty && last_px <= bars.trailing_stop(25000_bps) {
+        return Some(SignalIntent.CloseAll { reduce_only: true });
+    }
+    return None;
+}
+```
+
 ---
 
 ### 3.2 人机协同新范式：“人类审查意图与契约，AI + 编译器证明并生成实现”
@@ -599,23 +672,26 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    SRC["Jian 源码 (.jian) + Jian.toml"] --> FE["容错前端 (Lexer / Resilient Parser / Canonical AST)"]
+    SRC["Jian 源码 (.jian) + SKILL.md + locales/*.messages"] --> FE["容错前端 (Lexer / Resilient Parser / Canonical AST)"]
     FE <--> FMT["jian fmt / jian lsp (单一规范语法闭环)"]
     FE --> INC["函数级增量查询引擎 (Salsa-style Query DB)"]
-    INC --> CHK["类型 / 定点量纲 / 单态化效应 / Typestate 检查器"]
+    INC --> CHK["类型 / 定点量纲 / 效应 / Typestate / 冷热分离检查器"]
     CHK --> VIR["验证中间表示 (VIR SSA) + 持久化 BLAKE3 证明缓存"]
     VIR --> SMT["可判定 SMT 引擎 (区间抽象解释 + QF_LIA / QF_BV 固定 rlimit)"]
-    SMT -->|"SAT (反例 + TextEdit)"| JSON["Machine-First JSON 诊断与自修复协议 v1.0"]
-    SMT -->|"UNSAT (100% 证毕)"| MIR["Jian-MIR 确定性中端 (hot_path 校验 + 已证断言零开销擦除)"]
-    MIR --> BE_RS["后端 A: Verified Rust Crate 后端 (no_std / repr-C / Pod / LTO)"]
-    MIR --> BE_CL["后端 B: Cranelift 纯 Rust 原生后端 (亚 10ms JIT / AOT)"]
-    BE_RS --> QUANT["无缝嵌入 rust_quant 等生产宿主引擎 (0 ns 跨界开销)"]
-    BE_CL --> REPLAY["jian test --proptest / jian replay 时间旅行效应调试器"]
+    SMT -->|"SAT (反例 + TextEdit)"| JSON["Machine-First 多语言 JSON 诊断与自修复协议 v1.0"]
+    SMT -->|"UNSAT (100% 证毕)"| MIR["Jian-MIR 确定性中端 (冷/热分离校验 + 已证断言零开销擦除)"]
+    MIR -->|"state module (0 GC)"| BE_RS["后端 A: Verified Rust Crate 后端 (no_std / repr-C / Pod / LTO)"]
+    MIR -->|"开发与测试"| BE_CL["后端 B: Cranelift 纯 Rust 原生后端 (亚 10ms JIT / AOT)"]
+    MIR -->|"hotfix module"| BE_VM["后端 C: 同源 Hotfix 字节码 VM (安全点热替换 + Arena/定额步进 GC)"]
+    BE_RS --> QUANT["无缝嵌入 rust_quant 等生产冷核引擎 (0 ns 跨界开销)"]
+    BE_VM -->|"只读 StateView / 纯值 Command"| QUANT
+    BE_CL --> REPLAY["jian test --proptest / jian replay 跨热更版本时间旅行调试器"]
 ```
 
-- **双后端职责正交互补**：
-  - **Cranelift 原生后端**服务于**开发期与 AI 闭环验证期**：零外部进程调用、亚 10 毫秒编译执行，支撑高频属性测试与时间旅行回放；
-  - **Verified Rust Crate 后端**服务于**生产交付与宿主融合期**：产出 `#![forbid(unsafe_code)]`、`#[repr(C)]`/`bytemuck::Pod` 标准 Rust 库，与 `rust_quant` 通过 Cargo `lto = "fat"` 融为一体，零 FFI 胶水损耗、零安全黑盒。
+- **三轨后端职责正交互补**：
+  - **Verified Rust Crate 后端（冷核生产）**：承载 `state module`，产出 `#![forbid(unsafe_code)]`、0-GC、`#[repr(C)]`/`bytemuck::Pod` 标准 Rust 库，与 `rust_quant` 通过 Cargo `lto = "fat"` 融为一体；
+  - **同源 Hotfix 字节码 VM（热逻辑在线演进）**：承载 `hotfix module`，通过只读 `StateView` 与冷核解耦，毫秒级安全点热更与一键回滚，内部采用单次调用 Arena 归零 + 定额步进式增量 GC，绝不拖累冷核延迟；
+  - **Cranelift 原生后端（开发与 AI 自修闭环）**：零外部进程调用、亚 10 毫秒编译执行，支撑高频属性测试与跨热更版本时间旅行回放。
 - **机器优先的 JSON 契约闭环**：从诊断报错、反例展示、孔洞（`??`）证明义务查询到合规证明包（`jian verify --bundle`），所有编译器输出均以严格版本化的 JSON Schema 为第一公民，人类终端文本仅是其上的渲染视图。
 - **端到端确定性重放（Deterministic Replayability）**：因为所有非确定性输入（纳秒时钟、网络报文、随机数、磁盘读取）在语言层被 `uses [...]` 100% 收敛至显式 `effect` 通道，任何一次生产异常均可通过录制的微小型二进制效应日志在 `jian replay` 中实现单步、确定性、跨平台精确复现。
 
@@ -627,11 +703,11 @@ flowchart TD
 
 1. **绝不试图取代宿主 Rust 的底层系统/硬件编程角色（拒绝 `unsafe`、裸指针与复杂生命周期体操）**：
    Jian 不操作裸内存地址、不编写内核/网卡驱动、不实现无锁并发原语（如 `rtrb` 环形队列）或 C++ SDK 绑定（如 `ctp-rs` `cxxbridge`）。底层内存设施与并发容器由宿主 Rust 承担，Jian 专注承载最需要形式化保证的**业务逻辑、风控红线、账务状态机与确定性策略内核**。
-2. **绝不引入垃圾回收（GC）或任何不可预测的运行时后台线程**：
-   拒绝 Tracing GC、拒绝隐式引用计数环回收、拒绝热路径隐式装箱（Auto-Boxing）。核心执行态无需任何重型语言运行时（Runtime），满足微秒级实盘交易对 P99.9 尾延迟的严苛要求。
+2. **绝不在冷状态核心 (`state module`) 引入垃圾回收（GC）或全局 STW 停顿**：
+   核心状态机、账本与硬风控底座永远保持 0 GC、0 隐式装箱、0 后台回收线程；仅有物理隔离的 `hotfix module` 字节码 VM 允许使用单次调用 Arena 归零与 `< 100µs` 有界步进式增量 GC，绝不允许热更层内存波动穿透至冷核尾延迟。
 3. **绝不引入“同义多写法”的语法糖、隐式魔法与图灵完备宏系统**：
    刻意拒绝用户自定义运算符重载、隐式类型转换（Implicit Coercion）、传统面向对象类继承（Class Inheritance）、未声明异常栈展开（Unchecked Exceptions）、可变全局单例以及复杂过程宏（Procedural Macros）。在 Jian 中，“做同一件事只有唯一规范写法”，永远不为少敲几个字符而牺牲局部可读性与 AI AST 修复的确定性。
 4. **绝不滑向不可判定的学术交互式定理证明器（不做 Coq / Lean 4 / Isabelle）**：
    拒绝任意高阶依赖类型（Full Dependent Types）和需要人类手写数百行证明策略脚本（Proof Tactics）的交互式证明体系。Jian 的形式化能力严格收敛在**编译器毫秒级可自动判定**的精化值域、线性/有界位向量算术与有限 Typestate 状态机之内；凡超出自动判定预算的复杂数学性质，一律显式拆分简单引理或交由契约驱动的 `proptest` 边界验证兜底。
-5. **绝不在语言核心捆绑有色异步运行时、反射或 Web/GUI 全栈生态**：
-   不在核心语言内置协程调度器、运行时反射（Runtime Reflection）或动态热加载虚拟机。网络通信（如 `tokio` / WebSocket）、命令行与桌面可视化（如 `ratatui` / `tauri`）完全留给成熟的宿主生态，通过薄而严格的类型化 `effect` 边界对接。
+5. **绝不在语言核心捆绑有色异步运行时、反射、Web/GUI 全栈或异构双语脚本胶水**：
+   不在核心语言内置协程调度器、运行时反射或沉重的通用脚本运行时（拒绝“底层一套语言 + 上层再套 Lua/JS”的双语割裂）；在线热更只通过极简同源 `hotfix module` 字节码 VM 完成，网络通信（如 `tokio` / WebSocket）与界面（`ratatui` / `tauri`）完全留给成熟的宿主生态，经由薄而严格的类型化 `effect` 边界对接。

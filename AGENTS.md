@@ -6,7 +6,7 @@
 2. **诊断信息一律走多语言配置表**：禁止在 `src/*.rs` 中硬编码自然语言报错文案；新增或修改任何诊断码时，必须同步更新 `locales/zh.messages` 与 `locales/en.messages`（受 `zh_and_en_catalogs_have_exact_key_parity` 单测强约束）。
 3. **演进遵循路线图与文档同步**：
    - 当前版本真实规范见 [`docs/design-0.1.0.md`](./docs/design-0.1.0.md)；
-   - 0.1.0 → 1.0.0 八阶段路线图与硬门槛见 [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)；
+   - 0.1.0 → 1.0.0 九阶段路线图与硬门槛见 [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)；
    - 凡修改语法、类型、错误码或 CLI，必须同步更新 `SKILL.md` 与对应设计文档。
 4. **提交前全量门禁**：
    ```powershell

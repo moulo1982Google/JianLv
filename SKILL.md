@@ -113,7 +113,7 @@ cargo run --quiet -- run <file.jian>
 2. **零外部依赖原则（Phase 0）**：在 `docs/roadmap-to-1.0.md` 明确进入 SMT/Cranelift 阶段前，`Cargo.toml` 保持零外部依赖与秒级编译。
 3. **代码与文档双真源同步**：
    - 增删语法、类型、错误码或 CLI 选项后，必须同步更新 `SKILL.md` 与 `docs/design-0.1.0.md`；
-   - 推进阶段功能必须严格对照 `docs/roadmap-to-1.0.md` 的 8 个 Step 准出门槛；
+   - 推进阶段功能必须严格对照 `docs/roadmap-to-1.0.md` 的 9 个 Step 准出门槛（含冷 `state module` 与热 `hotfix module` 物理分离铁律）；
    - 生成的 Rust 代码必须保持 `#![forbid(unsafe_code)]` 并通过真实 `rustc -D warnings` 端到端编译执行验证。
 4. **提交前硬门禁**：
    ```powershell
