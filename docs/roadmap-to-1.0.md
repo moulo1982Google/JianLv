@@ -91,7 +91,7 @@ flowchart LR
 
 ### 2.0 当前已落地基线：`v0.1.0` 真实代码库实况
 
-截至本版路线图修订，仓库 `d:\UGit\Rust\jian`（远端 `https://github.com/moulo1982Google/JianLv.git`）已落地并验证通过以下全部基础能力（**Rust 零外部依赖、VS Code 扩展零 `node_modules`、`cargo test` 10/10 与 `clippy -D warnings` 全绿**）：
+截至本版路线图修订，仓库 `d:\UGit\Rust\jian`（远端 `https://github.com/moulo1982Google/JianLv.git`）已落地并验证通过以下全部基础能力（**Rust 零外部依赖、VS Code 扩展零 `node_modules`、`cargo test` 14/14 与 `clippy -D warnings` 全绿**）：
 
 - **编译器前端与多语言配置表**：手写词法/语法/类型/效应/Typestate 检查器（`src/{lexer,parser,ast,checker,diag,i18n}.rs`）；源码零自然语言报错硬编码，全量诊断词条外置至 `locales/zh.messages` 与 `locales/en.messages`（支持 `--lang zh|en`、`JIAN_LANG`、`--locale-file` 热替换与 100% Key 一致性单测）。
 - **已落地基础语义**：6 种基础类型（`Int`/`Bool`/`Str`/`Price`/`Qty`/`Bps<min..=max>`）、强制显式 `uses [...]`（内置 `Console`）、一等 `state machine`（跨状态字段隔离、非终态×全事件穷尽、初态可达告警）、可执行契约 `requires`/`ensures` 与安全 Rust 临时引导后端（`#![forbid(unsafe_code)]`，将于 Step 2 退役）。

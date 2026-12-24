@@ -22,6 +22,15 @@ fn main() {
     }
 
     let cmd = args[0].as_str();
+    // 支持顶层裸敲 -h/--help 与 -V/--version 并返回退出码 0。
+    if matches!(cmd, "-h" | "--help") {
+        usage(&MessageCatalog::builtin(default_locale));
+        return;
+    }
+    if matches!(cmd, "-V" | "--version") {
+        println!("jian {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let mut format = "text".to_string();
     let mut locale = default_locale;
     let mut locale_file: Option<String> = None;

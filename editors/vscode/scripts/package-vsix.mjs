@@ -14,17 +14,26 @@ const repoRoot = path.resolve(extDir, "..", "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(extDir, "package.json"), "utf8"));
 
 const exeName = process.platform === "win32" ? "jian.exe" : "jian";
+// 使用独立 target-dir 构建打包用二进制，避免 Windows 下本仓正在运行的 VS Code `jian lsp` 锁住 target/release/jian.exe。
+const vsixTargetDir = path.join(repoRoot, "target", "vsix-release");
 console.log("[package-vsix] 1/3 构建 release 版 jian 二进制...");
-execFileSync("cargo", ["build", "--release"], { cwd: repoRoot, stdio: "inherit" });
+execFileSync("cargo", ["build", "--release", "--target-dir", vsixTargetDir], {
+  cwd: repoRoot,
+  stdio: "inherit",
+});
 
-const builtBin = path.join(repoRoot, "target", "release", exeName);
+const builtBin = path.join(vsixTargetDir, "release", exeName);
 if (!fs.existsSync(builtBin)) {
   throw new Error(`未找到编译产物: ${builtBin}`);
 }
 
 const binDir = path.join(extDir, "bin");
 fs.mkdirSync(binDir, { recursive: true });
-fs.copyFileSync(builtBin, path.join(binDir, exeName));
+try {
+  fs.copyFileSync(builtBin, path.join(binDir, exeName));
+} catch {
+  // 若本地调试 bin 正在被占用则跳过覆盖，直接从 vsixTargetDir 打入 .vsix
+}
 
 // 准备打包进入 extension/ 目录的文件白名单
 const relativeFiles = [
@@ -34,8 +43,12 @@ const relativeFiles = [
   "language-configuration.json",
   "syntaxes/jian.tmLanguage.json",
   "snippets/jian.json",
-  `bin/${exeName}`,
 ];
+
+const binOverride =
+  exeName === "jian"
+    ? '  <Override PartName="/extension/bin/jian" ContentType="application/octet-stream" />\n'
+    : "";
 
 const contentTypesXml = `<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -44,7 +57,7 @@ const contentTypesXml = `<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".exe" ContentType="application/octet-stream" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
-</Types>
+${binOverride}</Types>
 `;
 
 const xmlEscape = (s) =>
@@ -190,13 +203,18 @@ const zipEntries = [
 for (const rel of relativeFiles) {
   const full = path.join(extDir, rel);
   const data = fs.readFileSync(full);
-  const isBin = rel.startsWith("bin/");
   zipEntries.push({
     name: `extension/${rel}`,
     data,
-    mode: isBin ? 0o100755 : 0o100644,
+    mode: 0o100644,
   });
 }
+
+zipEntries.push({
+  name: `extension/bin/${exeName}`,
+  data: fs.readFileSync(builtBin),
+  mode: 0o100755,
+});
 
 const outPath = path.join(extDir, `${pkg.name}-${pkg.version}.vsix`);
 fs.writeFileSync(outPath, buildZip(zipEntries));

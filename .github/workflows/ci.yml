@@ -1,0 +1,42 @@
+name: Jian CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Build, Test & VSIX Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 运行全部单元测试与端到端测试
+        run: cargo test --all-targets
+
+      - name: 运行 Clippy 零警告门禁
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 校验 VS Code 插件脚本与 JSON 语法
+        shell: bash
+        run: |
+          node --check editors/vscode/extension.js
+          node --check editors/vscode/scripts/package-vsix.mjs
+          node -e "for (const f of ['editors/vscode/package.json','editors/vscode/language-configuration.json','editors/vscode/syntaxes/jian.tmLanguage.json','editors/vscode/snippets/jian.json']) { JSON.parse(require('fs').readFileSync(f,'utf8')); }"
+
+      - name: 验证离线 VSIX 打包流程
+        run: node editors/vscode/scripts/package-vsix.mjs

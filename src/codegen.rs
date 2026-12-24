@@ -173,6 +173,13 @@ impl Bps {
     }
 }
 
+impl std::ops::Neg for Bps {
+    type Output = Bps;
+    fn neg(self) -> Bps {
+        Bps(self.0.saturating_neg())
+    }
+}
+
 pub trait Console {
     fn println(&self, msg: String) -> i64;
     fn print(&self, msg: String) -> i64;

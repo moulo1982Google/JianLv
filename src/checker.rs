@@ -174,8 +174,20 @@ impl Checker {
                     .with_symbol(ename)
                     .with_hint_key("E_UNKNOWN_EFFECT.uses.hint"),
                 );
-            } else {
-                allowed_effects.insert(ename.clone());
+            } else if !allowed_effects.insert(ename.clone()) {
+                // 拦截同一函数签名 uses [...] 中重复声明相同副作用，避免生成重名形参。
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_DUP_USES_EFFECT",
+                        "E_DUP_USES_EFFECT.msg",
+                        &self.file,
+                        *esp,
+                    )
+                    .with_arg("fn_name", &f.name)
+                    .with_arg("effect", ename)
+                    .with_symbol(ename)
+                    .with_hint_key("E_DUP_USES_EFFECT.hint"),
+                );
             }
         }
 
@@ -1034,7 +1046,11 @@ impl Checker {
 
                     let key = (from_state.clone(), event.clone());
                     let entry = handled.entry(key).or_insert((false, 0, false));
-                    if entry.0 || (guard.is_none() && entry.2) {
+                    // 同一 (状态, 事件) 禁止与 deny 冲突、禁止重复无守卫转移，也禁止混写无守卫与带 when 守卫转移。
+                    let conflicts = entry.0
+                        || (guard.is_none() && (entry.2 || entry.1 > 0))
+                        || (guard.is_some() && entry.2);
+                    if conflicts {
                         self.diags.push(
                             Diagnostic::error_key(
                                 "E_SM_DUPLICATE_TRANSITION",

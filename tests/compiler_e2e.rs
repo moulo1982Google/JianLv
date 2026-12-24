@@ -301,3 +301,117 @@ fn jian_lsp_subprocess_serves_diagnostics_and_definition_over_stdio() {
         "expected definition jump to line 0 (helper): {stdout}"
     );
 }
+
+#[test]
+fn duplicate_uses_effect_is_rejected() {
+    let src = r#"
+fn main() -> Int uses [Console, Console] {
+    Console.println("dup");
+    return 0;
+}
+"#;
+    let out = jian::check_source("dup_uses.jian", src);
+    assert!(out.has_errors());
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_DUP_USES_EFFECT"),
+        "expected E_DUP_USES_EFFECT, got: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn mixing_unguarded_and_guarded_transitions_is_rejected() {
+    let src = r#"
+state machine Gate {
+    initial state Open { v: Int }
+    terminal state Closed {}
+    event Close { force: Bool }
+
+    on Open + Close -> Closed {}
+    on Open + Close when event.force -> Closed {}
+}
+"#;
+    let out = jian::check_source("mixed_guards.jian", src);
+    assert!(out.has_errors());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "E_SM_DUPLICATE_TRANSITION"),
+        "expected E_SM_DUPLICATE_TRANSITION, got: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn negative_bps_literal_compiles_and_executes_with_real_rustc() {
+    let src = r#"
+fn adjust(px: Price, slip: Bps<-100..=100>) -> Price uses [] {
+    return px + px * slip;
+}
+
+fn main() -> Int uses [Console] {
+    let slip: Bps<-100..=100> = -50;
+    let adjusted: Price = adjust(10000, slip);
+    let expected: Price = 9950;
+    if adjusted == expected {
+        Console.println("negative bps ok");
+        return 0;
+    }
+    return 1;
+}
+"#;
+    let (rust_code, warnings) =
+        jian::compile_to_rust_bin("neg_bps.jian", src).expect("neg_bps.jian must compile");
+    assert!(warnings.is_empty(), "expected zero warnings: {warnings:?}");
+
+    let tmp_dir = std::env::temp_dir().join(format!("jian_neg_bps_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let rs_path = tmp_dir.join("neg_bps.rs");
+    let exe_path = tmp_dir.join(if cfg!(windows) {
+        "neg_bps.exe"
+    } else {
+        "neg_bps"
+    });
+    fs::write(&rs_path, rust_code).unwrap();
+
+    let compile = Command::new("rustc")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("rustc");
+    assert!(
+        compile.status.success(),
+        "neg_bps.rs failed to compile:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&exe_path).output().expect("run neg_bps");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("negative bps ok"), "unexpected stdout: {stdout}");
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cli_help_and_version_exit_zero() {
+    let exe = env!("CARGO_BIN_EXE_jian");
+
+    let ver = Command::new(exe).arg("--version").output().expect("version");
+    assert!(ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver.stdout).contains("jian 0.1.0"),
+        "unexpected version output: {}",
+        String::from_utf8_lossy(&ver.stdout)
+    );
+
+    let help = Command::new(exe).arg("-h").output().expect("help");
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stderr).contains("jian lsp"),
+        "expected lsp in usage: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+}

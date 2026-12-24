@@ -430,18 +430,21 @@ flowchart LR
 
 | 模块路径 | 核心职责 |
 | :--- | :--- |
-| `src/diag.rs` | 定义 `Span`、`Severity`（`Error`/`Warning`）、`Diagnostic` 结构、文本格式化 `Display` 及手写零依赖 JSON 序列化器 `diagnostics_to_json`。 |
+| `src/i18n.rs` | 外置多语言诊断配置表引擎，内置加载 `locales/zh.messages` 与 `locales/en.messages`（默认 `zh`），支持 `--lang zh\|en`、`JIAN_LANG` 与 `--locale-file <path>` 运行时覆盖，附带中英 Key 100% 对齐单测。 |
+| `src/diag.rs` | 定义 `Span`、`Severity`（`Error`/`Warning`）、基于 i18n Key 的 `Diagnostic` 结构、文本格式化 `format_text` 及手写零依赖 JSON 序列化器 `diagnostics_to_json_with_catalog`。 |
 | `src/lexer.rs` | 单遍字节/UTF-8 词法扫描器，产出 `Vec<Token>` 或汇总全部词法错误（不因首个非法字符中断）。 |
 | `src/ast.rs` | 定义不可变语法树节点：`Program`、`Item`（`Effect`/`Fn`/`StateMachine`）、`TypeRef`、`Stmt`、`Expr`、`TransitionRule` 等。 |
 | `src/parser.rs` | 手写递归下降语法分析器；遇到顶层声明语法错误时通过 `sync_top_level()` 同步到下一个 `effect`/`fn`/`state`/`EOF`，单次运行可报告多个顶层语法错误。 |
-| `src/checker.rs` | 两遍式静态语义检查器：**Pass 1 (`collect_sigs`)** 预注入 `Console` 并收集所有顶层 `effect`/`fn`/`state machine` 签名（因此函数支持前向调用与递归）；**Pass 2 (`check_items`)** 校验契约、控制流返回完备性、表达式类型/量纲/值域、副作用传递性与 Typestate 状态机。 |
-| `src/codegen.rs` | Rust 代码生成器，输出携带 `#![forbid(unsafe_code)]` 的自包含 Rust 模块。 |
+| `src/checker.rs` | 两遍式静态语义检查器：**Pass 1 (`collect_sigs`)** 预注入 `Console` 并收集所有顶层 `effect`/`fn`/`state machine` 签名（因此函数支持前向调用与递归）；**Pass 2 (`check_items`)** 校验契约、控制流返回完备性、表达式类型/量纲/值域、副作用传递性与重复声明拦截，以及 Typestate 状态机。 |
+| `src/codegen.rs` | Rust 代码生成器，输出携带 `#![forbid(unsafe_code)]` 的自包含 Rust 模块（含 `Price`/`Qty`/`Bps` 透明包装与 `Neg` 实现）。 |
+| `src/lsp.rs` | 零依赖内置语言服务器（LSP over stdio JSON-RPC 2.0 `Content-Length` 帧），提供实时 UTF-16 诊断、悬停提示、大纲、跳转定义与点号补全。 |
 | `src/lib.rs` | 编译器库门面，对外暴露 `check_source`、`compile_to_rust` 与 `compile_to_rust_bin`（负责校验 `main` 签名并包装可执行入口）。 |
-| `src/main.rs` | CLI 命令行驱动程序，实现 `jian check`、`jian compile` 与 `jian run` 子命令。 |
+| `src/main.rs` | CLI 命令行驱动程序，实现 `jian check`、`jian compile`、`jian run`、`jian lsp` 与 `-h`/`--help`/`-V`/`--version`。 |
+| `editors/vscode/` | 零 `node_modules` 依赖的 VS Code 插件（TextMate 语法高亮、代码片段、LSP 客户端、`F5` 与 `launch.json` 运行启动器及离线 `.vsix` 打包脚本 `scripts/package-vsix.mjs`）。 |
 
-### 7.2 完整诊断错误码与警告码总表（全量 49 项：48 Error + 1 Warning）
+### 7.2 完整诊断错误码与警告码总表（全量 50 项：49 Error + 1 Warning）
 
-下表严格对应 `src/lexer.rs`、`src/parser.rs`、`src/checker.rs` 与 `src/lib.rs` 中出现的全部 49 个诊断码，无一遗漏：
+下表严格对应 `src/lexer.rs`、`src/parser.rs`、`src/checker.rs` 与 `src/lib.rs` 中出现的全部 50 个诊断码，无一遗漏：
 
 #### 7.2.1 词法分析阶段 (`src/lexer.rs` — 4 项)
 | 诊断码 | 级别 | 触发条件 | 附带扩展字段 |
@@ -463,7 +466,7 @@ flowchart LR
 | `E_PARSE_SM_ITEM` | `error` | `state machine { ... }` 块内出现 `state`/`initial`/`terminal`/`event`/`on`/`deny` 以外的项 | — |
 | `E_PARSE_EXPR` | `error` | 在需要主表达式的位置遇到无法起始表达式的 Token | `expected`, `found` |
 
-#### 7.2.3 静态语义、类型、能力、契约与状态机阶段 (`src/checker.rs` — 33 Error + 1 Warning)
+#### 7.2.3 静态语义、类型、能力、契约与状态机阶段 (`src/checker.rs` — 34 Error + 1 Warning)
 | 诊断码 | 级别 | 触发条件 | 附带扩展字段 |
 | :--- | :--- | :--- | :--- |
 | `E_INVALID_RANGE` | `error` | `Bps<min..=max>` 类型声明中下界大于上界（`min > max`） | `fix_hint` |
@@ -473,6 +476,7 @@ flowchart LR
 | `E_DUP_SM` | `error` | 重复声明同名顶层状态机 `state machine` | `symbol` |
 | `E_DUP_PARAM` | `error` | 同一函数形参列表中存在重名参数 | — |
 | `E_UNKNOWN_EFFECT` | `error` | 函数 `uses [...]` 引用未声明的 `effect`，或表达式调用未声明的 `Effect.method(...)` | `symbol`, (`fix_hint` 仅 `uses` 处) |
+| `E_DUP_USES_EFFECT` | `error` | 同一函数的 `uses [...]` 列表重复声明相同 `effect` | `symbol`, `fix_hint` |
 | `E_UNKNOWN_EFFECT_METHOD` | `error` | 调用已存在 `effect`（含 `Console`）上未定义的方法名 | `symbol` |
 | `E_EFFECT_VIOLATION` | `error` | 直接调用未在 `uses [...]` 声明的 `Effect.method`，或调用了拥有更多副作用的函数，或在契约/状态机纯上下文中触发副作用 | `symbol`, `expected`, `found`, `fix_hint` |
 | `E_CONTRACT_TYPE` | `error` | `requires` 或 `ensures` 契约表达式求值结果不是 `Bool` | `expected`, `found` |
@@ -608,24 +612,26 @@ flowchart LR
 ### 8.3 CLI 命令行参考（锚定 `src/main.rs`）
 
 ```text
-Jian (简律) v0.1.0 — AI-First Compiler
-Usage:
-  jian check [--format json|text] <file.jian>
-  jian compile [--format json|text] <file.jian> [-o <out.rs>]
-  jian run <file.jian>
+简律 (Jian) v0.1.0 — AI-First 编译器
+用法:
+  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian>
+  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian> [-o <输出.rs>]
+  jian run [--lang zh|en] [--locale-file <配置表>] <文件.jian>
+  jian lsp [--lang zh|en] [--locale-file <配置表>]
 ```
 
-| 子命令 | 支持选项 | 行为说明 |
+| 子命令 / 选项 | 支持选项 | 行为说明 |
 | :--- | :--- | :--- |
-| `jian check` | `--format json\|text`（默认 `text`）、`-h` / `--help` | 仅执行词法、语法与全部静态语义检查。`text` 模式下无诊断时向 `stdout` 输出 `OK: <file> passed all Jian static checks.`，有诊断时向 `stderr` 打印；`json` 模式下始终向 `stdout` 输出诊断 JSON。 |
-| `jian compile` | `--format json\|text`、`-o <out.rs>` / `--out <out.rs>`、`-h` / `--help` | 静态检查通过后生成 Rust 代码。指定 `-o`/`--out` 时写入目标文件（非 `json` 模式下打印 `Compiled <file> -> <out.rs>`）；未指定 `-o` 时直接将生成的 Rust 源码打印至 `stdout`。 |
-| `jian run` | `--format json\|text`、`-h` / `--help` | 校验并包装 `main` 入口，调用系统 `rustc -O` 编译并运行原生二进制。若静态检查或入口校验失败（`Err`），支持按 `--format json` 向 `stdout` 输出错误 JSON；若构建成功（`Ok`），编译期 `Warning` 始终以文本打印至 `stderr`（保持 `stdout` 专供目标程序输出），并原样透传子进程退出码。 |
-| `jian <subcmd> -h\|--help` | — | 由于 `src/main.rs` 将首个位置参数 `args[0]` 固定解析为子命令并从 `args[1..]` 开始扫描选项，`jian <subcmd> -h`（或 `--help`）会向 `stderr` 打印帮助信息并以退出码 `0` 退出；而裸敲 `jian -h` / `jian --help` 会因缺少输入文件参数落入 `usage()` 并以退出码 `2` 退出。 |
+| `jian check` | `--lang zh\|en`（默认 `zh`，可由 `JIAN_LANG` 覆写）、`--locale-file <配置表>`、`--format json\|text`（默认 `text`）、`-h`/`--help` | 仅执行词法、语法与全部静态语义检查。`text` 模式下无诊断时按所选语言表输出通过提示，有诊断时向 `stderr` 打印；`json` 模式下始终向 `stdout` 输出结构化诊断 JSON。 |
+| `jian compile` | `--lang zh\|en`、`--locale-file <配置表>`、`--format json\|text`、`-o <out.rs>` / `--out <out.rs>` | 静态检查通过后生成 Rust 代码。指定 `-o`/`--out` 时写入目标文件；未指定 `-o` 时直接将生成的 Rust 源码打印至 `stdout`。 |
+| `jian run` | `--lang zh\|en`、`--locale-file <配置表>`、`--format json\|text` | 校验并包装 `main` 入口，调用系统 `rustc -O` 编译并运行原生二进制。失败时按 `--format` 输出诊断；成功时透传子进程退出码。 |
+| `jian lsp` | `--lang zh\|en`、`--locale-file <配置表>` | 启动零依赖内置 LSP 服务（`stdio` JSON-RPC 2.0 `Content-Length` 帧），为 VS Code 插件提供实时诊断、悬停文档、大纲、跳转定义与补全。 |
+| `jian -h` / `--help` / `-V` / `--version` | — | 顶层直接打印帮助（`stderr`）或版本号 `jian 0.1.0`（`stdout`），均以退出码 `0` 正常退出。 |
 
 - **进程退出码约定**：
-  - `0`：`check` / `compile` 成功（含仅有 `Warning` 的情形），`jian <subcmd> -h|--help` 正常打印帮助，或 `jian run` 目标程序返回 `0`；
-  - `1`：源码存在编译期 `Error`、文件读写失败、`rustc` 编译/启动失败，或 `jian run` 子进程异常终止无退出码（`rs.code().unwrap_or(1)`）；
-  - `2`：命令行参数错误（未传参数、裸敲 `jian -h`、未知子命令、未知 `-*` 选项、`--format`/`-o` 缺少参数值或未提供 `<file.jian>`）；
+  - `0`：`check` / `compile` 成功（含仅有 `Warning` 的情形）、`jian -h`/`--help`/`-V`/`--version` 正常输出、`jian lsp` 收到 `shutdown` 后收到 `exit`，或 `jian run` 目标程序返回 `0`；
+  - `1`：源码存在编译期 `Error`、文件或配置表读写失败、`rustc` 编译/启动失败、`jian lsp` 未经 `shutdown` 直接收到 `exit`，或 `jian run` 子进程异常终止无退出码；
+  - `2`：命令行参数错误（未传参数、未知子命令、未知 `-*` 选项、选项缺少参数值或未提供 `<file.jian>`）；
   - `code as i32`（任意退出码）：`jian run` 目标程序正常执行完毕时，原样透传 `fn main() -> Int` 返回的退出码（`std::process::exit(code as i32)`）。
 
 ---
@@ -641,15 +647,14 @@ Usage:
 4. **定点数溢出策略尚未完全统一且无显式精度元数据**：`Price` 与 `Qty` 的加减、取负及 `mul_int` 采用饱和算术（`saturating_*`），而 `mul_qty` 与 `mul_bps` 在 `i128` 中间计算后通过 `as i64` 截断回 64 位，`div_int` 则使用原生 `/`（若运行时传入除数变量 `0` 或 `i64::MIN / -1` 会触发 Rust panic）；此外 `Price`/`Qty` 尚未在类型参数中携带小数位刻度（Scale/Tick）元数据。
 5. **负整数字面量与比较的语法细节限制**：
    - 词法层先按正 `i64` 解析数字再结合一元 `-`，故字面量 `-9223372036854775808`（`i64::MIN`）在词法阶段会因正数部分溢出 `i64::MAX` 触发 `E_LEX_INT_OVERFLOW`；
-   - `Bps<min..=max>` 的编译期常量注入仅识别字面量 `N` 与 `-N`（不折叠 `2 + 3` 等常量算术表达式）；且后端 `codegen.rs` 为 `Price` 与 `Qty` 实现了 `std::ops::Neg`，但**尚未为 `Bps` 实现 `std::ops::Neg`**，因此将负字面量（如 `-5`）直接赋给含负区间的 `Bps<-10..=10>` 虽能通过 `checker.rs`，但在 `rustc` 编译生成的 `(-Bps(5_i64))` 时会报缺少 `Neg` 实现；
+   - `Bps<min..=max>` 的编译期常量注入仅识别字面量 `N` 与 `-N`（不折叠 `2 + 3` 等常量算术表达式）；`codegen.rs` 已为 `Price`、`Qty` 与 `Bps` 统一实现 `std::ops::Neg`，支持负基点字面量（如 `-50`）编译执行；
    - `Price`、`Qty`、`Bps` 与无量纲整数字面量直接比较仅对常量 `0` 开放（如 `px > 0`），与非零阈值比较必须先绑定具名量纲变量。
 
 ### 9.2 控制流、可变性与模块系统边界
 1. **纯不可变绑定与无循环语句**：`let` 绑定不可变（无 `let mut` 与重赋值语句 `x = expr;`，仅支持同名 `let` 变量遮蔽），且尚无 `while`、`for`、`loop` 循环与 `match` 模式匹配语句。
 2. **单文件编译单元与极简内置库**：尚无 `mod`、`import`/`use`、`pub` 可见性控制及跨文件符号解析；内置标准能力仅有 `Console`（无内置字符串拼接/格式化插值、`abs`/`min`/`max` 数学原语或文件/网络标准库）；`jian run` 暂不支持自动装配自定义 Effect（触发 `E_UNSUPPORTED_MAIN_EFFECT`）。
-3. **重复声明同一函数能力的去重差异**：若函数签名重复书写同一能力（如 `uses [Clock, Clock]`），`checker.rs` 使用 `HashSet` 去重通过检查，而 `codegen.rs` 遍历原始 `Vec` 会生成重名形参 `__eff_clock`，需在后续版本补充重复 `uses` 项的静态诊断。
 
 ### 9.3 形式化验证深度与工具链边界
 1. **契约与精化类型尚无 SMT 符号证明器支撑**：`requires` 与 `ensures` 在编译期仅拦截字面量恒假（`false` -> `E_CONTRACT_UNSAT`），尚未引入区间抽象解释或 SMT 求解器证明算术蕴含关系，复杂契约依赖运行时 `assert!` 保障。
-2. **`when` 守卫完备性与顺序未做静态证明**：当同一 `(State, Event)` 使用多条 `when` 守卫分支时，编译器尚不静态证明守卫条件的逻辑析取永真性（`g1 || g2`）或互斥性，而是依靠运行时 `Err(<Name>Error::NoMatchingGuard)` 安全兜底；此外，若用户在同一 `(State, Event)` 下将无守卫 `on` 写在有守卫 `on` **之前**，`checker.rs` 目前仅拦截第二条无守卫规则而未报错，会导致 `codegen.rs` 生成块尾表达式后紧跟 `if` 的非法 Rust 语法。
-3. **工具链与调试映射**：`jian run` 依赖宿主环境已安装 `rustc`，尚无原生 Cranelift/LLVM 代码生成后端、增量编译缓存、从生成 `.rs` 映射回 `.jian` 行号的 Source Map、LSP 语言服务器或 `jian fmt` 自动格式化工具。
+2. **`when` 守卫完备性尚未静态证明**：当同一 `(State, Event)` 使用多条 `when` 守卫分支时，编译器尚不静态证明守卫条件的逻辑析取永真性或互斥性，而是依靠运行时 `Err(<Name>Error::NoMatchingGuard)` 安全兜底；同一 `(State, Event)` 混写无守卫 `on` 与带 `when` 守卫 `on` 已在 `v0.1.0` 静态拦截（`E_SM_DUPLICATE_TRANSITION`）。
+3. **后端与调试映射**：`v0.1.0` 已提前内置初版 `jian lsp` 与本地 VS Code `.vsix` 插件（含语法高亮、实时诊断与 `F5` 运行启动器），但 `jian run` 仍依赖宿主 `rustc`，尚无纯 Rust `jian-vm` 字节码引擎、Cranelift JIT、增量编译缓存、DAP 源码断点调试或 `jian fmt` 自动格式化工具（详见 `docs/roadmap-to-1.0.md` Rev.4）。
