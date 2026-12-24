@@ -50,6 +50,9 @@
    - **L4 底层内存安全探针**（Miri + ASan/TSan + Counting Allocator 实锤冷状态 0 堆分配）；
    - **L5 混沌热更与长时压测**（持续高 QPS + 周期注入坏热更包/超 Fuel/回滚 + RSS 内存曲线监控）；
    - **L6 独立高强度模型对抗审码** + **生产观测底座**（JIT SourceMap 源码行号回溯、内置热更版本/函数耗时/Arena 水位指标、停服升级冷状态 Schema 版本演进、VS Code DAP 断点调试）。
+7. **防 C++ 化膨胀铁律（1.0 核心克制红线）**：
+   - **明确收入 1.0 核心的 6 项高杠杆原语**（仅此 6 项，严防特性蔓生）：① `Option<T>`/`Result<T, E>` + `?`；② 面向表达式的 `match`/`if` 直接求值（保留函数末尾显式 `return`）；③ 精确位宽整数 `I8..I64`/`U8..U64`（默认业务别名 `Int = I64`，禁隐式截断）；④ 状态机/句柄/容器的默认 Move 语义（**绝不引入 Rust `'a` 显式生命周期标注**）；⑤ 极简 `trait` 接口组合（**禁 GAT、禁高阶生命周期、禁类继承**）；⑥ 惰性 `Iterator`（适配器/消费者分离 + 未消费 `#[must_use]` 告警，业务链式方法全部留在业务库，不进语言核心）。
+   - **新特性准入“三问熔断闸”**：① 能否用库或 `effect` 解决？能就不进核心语法；② 是否会拖复杂单文件前端或破坏单一规范写法？③ 是否会拖慢主线抵达 `1.0.0`（尤其是 Step 1→4 的 `jian-vm` + JIT + 热更闭环）？凡触及膨胀红线，审卷阶段一律直接【驳】，确保简律小而锋利、按期抵达 `1.0.0`。
 
 ---
 
@@ -99,7 +102,7 @@ flowchart LR
 
 ### 2.1 Step 1 (`v0.2.0`)：核心代数类型、定点量纲、模块防火墙与 `std::core` 基座
 
-- **类型与控制流**：补齐 `Unit`、`struct`、`enum`、`Option<T>`、`Result<T, E>`、穷尽 `match`（`E_MATCH_NON_EXHAUSTIVE`）、`else if`、通用字段访问、定长无堆栈容器 `Array<T, N>` / `Slice<T>` / `FixedStr<N>` / `RingBuf<T, N>` 以及有界终止循环 `for`（纯内核不提供无界 `while true`）。
+- **类型、表达式与核心原语**：补齐 `Unit`、`struct`、`enum`、`Option<T>`、`Result<T, E>` + `?`、面向表达式的穷尽 `match` / `if` 求值（`E_MATCH_NON_EXHAUSTIVE`，保留函数末尾显式 `return`）、`else if`、通用字段访问、精确位宽整数 `I8..I64 / U8..U64`（`Int` 为 `I64` 别名，禁隐式截断）、定长无堆栈容器 `Array<T, N>` / `Slice<T>` / `FixedStr<N>` / `RingBuf<T, N>`、有界终止循环 `for`（纯内核不提供无界 `while true`）、状态机与句柄的默认 Move 语义（无 `'a` 生命周期标注），以及极简 `trait` 与惰性 `Iterator` 基础协议（适配器/消费者分离 + 未消费 `#[must_use]` 告警）。
 - **`10^8` 定点量纲体系**：一等声明 `unit Price = Fixed<scale = 8>;`、`Qty`、`Notional` 与无浮点十进制字面量（`3500.50_px`），统一 `i128` 中间积缩放与溢出检查，修复 `i64::MIN` 边界与 `Bps` 取负，并将精化区间推广至通用整数/定点。
 - **状态机一等化与冷/热模块边界**：`state machine` 进入类型命名空间支持值传递与 `step()`；引入 `state module` / `hotfix module` 语法与检查（`E_HOTFIX_STATEFUL`、`E_HOTFIX_FORBIDDEN_EFFECT`），仅允许 `hotfix -> state` 单向只读 `reads [StateView]`。
 - **大工程模块防火墙与工具**：文件路径即模块名、三档可见性（私有 / `pub(pkg)` / `pub`）、严禁 `import *`、包间强 DAG 无环、`Jian.toml` / `Jian.lock` 与零配置 `jian fmt`。
