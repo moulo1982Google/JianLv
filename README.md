@@ -101,5 +101,5 @@ code --install-extension editors/vscode/jian-lang-0.1.0.vsix
 * [`SKILL.md`](./SKILL.md)：当前版本合法语法速查表（写 `.jian` 前先看这页，防跑偏）
 * [`AGENTS.md`](./AGENTS.md)：仓库协作规矩、全中文注释/提交规范与验证门禁
 * [`docs/design-0.1.0.md`](./docs/design-0.1.0.md)：`v0.1.0` 原型详细设计文档
-* [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)：`v0.1.0 -> v1.0.0` 九阶段工程路线图（Rev.3）
+* [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)：`v0.1.0 -> v1.0.0` 九阶段工程路线图（Rev.4 · 一核三态与纯 Rust VM/JIT/无栈协程定案版）
 * [`locales/`](./locales)：外置中英文报错配置表
