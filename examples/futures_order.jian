@@ -9,7 +9,8 @@ effect BrokerIo {
 }
 
 // 纯函数：uses [] 保证编译期禁止碰时钟、IO 或任何外部状态
-fn calc_notional(px: Price, qty: Qty) -> Price
+// Step 1A 起 Price 与 Qty 为 10^8 定点量纲，Price * Qty -> Notional
+fn calc_notional(px: Price, qty: Qty) -> Notional
     uses []
     requires px > 0
     requires qty > 0
@@ -19,7 +20,7 @@ fn calc_notional(px: Price, qty: Qty) -> Price
 }
 
 // 精化值域类型：fee_bps 必须落在 0..=1000 bps (0% ~ 10%)
-fn calc_fee(notional: Price, fee_bps: Bps<0..=1000>) -> Price
+fn calc_fee(notional: Notional, fee_bps: Bps<0..=1000>) -> Notional
     uses []
     requires notional >= 0
     ensures result >= 0
@@ -27,18 +28,18 @@ fn calc_fee(notional: Price, fee_bps: Bps<0..=1000>) -> Price
     return notional * fee_bps;
 }
 
-fn net_cost(px: Price, qty: Qty) -> Price
+fn net_cost(px: Price, qty: Qty) -> Notional
     uses []
     requires px > 0
     requires qty > 0
 {
-    let notional: Price = calc_notional(px, qty);
-    let fee: Price = calc_fee(notional, 5);
+    let notional: Notional = calc_notional(px, qty);
+    let fee: Notional = calc_fee(notional, 5);
     return notional + fee;
 }
 
 // 副作用显式声明：只有声明了 uses [Clock, BrokerIo] 才能读时间与发单
-fn submit_checked(symbol: Str, px: Price, qty: Qty, max_notional: Price) -> Bool
+fn submit_checked(symbol: Str, px: Price, qty: Qty, max_notional: Notional) -> Bool
     uses [Clock, BrokerIo]
     requires px > 0
     requires qty > 0
@@ -47,7 +48,7 @@ fn submit_checked(symbol: Str, px: Price, qty: Qty, max_notional: Price) -> Bool
     if ts <= 0 {
         return false;
     }
-    let notional: Price = calc_notional(px, qty);
+    let notional: Notional = calc_notional(px, qty);
     if notional > max_notional {
         return false;
     }

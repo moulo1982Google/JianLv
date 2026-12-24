@@ -3,7 +3,7 @@
 > **文档定位**：本文档是 **简律 (`JianLv`, `https://github.com/moulo1982Google/JianLv.git`)** 的唯一架构与演进总纲，旨在保证任何新会话或协作者打开本文件即可完整承接全部架构决断、设计边界与阶段门禁。
 >
 > **演进靶子（三大真实工程试金石）**：
-> 1. **游戏服务端框架 `TiangZ` (`v0.8.1`) + `TiangZ-DBProxy` (`v0.8.1`)**：保留其纯 Rust 网络/邮箱/Native Worker/DBProxy 底座，以纯 Rust `jian-vm`（分层 JIT + 单线程有界无栈协程 + 原生 Model/Hotfix 分离）平替即将停维护的 `deno_core`/V8 + TypeScript 业务层；
+> 1. **游戏服务端框架 `TiangZ` (`v0.8.2`) + `TiangZ-DBProxy` (`v0.8.1`)**：保留其纯 Rust 网络/邮箱/Native Worker/DBProxy 底座，以纯 Rust `jian-vm`（分层 JIT + 单线程有界无栈协程 + 原生 Model/Hotfix 分离）平替即将停维护的 `deno_core`/V8 + TypeScript 业务层；
 > 2. **确定性期货量化引擎 `rust_quant`**：`10^8` 定点算术、零堆分配冷核风控/OMS 与不丢 K 线热态的在线策略热更；
 > 3. **通用 Web 服务、桌面单文件 App 与轻量脚本**：一份 `.jbc` + `jian-vm` 内核覆盖单文件可热更桌面 `.exe`、HTTP `request handler` 服务与 `jian run a.jian` 类 Python 极速脚本。
 

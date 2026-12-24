@@ -12,23 +12,77 @@ ui.usage = 简律 (Jian) v0.1.0 — AI-First 编译器\n用法:\n  jian check [-
 # 词法诊断
 E_LEX_ESCAPE.msg = 不支持的转义字符 '\{ch}'
 E_LEX_UNTERMINATED_STR.msg = 字符串字面量未闭合
-E_LEX_INT_OVERFLOW.msg = 整数字面量 '{raw}' 超出 i64 范围
+E_LEX_INT_OVERFLOW.msg = 整数字面量 '{raw}' 超出 u128 范围
 E_LEX_UNEXPECTED_CHAR.msg = 非法字符 '{ch}'
+E_LEX_INVALID_NUMBER.msg = 非法数字格式 '{raw}'
+E_LEX_INVALID_NUMBER.hint = 数字分隔仅允许单下划线且后缀必须以 `_` 开头（如 `42_u32`、`3500.50_px`）
+E_LEX_FLOAT_FORBIDDEN.msg = 禁止无定点后缀的裸浮点字面量 '{raw}'
+E_LEX_FLOAT_FORBIDDEN.hint = 简律禁用二进制浮点数，请使用显式定点后缀（如 `{raw}_px` 或 `{raw}_qty`）
 
 # 语法诊断
 E_PARSE_EXPECTED.msg = 语法错误：此处应为 {expected}
 E_PARSE_EXPECTED_IDENT.msg = 语法错误：此处应为标识符（{role}）
-E_PARSE_TOP_LEVEL.msg = 顶层仅允许声明 `effect`、`fn` 或 `state machine`
-E_PARSE_EXPECTED_INT.msg = 此处应为整数边界值
+E_PARSE_TOP_LEVEL.msg = 顶层仅允许声明 `effect`、`fn`、`state machine`、`struct`、`enum` 或 `unit`
+E_PARSE_EXPECTED_INT.msg = 此处应为整数常量或标量界值
 E_PARSE_UNKNOWN_TYPE.msg = 未知类型 '{ty}'
 E_PARSE_MISSING_USES.msg = 函数 '{name}' 必须显式声明副作用 `uses [...]`（纯函数请写 `uses []`）
 E_PARSE_MISSING_USES.hint = 纯函数请补充 `uses []`，带副作用的函数请写 `uses [EffectName]`
 E_PARSE_SM_ITEM.msg = 状态机内仅允许声明 `state`、`initial state`、`terminal state`、`event`、`on` 或 `deny`
 E_PARSE_EXPR.msg = 此处应为表达式
+E_PARSE_PATTERN.msg = 此处应为合法 `match` 模式
+E_PARSE_RETURN_VALUE.msg = `return` 必须显式携带返回值表达式（`Unit` 函数请写 `return ();`）
+E_PARSE_RETURN_VALUE.hint = 若函数返回 `Unit`，请显式写作 `return ();`
 
 # 类型、区间与契约诊断
-E_INVALID_RANGE.msg = 非法 Bps 区间 `{min}..={max}`（下界不能大于上界）
-E_INVALID_RANGE.hint = 请确保区间满足 min <= max
+E_INVALID_RANGE.msg = 非法精化区间 `{min}..={max}`（下界不能大于上界或类型不支持区间精化）
+E_INVALID_RANGE.hint = 请确保区间满足 min <= max 且仅用于整数、定点或 Bps 类型
+E_DUP_TYPE.msg = 重复声明类型 '{name}'
+E_RESERVED_TYPE_NAME.msg = 禁止覆写内置保留类型名 '{name}'
+E_DUP_FIELD.msg = '{owner}' 中存在重复字段 '{field}'
+E_DUP_VARIANT.msg = 枚举 '{enum_name}' 中存在重复变体 '{variant}'
+E_RECURSIVE_TYPE.msg = 类型 '{name}' 存在直接或间接无限尺寸递归包含
+E_TYPE_TOO_LARGE.msg = 类型 '{ty}' 静态栈尺寸估算为 {size} 字节，超出 {limit} 字节硬上限
+E_INVALID_FIXED_SCALE.msg = 定点精度 scale={scale} 超出允许范围 0..={max}
+E_DUP_UNIT_SUFFIX.msg = 定点后缀 '_{suffix}' 与整数后缀或其他已声明单位冲突
+E_FIXED_PRECISION.msg = 定点字面量 '{val}' 的小数位数超出目标单位精度 scale={scale}
+E_FIXED_OVERFLOW.msg = 定点字面量 '{val}' 按单位 '{unit}' 缩放后超出 i64 范围
+E_FIXED_LITERAL_REQUIRED.msg = 定点单位 '{unit}' 禁止使用非零裸整数字面量 '{val}'
+E_FIXED_LITERAL_REQUIRED.hint = 请显式带定点后缀（如 `3500_px` / `3500.00_px`）或使用 `{unit}::from_raw(...)`
+E_INT_LITERAL_RANGE.msg = 整数字面量 '{val}' 超出目标类型 '{ty}' 的合法值域
+E_RANGE_OVERFLOW.msg = 精化类型 '{ty}' 区间运算溢出基类型边界
+E_LOSSY_CONVERSION.msg = `{src} -> {dst}` 存在潜在精度损失或符号越界，禁止调用 `from`
+E_LOSSY_CONVERSION.hint = 请改用安全检查转换 `{dst}::try_from(...)` 并处理返回的 `Option<{dst}>`
+E_INVALID_CAPACITY.msg = 容器 `{kind}` 容量 {cap} 非法（允许范围：1..={max}）
+E_SLICE_ESCAPE.msg = 非逃逸视图 `Slice<T>` 非法逃逸（禁止出现在返回值、字段、容器、非法嵌套或越出源变量词法作用域）
+E_SLICE_ESCAPE.hint = `Slice<T>` 仅允许作为函数形参或短于源数组作用域的局部只读视图使用
+E_SLICE_ALIAS_MUTATION.loop.msg = 禁止在 `for` 循环遍历期间修改源容器 '{name}'
+E_SLICE_ALIAS_MUTATION.slice.msg = 禁止在局部视图 '{slice}' 仍处于活跃期时修改源变量 '{name}'
+E_ASSIGN_IMMUTABLE.var.msg = 禁止修改不可变绑定 '{name}'
+E_ASSIGN_IMMUTABLE.slice.msg = 禁止通过只读视图 `Slice` 修改 '{name}' 的元素
+E_ASSIGN_IMMUTABLE.rvalue.msg = 禁止对临时右值执行原地变更操作
+E_ASSIGN_IMMUTABLE.hint = 若需原地修改，请使用 `let mut` 声明本地可变变量且勿穿越 `Slice<T>`
+E_INVALID_ASSIGN_TARGET.msg = 赋值语句左侧不是合法左值目标
+E_INVALID_ASSIGN_TARGET.hint = 赋值左侧仅允许为变量、结构体字段或数组下标路径（如 `x`、`s.f`、`a[i]`）
+E_IF_EXPR_MISSING_ELSE.msg = 表达式位置的 `if` 必须包含 `else` 分支以保证求值类型完备
+E_MATCH_NON_EXHAUSTIVE.msg = `match` 未穷尽覆盖类型 '{ty}' 的所有取值（缺失模式示例：`{missing}`）
+E_MATCH_NON_EXHAUSTIVE.hint = 请补齐缺失分支或添加通配分支 `_ => ...`
+W_MATCH_UNREACHABLE_ARM.msg = 该 `match` 分支已被前置分支完全覆盖，永远不可达
+E_PAT_UNKNOWN_FIELD.msg = 模式解构 '{owner}' 引用了不存在的字段 '{field}'
+E_PAT_MISSING_FIELD.msg = 模式解构 '{owner}' 遗漏了字段 '{field}'（若需忽略其余字段请写 `..`）
+E_PAT_DUP_BINDING.msg = 同一模式中重复绑定了同名变量 '{name}'
+E_PAT_OR_BINDING_MISMATCH.msg = 或模式 `P1 | P2` 各备选分支绑定的变量集合或类型不一致
+E_TRY_NON_RESULT.msg = `?` 运算符仅可用于 `Option<T>` 或 `Result<T, E>`，实际类型为 {ty}
+E_TRY_RETURN_MISMATCH.msg = `?` 传播类型与当前函数返回类型不兼容（期望返回 {expected}，实际返回 {found}）
+E_TRY_FORBIDDEN_CONTEXT.msg = 禁止在 `requires`、`ensures`、`when` 或状态字段初始化纯上下文中使用 `?`
+E_FORBIDDEN_CONTROL_FLOW.msg = 禁止在 `requires`、`ensures`、`when` 或状态字段初始化纯上下文中使用 `return` / `break` / `continue`
+E_TYPE_ANNOTATION_NEEDED.msg = 无法从上下文推导 '{expr}' 的类型参数，请显式标注类型或使用泛型路径
+E_LOOP_CONTROL_OUTSIDE.msg = `break` / `continue` 仅允许出现在 `for` 循环体内部
+E_STRUCT_MISSING_FIELD.msg = 构造 '{owner}' 遗漏必填字段 '{field}'
+E_STRUCT_EXTRA_FIELD.msg = 构造 '{owner}' 包含未知字段 '{field}'
+E_STRUCT_DUP_FIELD.msg = 构造 '{owner}' 重复初始化字段 '{field}'
+E_UNKNOWN_VARIANT.msg = 枚举 '{enum_name}' 不存在变体 '{variant}'
+E_UNKNOWN_FIELD.msg = 类型 '{ty}' 不存在字段 '{field}'
+E_UNKNOWN_METHOD.msg = 类型 '{ty}' 不存在方法 '{method}'
 E_DUP_EFFECT.msg = 重复声明副作用 '{name}'
 E_DUP_EFFECT_METHOD.msg = 副作用 '{effect}' 中重复声明方法 '{method}'
 E_DUP_FN.msg = 重复声明函数 '{name}'
@@ -46,10 +100,10 @@ E_CONTRACT_UNSAT.requires.msg = `requires false` 恒为假，编译期判定永�
 E_CONTRACT_UNSAT.ensures.msg = `ensures false` 恒为假，编译期判定永不可满足
 E_MISSING_RETURN.msg = 函数 '{fn_name}' 并非所有执行路径都有 `return` 返回值
 E_MISSING_RETURN.hint = 请补齐返回 {ret_ty} 类型的 `return` 语句
-E_RANGE_VIOLATION.lit.msg = 值域越界：字面量 {val} 超出精化类型 `Bps<{min}..={max}>` 允许范围
-E_RANGE_VIOLATION.lit.hint = 请传入 [{min}, {max}] 闭区间内的整数
-E_RANGE_VIOLATION.subrange.msg = 区间不兼容：`Bps<{fmin}..={fmax}>` 未被包含在目标 `Bps<{min}..={max}>` 内
-E_RANGE_VIOLATION.subrange.hint = 请收窄来源区间或将目标放宽至 `Bps<{wmin}..={wmax}>`
+E_RANGE_VIOLATION.lit.msg = 值域越界：字面量 {val} 超出精化区间 `{min}..={max}` 允许范围
+E_RANGE_VIOLATION.lit.hint = 请传入 [{min}, {max}] 闭区间内的值
+E_RANGE_VIOLATION.subrange.msg = 区间不兼容：来源区间 `{fmin}..={fmax}` 未被包含在目标 `{min}..={max}` 内
+E_RANGE_VIOLATION.subrange.hint = 请收窄来源区间或将目标放宽至 `{wmin}..={wmax}`
 E_TYPE_MISMATCH.assign.msg = 类型不匹配（位于 '{context}'）：期望 {expected}，实际为 {found}
 E_TYPE_MISMATCH.if_cond.msg = `if` 条件表达式必须为 Bool 类型
 E_TYPE_MISMATCH.neg.msg = 不能对 {ty} 类型取负

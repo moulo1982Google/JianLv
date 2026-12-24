@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use jian::diag::diagnostics_to_json_with_catalog;
 use jian::i18n::{Locale, MessageCatalog};
 use std::env;

@@ -91,18 +91,21 @@ impl BrokerIo for FakeBroker {
 }
 
 fn main() {
-    // 1. Pure unit & refinement math
-    let px = Price::new(3000);
-    let qty = Qty::new(10);
-    assert_eq!(calc_notional(px, qty), Price::new(30000));
-    assert_eq!(calc_fee(Price::new(30000), Bps::new_checked(5, 0, 1000).unwrap()), Price::new(15));
-    assert_eq!(net_cost(px, qty), Price::new(30015));
+    // 1. Pure unit & refinement math (10^8 fixed-point: Price * Qty -> Notional)
+    let px = Price::from_int(3000).unwrap();
+    let qty = Qty::from_int(10).unwrap();
+    assert_eq!(calc_notional(px, qty), Notional::from_int(30000).unwrap());
+    assert_eq!(
+        calc_fee(Notional::from_int(30000).unwrap(), Bps::new_checked(5, 0, 1000).unwrap()),
+        Notional::from_int(15).unwrap()
+    );
+    assert_eq!(net_cost(px, qty), Notional::from_int(30015).unwrap());
 
     // 2. Effectful capability-injected submission
     let clk = FakeClock(1_798_000_000);
     let brk = FakeBroker;
-    assert!(submit_checked(&clk, &brk, "rb2705".to_string(), px, qty, Price::new(50000)));
-    assert!(!submit_checked(&clk, &brk, "rb2705".to_string(), px, qty, Price::new(10000)));
+    assert!(submit_checked(&clk, &brk, "rb2705".to_string(), px, qty, Notional::from_int(50000).unwrap()));
+    assert!(!submit_checked(&clk, &brk, "rb2705".to_string(), px, qty, Notional::from_int(10000).unwrap()));
 
     // 3. Typestate FuturesOrder full lifecycle (including CancelRejected rollback!)
     let s0 = FuturesOrderState::PendingNew { intent_seq: 1, qty: Qty::new(5) };
@@ -351,8 +354,8 @@ fn adjust(px: Price, slip: Bps<-100..=100>) -> Price uses [] {
 
 fn main() -> Int uses [Console] {
     let slip: Bps<-100..=100> = -50;
-    let adjusted: Price = adjust(10000, slip);
-    let expected: Price = 9950;
+    let adjusted: Price = adjust(10000_px, slip);
+    let expected: Price = 9950_px;
     if adjusted == expected {
         Console.println("negative bps ok");
         return 0;

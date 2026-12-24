@@ -54,16 +54,19 @@ impl<'a> LspServer<'a> {
             match method {
                 "initialize" => {
                     if let Some(req_id) = id {
-                        let result = concat!(
-                            "{\"capabilities\":{",
-                            "\"textDocumentSync\":1,",
-                            "\"hoverProvider\":true,",
-                            "\"definitionProvider\":true,",
-                            "\"documentSymbolProvider\":true,",
-                            "\"completionProvider\":{\"triggerCharacters\":[\".\"]}",
-                            "},\"serverInfo\":{\"name\":\"jian-lsp\",\"version\":\"0.1.0\"}}"
+                        let result = format!(
+                            concat!(
+                                "{{\"capabilities\":{{",
+                                "\"textDocumentSync\":1,",
+                                "\"hoverProvider\":true,",
+                                "\"definitionProvider\":true,",
+                                "\"documentSymbolProvider\":true,",
+                                "\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\"]}}",
+                                "}},\"serverInfo\":{{\"name\":\"jian-lsp\",\"version\":\"{}\"}}}}"
+                            ),
+                            env!("CARGO_PKG_VERSION")
                         );
-                        write_response(writer, req_id, result)?;
+                        write_response(writer, req_id, &result)?;
                     }
                 }
                 "initialized" => {}
@@ -199,10 +202,7 @@ impl<'a> LspServer<'a> {
 
     fn build_document_symbols(&self, uri: &str, src: &str) -> String {
         let display = uri_to_display_name(uri);
-        let out = crate::check_source(&display, src);
-        let Some(prog) = out.program else {
-            return "[]".to_string();
-        };
+        let prog = crate::parse_source_lossy(&display, src);
 
         let mut buf = String::from("[");
         for (i, item) in prog.items.iter().enumerate() {
@@ -294,6 +294,66 @@ impl<'a> LspServer<'a> {
                         children
                     ));
                 }
+                Item::Struct(s) => {
+                    let range = span_to_lsp_range(s.span, src);
+                    let mut children = String::from("[");
+                    for (fi, f) in s.fields.iter().enumerate() {
+                        if fi > 0 {
+                            children.push(',');
+                        }
+                        let frange = span_to_lsp_range(f.span, src);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":{},\"kind\":8,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&f.name),
+                            json_quote(&f.ty.to_string()),
+                            frange,
+                            frange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"struct\",\"kind\":23,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&s.name),
+                        range,
+                        range,
+                        children
+                    ));
+                }
+                Item::Enum(e) => {
+                    let range = span_to_lsp_range(e.span, src);
+                    let mut children = String::from("[");
+                    for (vi, v) in e.variants.iter().enumerate() {
+                        if vi > 0 {
+                            children.push(',');
+                        }
+                        let vrange = span_to_lsp_range(v.span, src);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":\"variant\",\"kind\":22,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&v.name),
+                            vrange,
+                            vrange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"enum\",\"kind\":10,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&e.name),
+                        range,
+                        range,
+                        children
+                    ));
+                }
+                Item::Unit(u) => {
+                    let range = span_to_lsp_range(u.span, src);
+                    let detail = format!("Fixed<scale = {}>", u.scale);
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":{},\"kind\":25,\"range\":{},\"selectionRange\":{}}}",
+                        json_quote(&u.name),
+                        json_quote(&detail),
+                        range,
+                        range
+                    ));
+                }
             }
         }
         buf.push(']');
@@ -305,15 +365,14 @@ impl<'a> LspServer<'a> {
         let src = self.docs.get(&uri)?;
         let (word, qualifier) = word_at_position(src, line, character)?;
 
-        // 优先查询当前文档中声明的用户符号（函数、效应、状态机及其成员）。
+        // 优先查询当前文档中声明的用户符号（容错恢复，含未完结语句场景）。
         let display = uri_to_display_name(&uri);
-        if let Some(prog) = crate::check_source(&display, src).program {
-            if let Some(md) = lookup_program_hover(&prog, qualifier.as_deref(), &word, self.locale) {
-                return Some(format!(
-                    "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
-                    json_quote(&md)
-                ));
-            }
+        let prog = crate::parse_source_lossy(&display, src);
+        if let Some(md) = lookup_program_hover(&prog, qualifier.as_deref(), &word, self.locale) {
+            return Some(format!(
+                "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+                json_quote(&md)
+            ));
         }
 
         // 回退至内置关键字、类型与 Console 效应说明。
@@ -329,7 +388,7 @@ impl<'a> LspServer<'a> {
         let src = self.docs.get(&uri)?;
         let (word, qualifier) = word_at_position(src, line, character)?;
         let display = uri_to_display_name(&uri);
-        let prog = crate::check_source(&display, src).program?;
+        let prog = crate::parse_source_lossy(&display, src);
         let target_span = lookup_program_definition(&prog, qualifier.as_deref(), &word)?;
         let range = span_to_lsp_range(target_span, src);
         Some(format!(
@@ -347,16 +406,27 @@ impl<'a> LspServer<'a> {
             return "[]".to_string();
         };
         let display = uri_to_display_name(&uri);
-        let prog = crate::check_source(&display, src).program;
+        let prog = crate::parse_source_lossy(&display, src);
 
-        // 检测光标前是否紧跟 `<Effect>.` 点号成员补全。
-        if let Some(prefix_owner) = dot_prefix_before_cursor(src, line, character) {
-            return build_member_completions(&prefix_owner, prog.as_ref(), self.locale);
+        // 检测光标前是否紧跟 `<Effect>.` 或 `<Type>::`（含泛型实参如 `FixedStr<8>::`）成员补全。
+        if let Some((prefix_owner, is_colon_colon)) =
+            qualifier_prefix_before_cursor(src, line, character)
+        {
+            return build_member_completions(&prefix_owner, is_colon_colon, &prog, self.locale);
         }
 
         let mut items: Vec<(&str, u8, String)> = Vec::new();
         let keywords: &[(&str, &str, &str)] = &[
             ("fn", "声明函数（须显式带 uses [...]）", "Declare a function (requires explicit uses [...])"),
+            ("struct", "声明纯值结构体", "Declare a value struct"),
+            ("enum", "声明代数枚举类型", "Declare an algebraic enum"),
+            ("unit", "声明定点量纲单位", "Declare a fixed-point unit"),
+            ("match", "穷尽模式匹配表达式/语句", "Exhaustive pattern matching"),
+            ("for", "有界终止循环", "Bounded terminating loop"),
+            ("in", "循环范围或容器迭代器引导词", "Loop range or container iterator keyword"),
+            ("mut", "声明局部可变绑定", "Mutable local binding"),
+            ("break", "跳出当前有界循环", "Exit current bounded loop"),
+            ("continue", "跳过本轮循环进入下一轮", "Skip to next loop iteration"),
             ("uses", "声明函数允许调用的副作用能力列表", "Declare required side-effect capabilities"),
             ("requires", "前置契约条件（须为纯 Bool 表达式）", "Precondition contract (pure Bool)"),
             ("ensures", "后置契约条件（可用 result 指代返回值）", "Postcondition contract (use `result`)"),
@@ -377,12 +447,29 @@ impl<'a> LspServer<'a> {
         }
 
         let types: &[(&str, &str, &str)] = &[
-            ("Int", "64 位有符号整数", "64-bit signed integer"),
+            ("Unit", "单元类型（唯一值 `()`）", "Unit type (sole value `()`)"),
+            ("Int", "64 位有符号整数（`I64` 别名）", "64-bit signed integer (`I64` alias)"),
+            ("I8", "8 位有符号整数", "8-bit signed integer"),
+            ("I16", "16 位有符号整数", "16-bit signed integer"),
+            ("I32", "32 位有符号整数", "32-bit signed integer"),
+            ("I64", "64 位有符号整数", "64-bit signed integer"),
+            ("I128", "128 位有符号整数", "128-bit signed integer"),
+            ("U8", "8 位无符号整数", "8-bit unsigned integer"),
+            ("U16", "16 位无符号整数", "16-bit unsigned integer"),
+            ("U32", "32 位无符号整数", "32-bit unsigned integer"),
+            ("U64", "64 位无符号整数", "64-bit unsigned integer"),
             ("Bool", "布尔类型 (true / false)", "Boolean type"),
             ("Str", "字符串类型", "String type"),
-            ("Price", "金融价格/名义金额量纲", "Financial price/notional unit"),
-            ("Qty", "数量/手数量纲", "Quantity/lot unit"),
+            ("Price", "10^8 定点金融价格量纲（后缀 `_px`）", "10^8 fixed-point price unit (`_px`)"),
+            ("Qty", "10^8 定点数量/手数量纲（后缀 `_qty`）", "10^8 fixed-point quantity unit (`_qty`)"),
+            ("Notional", "10^8 定点名义金额量纲（后缀 `_nt`）", "10^8 fixed-point notional unit (`_nt`)"),
             ("Bps<0..=1000>", "基点精化区间类型", "Basis-points refined range type"),
+            ("Option<T>", "可选值代数类型", "Optional value ADT"),
+            ("Result<T, E>", "可失败结果代数类型", "Fallible result ADT"),
+            ("Array<T, N>", "零堆分配栈上定长数组", "Zero-alloc fixed stack array"),
+            ("Slice<T>", "非逃逸只读切片视图", "Non-escaping read-only slice view"),
+            ("FixedStr<N>", "零堆分配定长 UTF-8 栈字符串", "Zero-alloc fixed UTF-8 stack string"),
+            ("RingBuf<T, N>", "零堆分配定长环形缓冲", "Zero-alloc fixed ring buffer"),
             ("Console", "内置终端打印能力", "Built-in console output effect"),
         ];
         for (ty, zh_doc, en_doc) in types {
@@ -391,17 +478,20 @@ impl<'a> LspServer<'a> {
         }
 
         let mut dynamic_items: Vec<(String, u8, String)> = Vec::new();
-        if let Some(ref p) = prog {
-            for item in &p.items {
+        for item in &prog.items {
                 match item {
                     Item::Fn(f) => dynamic_items.push((f.name.clone(), 3, format_fn_signature(f))),
                     Item::Effect(e) => dynamic_items.push((e.name.clone(), 8, "effect".to_string())),
                     Item::StateMachine(sm) => {
                         dynamic_items.push((sm.name.clone(), 7, "state machine".to_string()))
                     }
+                    Item::Struct(s) => dynamic_items.push((s.name.clone(), 22, "struct".to_string())),
+                    Item::Enum(e) => dynamic_items.push((e.name.clone(), 13, "enum".to_string())),
+                    Item::Unit(u) => {
+                        dynamic_items.push((u.name.clone(), 25, format!("Fixed<scale = {}>", u.scale)))
+                    }
                 }
             }
-        }
 
         let mut out = String::from("[");
         let mut first = true;
@@ -434,9 +524,74 @@ impl<'a> LspServer<'a> {
     }
 }
 
-fn build_member_completions(owner: &str, prog: Option<&Program>, locale: Locale) -> String {
+fn build_member_completions(
+    owner: &str,
+    is_colon_colon: bool,
+    prog: &Program,
+    locale: Locale,
+) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
-    if owner == "Console" {
+    if is_colon_colon {
+        for item in &prog.items {
+            match item {
+                Item::Enum(en) if en.name == owner => {
+                    for v in &en.variants {
+                        entries.push((v.name.clone(), format!("{}::{}", en.name, v.name)));
+                    }
+                }
+                Item::Unit(u) if u.name == owner => {
+                    entries.push((
+                        "from_raw".to_string(),
+                        format!("fn from_raw(raw: I64) -> {}", u.name),
+                    ));
+                    entries.push((
+                        "from_int".to_string(),
+                        format!("fn from_int(v: I64) -> Option<{}>", u.name),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        match owner {
+            "Price" | "Qty" | "Notional" => {
+                entries.push(("from_raw".to_string(), format!("fn from_raw(raw: I64) -> {owner}")));
+                entries.push((
+                    "from_int".to_string(),
+                    format!("fn from_int(v: I64) -> Option<{owner}>"),
+                ));
+            }
+            "Option" => {
+                entries.push(("Some".to_string(), "Option::Some(v)".to_string()));
+                entries.push(("None".to_string(), "Option::None".to_string()));
+            }
+            "Result" => {
+                entries.push(("Ok".to_string(), "Result::Ok(v)".to_string()));
+                entries.push(("Err".to_string(), "Result::Err(e)".to_string()));
+            }
+            "FixedStr" => {
+                entries.push(("empty".to_string(), "fn empty() -> FixedStr<N>".to_string()));
+                entries.push((
+                    "from_str".to_string(),
+                    "fn from_str(s: Str) -> Option<FixedStr<N>>".to_string(),
+                ));
+                entries.push((
+                    "from_ascii".to_string(),
+                    "fn from_ascii(bytes: Slice<U8>) -> Option<FixedStr<N>>".to_string(),
+                ));
+            }
+            "RingBuf" => {
+                entries.push(("new".to_string(), "fn new() -> RingBuf<T, N>".to_string()));
+            }
+            "Int" | "I8" | "I16" | "I32" | "I64" | "I128" | "U8" | "U16" | "U32" | "U64" => {
+                entries.push(("from".to_string(), format!("fn from(x) -> {owner}")));
+                entries.push((
+                    "try_from".to_string(),
+                    format!("fn try_from(x) -> Option<{owner}>"),
+                ));
+            }
+            _ => {}
+        }
+    } else if owner == "Console" {
         let println_doc = if locale == Locale::Zh {
             "fn println(msg: Str) -> Int（打印一行文本）"
         } else {
@@ -449,8 +604,8 @@ fn build_member_completions(owner: &str, prog: Option<&Program>, locale: Locale)
         };
         entries.push(("println".to_string(), println_doc.to_string()));
         entries.push(("print".to_string(), print_doc.to_string()));
-    } else if let Some(p) = prog {
-        for item in &p.items {
+    } else {
+        for item in &prog.items {
             if let Item::Effect(eff) = item {
                 if eff.name == owner {
                     for m in &eff.methods {
@@ -542,8 +697,8 @@ fn lookup_program_hover(
 ) -> Option<String> {
     if let Some(q) = qualifier {
         for item in &prog.items {
-            if let Item::Effect(e) = item {
-                if e.name == q {
+            match item {
+                Item::Effect(e) if e.name == q => {
                     if let Some(m) = e.methods.iter().find(|m| m.name == word) {
                         let params: Vec<String> = m
                             .params
@@ -559,12 +714,43 @@ fn lookup_program_hover(
                         ));
                     }
                 }
+                Item::Enum(en) if en.name == q => {
+                    if let Some(v) = en.variants.iter().find(|v| v.name == word) {
+                        return Some(format!("```jian\n{}::{}\n```", en.name, v.name));
+                    }
+                }
+                Item::Unit(u) if u.name == q => {
+                    if word == "from_raw" {
+                        return Some(format!("```jian\n{}::from_raw(raw: I64) -> {}\n```", u.name, u.name));
+                    }
+                    if word == "from_int" {
+                        return Some(format!("```jian\n{}::from_int(v: I64) -> Option<{}>\n```", u.name, u.name));
+                    }
+                }
+                _ => {}
             }
         }
+        // 带限定符但未命中用户顶层成员时直接返回 None，严禁跌落串扰无关全局函数或状态名。
+        return None;
     }
 
     for item in &prog.items {
         match item {
+            Item::Struct(s) if s.name == word => {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.ty))
+                    .collect();
+                return Some(format!("```jian\nstruct {} {{ {} }}\n```", s.name, fields.join(", ")));
+            }
+            Item::Enum(e) if e.name == word => {
+                let vs: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
+                return Some(format!("```jian\nenum {} {{ {} }}\n```", e.name, vs.join(", ")));
+            }
+            Item::Unit(u) if u.name == word => {
+                return Some(format!("```jian\nunit {} = Fixed<scale = {}>;\n```", u.name, u.scale));
+            }
             Item::Fn(f) if f.name == word => {
                 let mut md = format!("```jian\n{}\n```", format_fn_signature(f));
                 if !f.requires.is_empty() || !f.ensures.is_empty() {
@@ -636,17 +822,31 @@ fn lookup_program_definition(
 ) -> Option<Span> {
     if let Some(q) = qualifier {
         for item in &prog.items {
-            if let Item::Effect(e) = item {
-                if e.name == q {
+            match item {
+                Item::Effect(e) if e.name == q => {
                     if let Some(m) = e.methods.iter().find(|m| m.name == word) {
                         return Some(m.span);
                     }
                 }
+                Item::Enum(en) if en.name == q => {
+                    if let Some(v) = en.variants.iter().find(|v| v.name == word) {
+                        return Some(v.span);
+                    }
+                }
+                Item::Unit(u) if u.name == q => {
+                    return Some(u.span);
+                }
+                _ => {}
             }
         }
+        // 带限定符未命中用户顶层定义时直接返回 None，防止 `Price::from_raw` 误跳到无关同名函数。
+        return None;
     }
     for item in &prog.items {
         match item {
+            Item::Struct(s) if s.name == word => return Some(s.span),
+            Item::Enum(e) if e.name == word => return Some(e.span),
+            Item::Unit(u) if u.name == word => return Some(u.span),
             Item::Fn(f) if f.name == word => return Some(f.span),
             Item::Effect(e) if e.name == word => return Some(e.span),
             Item::StateMachine(sm) => {
@@ -667,6 +867,16 @@ fn lookup_program_definition(
 }
 
 fn lookup_builtin_hover(qualifier: Option<&str>, word: &str, locale: Locale) -> Option<&'static str> {
+    if matches!(qualifier, Some("Price" | "Qty" | "Notional")) {
+        return match (word, locale) {
+            ("from_raw", Locale::Zh) => Some("```jian\nfrom_raw(raw: I64) -> Fixed<scale = 8>\n```\n按底层 10^8 缩放整数直接构造定点值。"),
+            ("from_raw", Locale::En) => Some("```jian\nfrom_raw(raw: I64) -> Fixed<scale = 8>\n```\nConstruct a 10^8 fixed-point value from raw scaled i64."),
+            ("from_int", Locale::Zh) => Some("```jian\nfrom_int(v: I64) -> Option<Fixed<scale = 8>>\n```\n将整数乘以 10^8 缩放构造定点值，溢出返回 Option::None。"),
+            ("from_int", Locale::En) => Some("```jian\nfrom_int(v: I64) -> Option<Fixed<scale = 8>>\n```\nScale an integer by 10^8, returning Option::None on overflow."),
+            _ => None,
+        };
+    }
+
     if qualifier == Some("Console") {
         return match (word, locale) {
             ("println", Locale::Zh) => Some("```jian\nConsole.println(msg: Str) -> Int\n```\n内置终端能力：打印一行文本，要求调用方声明 `uses [Console]`。"),
@@ -806,6 +1016,32 @@ fn word_at_position(src: &str, line: usize, utf16_col: usize) -> Option<(String,
         } else {
             None
         }
+    } else if start >= 3 && bytes[start - 1] == b':' && bytes[start - 2] == b':' {
+        // 支持 `SessionPhase::Closed`、`Price::from_raw` 与带泛型实参的 `FixedStr<8>::from_str`
+        let mut q_end = start - 2;
+        if q_end > 0 && bytes[q_end - 1] == b'>' {
+            let mut depth = 0usize;
+            while q_end > 0 {
+                q_end -= 1;
+                if bytes[q_end] == b'>' {
+                    depth += 1;
+                } else if bytes[q_end] == b'<' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut q_start = q_end;
+        while q_start > 0 && is_ident_char(bytes[q_start - 1] as char) {
+            q_start -= 1;
+        }
+        if q_start < q_end {
+            Some(line_text[q_start..q_end].to_string())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -813,20 +1049,44 @@ fn word_at_position(src: &str, line: usize, utf16_col: usize) -> Option<(String,
     Some((word, qualifier))
 }
 
-/// 判断光标前是否为 `<Owner>.<可选已输入前缀>` 形式，若是则返回 `<Owner>`。
-fn dot_prefix_before_cursor(src: &str, line: usize, utf16_col: usize) -> Option<String> {
+/// 判断光标前是否为 `<Owner>.<前缀>` 或 `<Owner><Args?>::<前缀>` 形式，若是则返回 `(<Owner>, is_colon_colon)`。
+fn qualifier_prefix_before_cursor(
+    src: &str,
+    line: usize,
+    utf16_col: usize,
+) -> Option<(String, bool)> {
     let line_text = src.lines().nth(line)?;
     let byte_pos = utf16_col_to_byte(line_text, utf16_col);
     let prefix = &line_text[..byte_pos];
     let trimmed = prefix.trim_end_matches(|c: char| is_ident_char(c));
-    let before_dot = trimmed.strip_suffix('.')?;
-    let bytes = before_dot.as_bytes();
-    let mut start = bytes.len();
+    let (before_sep, is_colon_colon) = if let Some(b) = trimmed.strip_suffix("::") {
+        (b, true)
+    } else {
+        let b = trimmed.strip_suffix('.')?;
+        (b, false)
+    };
+    let bytes = before_sep.as_bytes();
+    let mut end = bytes.len();
+    if is_colon_colon && end > 0 && bytes[end - 1] == b'>' {
+        let mut depth = 0usize;
+        while end > 0 {
+            end -= 1;
+            if bytes[end] == b'>' {
+                depth += 1;
+            } else if bytes[end] == b'<' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let mut start = end;
     while start > 0 && is_ident_char(bytes[start - 1] as char) {
         start -= 1;
     }
-    if start < bytes.len() {
-        Some(before_dot[start..].to_string())
+    if start < end {
+        Some((before_sep[start..end].to_string(), is_colon_colon))
     } else {
         None
     }

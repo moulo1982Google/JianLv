@@ -12,23 +12,77 @@ ui.usage = Jian (简律) v0.1.0 — AI-First Compiler\nUsage:\n  jian check [--l
 # Lexical diagnostics
 E_LEX_ESCAPE.msg = unsupported escape sequence '\{ch}'
 E_LEX_UNTERMINATED_STR.msg = unterminated string literal
-E_LEX_INT_OVERFLOW.msg = integer literal '{raw}' overflows i64
+E_LEX_INT_OVERFLOW.msg = integer literal '{raw}' overflows u128
 E_LEX_UNEXPECTED_CHAR.msg = unexpected character '{ch}'
+E_LEX_INVALID_NUMBER.msg = invalid numeric literal '{raw}'
+E_LEX_INVALID_NUMBER.hint = use single underscores between digits and prefix suffixes with `_` (e.g. `42_u32`, `3500.50_px`)
+E_LEX_FLOAT_FORBIDDEN.msg = bare floating-point literal '{raw}' is forbidden
+E_LEX_FLOAT_FORBIDDEN.hint = Jian forbids binary floats; use an explicit fixed-point suffix (e.g. `{raw}_px` or `{raw}_qty`)
 
 # Parser diagnostics
 E_PARSE_EXPECTED.msg = expected {expected}
 E_PARSE_EXPECTED_IDENT.msg = expected identifier for {role}
-E_PARSE_TOP_LEVEL.msg = expected top-level `effect`, `fn`, or `state machine` declaration
-E_PARSE_EXPECTED_INT.msg = expected integer bound
+E_PARSE_TOP_LEVEL.msg = expected top-level `effect`, `fn`, `state machine`, `struct`, `enum`, or `unit` declaration
+E_PARSE_EXPECTED_INT.msg = expected integer constant or scalar bound
 E_PARSE_UNKNOWN_TYPE.msg = unknown type '{ty}'
 E_PARSE_MISSING_USES.msg = function '{name}' must explicitly declare `uses [...]` (use `uses []` for pure functions)
 E_PARSE_MISSING_USES.hint = add `uses []` for pure functions or `uses [EffectName]` for effectful functions
 E_PARSE_SM_ITEM.msg = expected `state`, `initial state`, `terminal state`, `event`, `on`, or `deny`
 E_PARSE_EXPR.msg = expected expression
+E_PARSE_PATTERN.msg = expected valid `match` pattern
+E_PARSE_RETURN_VALUE.msg = `return` requires an explicit value expression (use `return ();` for `Unit` functions)
+E_PARSE_RETURN_VALUE.hint = write `return ();` explicitly when returning `Unit`
 
 # Type, range & contract diagnostics
-E_INVALID_RANGE.msg = invalid Bps range `{min}..={max}` (min > max)
-E_INVALID_RANGE.hint = ensure lower bound is <= upper bound
+E_INVALID_RANGE.msg = invalid refinement range `{min}..={max}` (min > max or unsupported base type)
+E_INVALID_RANGE.hint = ensure lower bound is <= upper bound and only apply ranges to integer, Fixed, or Bps types
+E_DUP_TYPE.msg = duplicate type declaration '{name}'
+E_RESERVED_TYPE_NAME.msg = cannot redefine built-in reserved type '{name}'
+E_DUP_FIELD.msg = duplicate field '{field}' in '{owner}'
+E_DUP_VARIANT.msg = duplicate variant '{variant}' in enum '{enum_name}'
+E_RECURSIVE_TYPE.msg = type '{name}' has infinite size due to direct or indirect unboxed recursion
+E_TYPE_TOO_LARGE.msg = static stack size of '{ty}' ({size} bytes) exceeds the {limit}-byte limit
+E_INVALID_FIXED_SCALE.msg = fixed-point scale={scale} is outside allowed range 0..={max}
+E_DUP_UNIT_SUFFIX.msg = unit suffix '_{suffix}' conflicts with an integer suffix or existing unit suffix
+E_FIXED_PRECISION.msg = decimal literal '{val}' exceeds fractional scale={scale}
+E_FIXED_OVERFLOW.msg = fixed-point literal '{val}' overflows i64 for unit '{unit}'
+E_FIXED_LITERAL_REQUIRED.msg = non-zero bare integer '{val}' cannot be implicitly assigned to fixed unit '{unit}'
+E_FIXED_LITERAL_REQUIRED.hint = use an explicit fixed suffix (e.g. `3500_px` / `3500.00_px`) or `{unit}::from_raw(...)`
+E_INT_LITERAL_RANGE.msg = integer literal '{val}' is out of range for '{ty}'
+E_RANGE_OVERFLOW.msg = refinement range operation on '{ty}' overflows base type bounds
+E_LOSSY_CONVERSION.msg = `{src} -> {dst}` may lose precision or change sign; `from` is forbidden
+E_LOSSY_CONVERSION.hint = use checked conversion `{dst}::try_from(...)` returning `Option<{dst}>`
+E_INVALID_CAPACITY.msg = invalid `{kind}` capacity {cap} (allowed range: 1..={max})
+E_SLICE_ESCAPE.msg = non-escaping view `Slice<T>` cannot escape via return types, fields, containers, invalid nesting, or inner lexical scopes
+E_SLICE_ESCAPE.hint = keep `Slice<T>` as a function parameter or local view whose source outlives it
+E_SLICE_ALIAS_MUTATION.loop.msg = cannot mutate collection '{name}' while iterating over it in a `for` loop
+E_SLICE_ALIAS_MUTATION.slice.msg = cannot mutate '{name}' while active view '{slice}' borrows it
+E_ASSIGN_IMMUTABLE.var.msg = cannot mutate immutable binding '{name}'
+E_ASSIGN_IMMUTABLE.slice.msg = cannot mutate elements of '{name}' through read-only `Slice`
+E_ASSIGN_IMMUTABLE.rvalue.msg = cannot invoke mutating operation on temporary rvalue
+E_ASSIGN_IMMUTABLE.hint = declare a local `let mut` variable and avoid mutating through `Slice<T>`
+E_INVALID_ASSIGN_TARGET.msg = left-hand side of assignment is not a valid lvalue target
+E_INVALID_ASSIGN_TARGET.hint = only variables, struct fields, and array index paths can be assigned
+E_IF_EXPR_MISSING_ELSE.msg = `if` expression requires an `else` branch
+E_MATCH_NON_EXHAUSTIVE.msg = non-exhaustive `match` on '{ty}' (missing pattern example: `{missing}`)
+E_MATCH_NON_EXHAUSTIVE.hint = cover all remaining cases or add a wildcard arm `_ => ...`
+W_MATCH_UNREACHABLE_ARM.msg = unreachable `match` arm covered by earlier patterns
+E_PAT_UNKNOWN_FIELD.msg = pattern for '{owner}' references unknown field '{field}'
+E_PAT_MISSING_FIELD.msg = pattern for '{owner}' omits field '{field}' (add `..` to ignore remaining fields)
+E_PAT_DUP_BINDING.msg = duplicate pattern binding '{name}' in the same pattern
+E_PAT_OR_BINDING_MISMATCH.msg = or-pattern `P1 | P2` alternatives must bind the exact same variable names and types
+E_TRY_NON_RESULT.msg = `?` can only be applied to `Option<T>` or `Result<T, E>`, found {ty}
+E_TRY_RETURN_MISMATCH.msg = `?` is incompatible with enclosing function return type (expected {expected}, found {found})
+E_TRY_FORBIDDEN_CONTEXT.msg = `?` is forbidden inside `requires`, `ensures`, `when`, and state field initializers
+E_FORBIDDEN_CONTROL_FLOW.msg = `return`, `break`, and `continue` are forbidden inside `requires`, `ensures`, `when`, and state field initializers
+E_TYPE_ANNOTATION_NEEDED.msg = cannot infer type parameters for '{expr}'; add an explicit type annotation or generic path
+E_LOOP_CONTROL_OUTSIDE.msg = `break` / `continue` is only allowed inside a `for` loop
+E_STRUCT_MISSING_FIELD.msg = missing required field '{field}' in '{owner}' initializer
+E_STRUCT_EXTRA_FIELD.msg = unknown field '{field}' in '{owner}' initializer
+E_STRUCT_DUP_FIELD.msg = field '{field}' initialized more than once in '{owner}'
+E_UNKNOWN_VARIANT.msg = enum '{enum_name}' has no variant '{variant}'
+E_UNKNOWN_FIELD.msg = type '{ty}' has no field '{field}'
+E_UNKNOWN_METHOD.msg = type '{ty}' has no method '{method}'
 E_DUP_EFFECT.msg = duplicate effect declaration '{name}'
 E_DUP_EFFECT_METHOD.msg = duplicate method '{method}' in effect '{effect}'
 E_DUP_FN.msg = duplicate function declaration '{name}'
@@ -46,10 +100,10 @@ E_CONTRACT_UNSAT.requires.msg = `requires false` is statically unsatisfiable
 E_CONTRACT_UNSAT.ensures.msg = `ensures false` is statically unsatisfiable
 E_MISSING_RETURN.msg = function '{fn_name}' does not return on all control-flow paths
 E_MISSING_RETURN.hint = add a `return` statement returning {ret_ty}
-E_RANGE_VIOLATION.lit.msg = literal {val} is outside refinement range `Bps<{min}..={max}>`
+E_RANGE_VIOLATION.lit.msg = literal {val} is outside refinement range `{min}..={max}`
 E_RANGE_VIOLATION.lit.hint = provide a value between {min} and {max} inclusive
-E_RANGE_VIOLATION.subrange.msg = `Bps<{fmin}..={fmax}>` is not contained within `Bps<{min}..={max}>`
-E_RANGE_VIOLATION.subrange.hint = narrow source range or widen target to `Bps<{wmin}..={wmax}>`
+E_RANGE_VIOLATION.subrange.msg = range `{fmin}..={fmax}` is not contained within target `{min}..={max}`
+E_RANGE_VIOLATION.subrange.hint = narrow source range or widen target to `{wmin}..={wmax}`
 E_TYPE_MISMATCH.assign.msg = type mismatch in '{context}': expected {expected}, found {found}
 E_TYPE_MISMATCH.if_cond.msg = `if` condition must be Bool
 E_TYPE_MISMATCH.neg.msg = cannot negate value of type {ty}
