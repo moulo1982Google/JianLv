@@ -2,7 +2,7 @@
 
 [![verify](https://github.com/moulo1982Google/JianLv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/JianLv/actions/workflows/ci.yml)
 [![security](https://github.com/moulo1982Google/JianLv/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/JianLv/actions/workflows/security.yml)
-[![coverage](https://github.com/moulo1982Google/JianLv/actions/workflows/coverage.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/JianLv/actions/workflows/coverage.yml)
+[![codecov](https://codecov.io/gh/moulo1982Google/JianLv/branch/main/graph/badge.svg)](https://codecov.io/gh/moulo1982Google/JianLv)
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/JianLv?label=tag&sort=semver)](https://github.com/moulo1982Google/JianLv/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/JianLv?label=license)](LICENSE)
 

@@ -15,7 +15,7 @@ jobs:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     steps:
       - name: 检出源码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: 安装 Rust 工具链与 llvm-tools
         uses: dtolnay/rust-toolchain@stable
