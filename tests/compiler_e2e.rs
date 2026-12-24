@@ -242,3 +242,62 @@ fn i18n_catalog_switches_zh_en_and_external_file_without_recompiling() {
     );
     let _ = fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn jian_lsp_subprocess_serves_diagnostics_and_definition_over_stdio() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let exe = env!("CARGO_BIN_EXE_jian");
+    let mut child = Command::new(exe)
+        .args(["lsp", "--lang", "zh"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jian lsp");
+
+    let sample = "fn helper(x: Int) -> Int uses [] {\n    return x;\n}\nfn main() -> Int uses [] {\n    return helper(1);\n}\n";
+    let frame = |s: &str| format!("Content-Length: {}\r\n\r\n{}", s.len(), s);
+
+    // 将 sample 转义为 JSON 字符串用于 didOpen 报文
+    let sample_json = sample.replace('\n', "\\n");
+    let mut payload = String::new();
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    ));
+    payload.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///d:/demo.jian","languageId":"jian","version":1,"text":"{sample_json}"}}}}}}"#
+    )));
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///d:/demo.jian"},"position":{"line":4,"character":13}}}"#,
+    ));
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+    ));
+    payload.push_str(&frame(
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    ));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(payload.as_bytes())
+        .expect("write lsp frames");
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("wait jian lsp");
+    assert!(
+        output.status.success(),
+        "jian lsp exited with failure: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"jian-lsp\""), "missing initialize response: {stdout}");
+    assert!(stdout.contains("\"diagnostics\":[]"), "expected clean diagnostics: {stdout}");
+    assert!(
+        stdout.contains("\"line\":0"),
+        "expected definition jump to line 0 (helper): {stdout}"
+    );
+}

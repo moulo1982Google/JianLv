@@ -7,7 +7,7 @@ ui.expected_found = （期望：{expected}，实际：{found}）
 ui.fix_hint = 修复建议：{hint}
 ui.check_ok = 通过：{file} 已完成全部静态检查。
 ui.compiled = 已编译：{file} -> {out}
-ui.usage = 简律 (Jian) v0.1.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian>\n  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian> [-o <输出.rs>]\n  jian run [--lang zh|en] [--locale-file <配置表>] <文件.jian>
+ui.usage = 简律 (Jian) v0.1.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian>\n  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian> [-o <输出.rs>]\n  jian run [--lang zh|en] [--locale-file <配置表>] <文件.jian>\n  jian lsp [--lang zh|en] [--locale-file <配置表>]
 
 # 词法诊断
 E_LEX_ESCAPE.msg = 不支持的转义字符 '\{ch}'

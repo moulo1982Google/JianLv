@@ -1,0 +1,61 @@
+{
+  "Jian Hello World": {
+    "prefix": "main",
+    "body": [
+      "fn main() -> Int uses [Console] {",
+      "    Console.println(\"${1:Hello, JianLv!}\");",
+      "    return 0;",
+      "}"
+    ],
+    "description": "生成简律入口函数骨架"
+  },
+  "Jian Pure Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:func_name}(${2:x}: ${3:Int}) -> ${4:Int}",
+      "    uses [${5}]",
+      "{",
+      "    ${0:return 0;}",
+      "}"
+    ],
+    "description": "生成带显式 uses 声明的函数"
+  },
+  "Jian Contract Function": {
+    "prefix": "fnc",
+    "body": [
+      "fn ${1:calc}(${2:px}: ${3:Price}) -> ${4:Price}",
+      "    uses []",
+      "    requires ${5:px > 0}",
+      "    ensures ${6:result >= 0}",
+      "{",
+      "    ${0:return px;}",
+      "}"
+    ],
+    "description": "生成带 requires / ensures 契约的纯函数"
+  },
+  "Jian Effect": {
+    "prefix": "effect",
+    "body": [
+      "effect ${1:Clock} {",
+      "    fn ${2:now_ns}() -> ${3:Int};",
+      "}"
+    ],
+    "description": "声明外部副作用能力接口"
+  },
+  "Jian State Machine": {
+    "prefix": "sm",
+    "body": [
+      "state machine ${1:Order} {",
+      "    initial state ${2:Pending} { qty: Qty }",
+      "    terminal state ${3:Done} { filled_qty: Qty }",
+      "",
+      "    event ${4:Fill} { fill_qty: Qty }",
+      "",
+      "    on ${2:Pending} + ${4:Fill} -> ${3:Done} {",
+      "        filled_qty: event.fill_qty,",
+      "    }",
+      "}"
+    ],
+    "description": "声明一等公民 Typestate 状态机骨架"
+  }
+}

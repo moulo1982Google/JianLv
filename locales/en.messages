@@ -7,7 +7,7 @@ ui.expected_found =  (expected: {expected}, found: {found})
 ui.fix_hint = hint: {hint}
 ui.check_ok = OK: {file} passed all Jian static checks.
 ui.compiled = Compiled {file} -> {out}
-ui.usage = Jian (简律) v0.1.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian>\n  jian compile [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian> [-o <out.rs>]\n  jian run [--lang zh|en] [--locale-file <catalog>] <file.jian>
+ui.usage = Jian (简律) v0.1.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian>\n  jian compile [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian> [-o <out.rs>]\n  jian run [--lang zh|en] [--locale-file <catalog>] <file.jian>\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
 
 # Lexical diagnostics
 E_LEX_ESCAPE.msg = unsupported escape sequence '\{ch}'

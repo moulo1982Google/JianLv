@@ -1,0 +1,104 @@
+{
+  "name": "jian-lang",
+  "displayName": "Jian (简律) Language Support",
+  "description": "简律 (Jian / JianLv) 语言官方 VS Code 插件：语法高亮、实时中英文 LSP 诊断、悬停提示、大纲、跳转定义、补全与一键运行。",
+  "version": "0.1.0",
+  "publisher": "moulo1982Google",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/moulo1982Google/JianLv.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Snippets"
+  ],
+  "keywords": [
+    "jian",
+    "jianlv",
+    "简律",
+    "typestate",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:jian"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "jian",
+        "aliases": [
+          "Jian",
+          "简律",
+          "jian"
+        ],
+        "extensions": [
+          ".jian"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "jian",
+        "scopeName": "source.jian",
+        "path": "./syntaxes/jian.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "jian",
+        "path": "./snippets/jian.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "jian.runFile",
+        "title": "Jian (简律): 运行当前 .jian 文件",
+        "icon": "$(play)"
+      },
+      {
+        "command": "jian.restartServer",
+        "title": "Jian (简律): 重启语言服务器 (LSP)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == jian",
+          "command": "jian.runFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Jian (简律)",
+      "properties": {
+        "jian.lang": {
+          "type": "string",
+          "enum": [
+            "zh",
+            "en"
+          ],
+          "default": "zh",
+          "description": "简律诊断与悬停提示默认语言（zh 中文 / en 英文）。"
+        },
+        "jian.localeFile": {
+          "type": "string",
+          "default": "",
+          "description": "可选：外置自定义诊断配置表路径（.messages），留空则使用内置语言表。"
+        },
+        "jian.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "可选：指定 jian 可执行文件路径。留空时自动按工作区 target -> 插件内置 bin -> 系统 PATH 顺序查找。"
+        }
+      }
+    }
+  }
+}

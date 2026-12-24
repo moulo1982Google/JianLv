@@ -2,5 +2,7 @@
 **/*.rs.bk
 *.exe
 *.pdb
+*.vsix
+editors/vscode/bin/
 .DS_Store
 Thumbs.db

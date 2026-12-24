@@ -96,6 +96,17 @@ fn main() {
         MessageCatalog::builtin(locale)
     };
 
+    // 内置 LSP 服务通过标准输入/输出通信，不需要传入单个源文件路径。
+    if cmd == "lsp" {
+        match jian::lsp::run_stdio(&catalog, locale) {
+            Ok(code) => process::exit(code),
+            Err(e) => {
+                eprintln!("jian lsp error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
     let Some(file) = input else {
         usage(&catalog);
         process::exit(2);

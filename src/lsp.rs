@@ -1,0 +1,1310 @@
+//! 简律 (Jian) 零依赖内置语言服务器 (LSP over stdio JSON-RPC 2.0)。
+//!
+//! 职责：
+//! - 通过标准输入/输出遵循 `Content-Length` 帧协议与编辑器（如 VS Code）通信；
+//! - 复用 `crate::check_source` 与多语言诊断配置表，实时推送诊断（红/黄波浪线与修复建议）；
+//! - 提供基础文档大纲 (`documentSymbol`)、悬停提示 (`hover`)、跳转定义 (`definition`) 与补全 (`completion`)。
+
+use crate::ast::{EffectDecl, FnDecl, Item, Program, StateMachineDecl};
+use crate::diag::{Diagnostic, Severity, Span};
+use crate::i18n::{Locale, MessageCatalog};
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+
+/// 启动标准 stdio LSP 主循环，返回建议进程退出码（0 正常，1 异常退出）。
+pub fn run_stdio(catalog: &MessageCatalog, locale: Locale) -> io::Result<i32> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut server = LspServer::new(catalog, locale);
+    server.serve(&mut reader, &mut writer)
+}
+
+/// 内存态 LSP 会话服务器（便于在单元测试中直接用内存流驱动验证）。
+pub struct LspServer<'a> {
+    catalog: &'a MessageCatalog,
+    locale: Locale,
+    docs: HashMap<String, String>,
+    shutdown_requested: bool,
+}
+
+impl<'a> LspServer<'a> {
+    pub fn new(catalog: &'a MessageCatalog, locale: Locale) -> Self {
+        Self {
+            catalog,
+            locale,
+            docs: HashMap::new(),
+            shutdown_requested: false,
+        }
+    }
+
+    /// 持续读取并处理 LSP JSON-RPC 消息直到收到 `exit` 或输入流结束。
+    pub fn serve<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W) -> io::Result<i32> {
+        while let Some(payload) = read_lsp_message(reader)? {
+            let Ok(msg) = parse_json(&payload) else {
+                continue;
+            };
+            let Some(method) = msg.get_str("method") else {
+                continue;
+            };
+            let id = msg.get("id");
+            let params = msg.get("params");
+
+            match method {
+                "initialize" => {
+                    if let Some(req_id) = id {
+                        let result = concat!(
+                            "{\"capabilities\":{",
+                            "\"textDocumentSync\":1,",
+                            "\"hoverProvider\":true,",
+                            "\"definitionProvider\":true,",
+                            "\"documentSymbolProvider\":true,",
+                            "\"completionProvider\":{\"triggerCharacters\":[\".\"]}",
+                            "},\"serverInfo\":{\"name\":\"jian-lsp\",\"version\":\"0.1.0\"}}"
+                        );
+                        write_response(writer, req_id, result)?;
+                    }
+                }
+                "initialized" => {}
+                "shutdown" => {
+                    self.shutdown_requested = true;
+                    if let Some(req_id) = id {
+                        write_response(writer, req_id, "null")?;
+                    }
+                }
+                "exit" => {
+                    return Ok(if self.shutdown_requested { 0 } else { 1 });
+                }
+                "textDocument/didOpen" => {
+                    if let Some(td) = params.and_then(|p| p.get("textDocument")) {
+                        if let (Some(uri), Some(text)) = (td.get_str("uri"), td.get_str("text")) {
+                            let uri_owned = uri.to_string();
+                            self.docs.insert(uri_owned.clone(), text.to_string());
+                            self.publish_diagnostics(writer, &uri_owned)?;
+                        }
+                    }
+                }
+                "textDocument/didChange" => {
+                    if let Some(p) = params {
+                        let uri = p.get("textDocument").and_then(|t| t.get_str("uri"));
+                        let text = p
+                            .get("contentChanges")
+                            .and_then(|c| c.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|item| item.get_str("text"));
+                        if let (Some(uri), Some(text)) = (uri, text) {
+                            let uri_owned = uri.to_string();
+                            self.docs.insert(uri_owned.clone(), text.to_string());
+                            self.publish_diagnostics(writer, &uri_owned)?;
+                        }
+                    }
+                }
+                "textDocument/didSave" => {
+                    if let Some(p) = params {
+                        let uri = p.get("textDocument").and_then(|t| t.get_str("uri"));
+                        if let Some(uri) = uri {
+                            let uri_owned = uri.to_string();
+                            if let Some(text) = p.get_str("text") {
+                                self.docs.insert(uri_owned.clone(), text.to_string());
+                            }
+                            self.publish_diagnostics(writer, &uri_owned)?;
+                        }
+                    }
+                }
+                "textDocument/didClose" => {
+                    if let Some(uri) = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|t| t.get_str("uri"))
+                    {
+                        self.docs.remove(uri);
+                        let notif = format!(
+                            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[]}}}}",
+                            json_quote(uri)
+                        );
+                        write_lsp_message(writer, &notif)?;
+                    }
+                }
+                "textDocument/documentSymbol" => {
+                    if let Some(req_id) = id {
+                        let uri = params
+                            .and_then(|p| p.get("textDocument"))
+                            .and_then(|t| t.get_str("uri"));
+                        let result = uri
+                            .and_then(|u| self.docs.get(u).map(|src| (u, src)))
+                            .map(|(u, src)| self.build_document_symbols(u, src))
+                            .unwrap_or_else(|| "[]".to_string());
+                        write_response(writer, req_id, &result)?;
+                    }
+                }
+                "textDocument/hover" => {
+                    if let Some(req_id) = id {
+                        let result = self
+                            .handle_hover(params)
+                            .unwrap_or_else(|| "null".to_string());
+                        write_response(writer, req_id, &result)?;
+                    }
+                }
+                "textDocument/definition" => {
+                    if let Some(req_id) = id {
+                        let result = self
+                            .handle_definition(params)
+                            .unwrap_or_else(|| "null".to_string());
+                        write_response(writer, req_id, &result)?;
+                    }
+                }
+                "textDocument/completion" => {
+                    if let Some(req_id) = id {
+                        let result = self.handle_completion(params);
+                        write_response(writer, req_id, &result)?;
+                    }
+                }
+                _ => {
+                    // 忽略未知通知；若为带 id 的未知请求则返回 MethodNotFound。
+                    if let Some(req_id) = id {
+                        let err = format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}",
+                            req_id.to_json_raw()
+                        );
+                        write_lsp_message(writer, &err)?;
+                    }
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    fn publish_diagnostics<W: Write>(&self, writer: &mut W, uri: &str) -> io::Result<()> {
+        let Some(src) = self.docs.get(uri) else {
+            return Ok(());
+        };
+        let display_file = uri_to_display_name(uri);
+        let check = crate::check_source(&display_file, src);
+        let mut items = String::from("[");
+        for (idx, diag) in check.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                items.push(',');
+            }
+            items.push_str(&format_lsp_diagnostic(diag, src, self.catalog));
+        }
+        items.push(']');
+
+        let notif = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":{}}}}}",
+            json_quote(uri),
+            items
+        );
+        write_lsp_message(writer, &notif)
+    }
+
+    fn build_document_symbols(&self, uri: &str, src: &str) -> String {
+        let display = uri_to_display_name(uri);
+        let out = crate::check_source(&display, src);
+        let Some(prog) = out.program else {
+            return "[]".to_string();
+        };
+
+        let mut buf = String::from("[");
+        for (i, item) in prog.items.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            match item {
+                Item::Fn(f) => {
+                    let detail = format_fn_signature(f);
+                    let range = span_to_lsp_range(f.span, src);
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":{},\"kind\":12,\"range\":{},\"selectionRange\":{}}}",
+                        json_quote(&f.name),
+                        json_quote(&detail),
+                        range,
+                        range
+                    ));
+                }
+                Item::Effect(e) => {
+                    let range = span_to_lsp_range(e.span, src);
+                    let mut children = String::from("[");
+                    for (mi, m) in e.methods.iter().enumerate() {
+                        if mi > 0 {
+                            children.push(',');
+                        }
+                        let mrange = span_to_lsp_range(m.span, src);
+                        let mdetail = format!("-> {}", m.ret_ty);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":{},\"kind\":6,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&m.name),
+                            json_quote(&mdetail),
+                            mrange,
+                            mrange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"effect\",\"kind\":11,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&e.name),
+                        range,
+                        range,
+                        children
+                    ));
+                }
+                Item::StateMachine(sm) => {
+                    let range = span_to_lsp_range(sm.span, src);
+                    let mut children = String::from("[");
+                    let mut first_child = true;
+                    for st in &sm.states {
+                        if !first_child {
+                            children.push(',');
+                        }
+                        first_child = false;
+                        let srange = span_to_lsp_range(st.span, src);
+                        let tag = if st.is_initial {
+                            "initial state"
+                        } else if st.is_terminal {
+                            "terminal state"
+                        } else {
+                            "state"
+                        };
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":{},\"kind\":23,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&st.name),
+                            json_quote(tag),
+                            srange,
+                            srange
+                        ));
+                    }
+                    for ev in &sm.events {
+                        if !first_child {
+                            children.push(',');
+                        }
+                        first_child = false;
+                        let erange = span_to_lsp_range(ev.span, src);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":\"event\",\"kind\":24,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&ev.name),
+                            erange,
+                            erange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"state machine\",\"kind\":10,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&sm.name),
+                        range,
+                        range,
+                        children
+                    ));
+                }
+            }
+        }
+        buf.push(']');
+        buf
+    }
+
+    fn handle_hover(&self, params: Option<&JsonValue>) -> Option<String> {
+        let (uri, line, character) = extract_doc_position(params)?;
+        let src = self.docs.get(&uri)?;
+        let (word, qualifier) = word_at_position(src, line, character)?;
+
+        // 优先查询当前文档中声明的用户符号（函数、效应、状态机及其成员）。
+        let display = uri_to_display_name(&uri);
+        if let Some(prog) = crate::check_source(&display, src).program {
+            if let Some(md) = lookup_program_hover(&prog, qualifier.as_deref(), &word, self.locale) {
+                return Some(format!(
+                    "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+                    json_quote(&md)
+                ));
+            }
+        }
+
+        // 回退至内置关键字、类型与 Console 效应说明。
+        let builtin = lookup_builtin_hover(qualifier.as_deref(), &word, self.locale)?;
+        Some(format!(
+            "{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}",
+            json_quote(builtin)
+        ))
+    }
+
+    fn handle_definition(&self, params: Option<&JsonValue>) -> Option<String> {
+        let (uri, line, character) = extract_doc_position(params)?;
+        let src = self.docs.get(&uri)?;
+        let (word, qualifier) = word_at_position(src, line, character)?;
+        let display = uri_to_display_name(&uri);
+        let prog = crate::check_source(&display, src).program?;
+        let target_span = lookup_program_definition(&prog, qualifier.as_deref(), &word)?;
+        let range = span_to_lsp_range(target_span, src);
+        Some(format!(
+            "{{\"uri\":{},\"range\":{}}}",
+            json_quote(&uri),
+            range
+        ))
+    }
+
+    fn handle_completion(&self, params: Option<&JsonValue>) -> String {
+        let Some((uri, line, character)) = extract_doc_position(params) else {
+            return "[]".to_string();
+        };
+        let Some(src) = self.docs.get(&uri) else {
+            return "[]".to_string();
+        };
+        let display = uri_to_display_name(&uri);
+        let prog = crate::check_source(&display, src).program;
+
+        // 检测光标前是否紧跟 `<Effect>.` 点号成员补全。
+        if let Some(prefix_owner) = dot_prefix_before_cursor(src, line, character) {
+            return build_member_completions(&prefix_owner, prog.as_ref(), self.locale);
+        }
+
+        let mut items: Vec<(&str, u8, String)> = Vec::new();
+        let keywords: &[(&str, &str, &str)] = &[
+            ("fn", "声明函数（须显式带 uses [...]）", "Declare a function (requires explicit uses [...])"),
+            ("uses", "声明函数允许调用的副作用能力列表", "Declare required side-effect capabilities"),
+            ("requires", "前置契约条件（须为纯 Bool 表达式）", "Precondition contract (pure Bool)"),
+            ("ensures", "后置契约条件（可用 result 指代返回值）", "Postcondition contract (use `result`)"),
+            ("effect", "声明外部副作用能力接口", "Declare an external effect capability"),
+            ("state machine", "声明一等公民 Typestate 状态机", "Declare a first-class Typestate state machine"),
+            ("initial state", "声明唯一初始状态", "Declare the unique initial state"),
+            ("terminal state", "声明终态（自动拒绝一切事件）", "Declare a terminal state"),
+            ("event", "声明状态机事件", "Declare a state machine event"),
+            ("on", "声明状态转移规则", "Declare a state transition rule"),
+            ("when", "状态转移守卫条件", "Guard predicate on a transition"),
+            ("deny", "显式拒绝特定状态与事件组合", "Explicitly deny a (state, event) pair"),
+            ("let", "声明显式类型局部变量", "Declare an explicitly typed local variable"),
+            ("return", "显式返回函数值", "Return a value explicitly"),
+        ];
+        for (kw, zh_doc, en_doc) in keywords {
+            let doc = if self.locale == Locale::Zh { *zh_doc } else { *en_doc };
+            items.push((kw, 14, doc.to_string()));
+        }
+
+        let types: &[(&str, &str, &str)] = &[
+            ("Int", "64 位有符号整数", "64-bit signed integer"),
+            ("Bool", "布尔类型 (true / false)", "Boolean type"),
+            ("Str", "字符串类型", "String type"),
+            ("Price", "金融价格/名义金额量纲", "Financial price/notional unit"),
+            ("Qty", "数量/手数量纲", "Quantity/lot unit"),
+            ("Bps<0..=1000>", "基点精化区间类型", "Basis-points refined range type"),
+            ("Console", "内置终端打印能力", "Built-in console output effect"),
+        ];
+        for (ty, zh_doc, en_doc) in types {
+            let doc = if self.locale == Locale::Zh { *zh_doc } else { *en_doc };
+            items.push((ty, 25, doc.to_string()));
+        }
+
+        let mut dynamic_items: Vec<(String, u8, String)> = Vec::new();
+        if let Some(ref p) = prog {
+            for item in &p.items {
+                match item {
+                    Item::Fn(f) => dynamic_items.push((f.name.clone(), 3, format_fn_signature(f))),
+                    Item::Effect(e) => dynamic_items.push((e.name.clone(), 8, "effect".to_string())),
+                    Item::StateMachine(sm) => {
+                        dynamic_items.push((sm.name.clone(), 7, "state machine".to_string()))
+                    }
+                }
+            }
+        }
+
+        let mut out = String::from("[");
+        let mut first = true;
+        for (label, kind, detail) in items {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&format!(
+                "{{\"label\":{},\"kind\":{},\"detail\":{}}}",
+                json_quote(label),
+                kind,
+                json_quote(&detail)
+            ));
+        }
+        for (label, kind, detail) in dynamic_items {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&format!(
+                "{{\"label\":{},\"kind\":{},\"detail\":{}}}",
+                json_quote(&label),
+                kind,
+                json_quote(&detail)
+            ));
+        }
+        out.push(']');
+        out
+    }
+}
+
+fn build_member_completions(owner: &str, prog: Option<&Program>, locale: Locale) -> String {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if owner == "Console" {
+        let println_doc = if locale == Locale::Zh {
+            "fn println(msg: Str) -> Int（打印一行文本）"
+        } else {
+            "fn println(msg: Str) -> Int (print line)"
+        };
+        let print_doc = if locale == Locale::Zh {
+            "fn print(msg: Str) -> Int（打印不换行文本）"
+        } else {
+            "fn print(msg: Str) -> Int (print without newline)"
+        };
+        entries.push(("println".to_string(), println_doc.to_string()));
+        entries.push(("print".to_string(), print_doc.to_string()));
+    } else if let Some(p) = prog {
+        for item in &p.items {
+            if let Item::Effect(eff) = item {
+                if eff.name == owner {
+                    for m in &eff.methods {
+                        let params: Vec<String> = m
+                            .params
+                            .iter()
+                            .map(|pr| format!("{}: {}", pr.name, pr.ty))
+                            .collect();
+                        entries.push((
+                            m.name.clone(),
+                            format!("fn {}({}) -> {}", m.name, params.join(", "), m.ret_ty),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::from("[");
+    for (idx, (label, detail)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"label\":{},\"kind\":2,\"detail\":{}}}",
+            json_quote(label),
+            json_quote(detail)
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn format_fn_signature(f: &FnDecl) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let effs: Vec<&str> = f.effects.iter().map(|(e, _)| e.as_str()).collect();
+    format!(
+        "fn {}({}) -> {} uses [{}]",
+        f.name,
+        params.join(", "),
+        f.ret_ty,
+        effs.join(", ")
+    )
+}
+
+fn format_effect_doc(e: &EffectDecl) -> String {
+    let mut lines = vec![format!("```jian\neffect {} {{", e.name)];
+    for m in &e.methods {
+        let params: Vec<String> = m
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty))
+            .collect();
+        lines.push(format!("    fn {}({}) -> {};", m.name, params.join(", "), m.ret_ty));
+    }
+    lines.push("}\n```".to_string());
+    lines.join("\n")
+}
+
+fn format_sm_doc(sm: &StateMachineDecl, locale: Locale) -> String {
+    let states: Vec<&str> = sm.states.iter().map(|s| s.name.as_str()).collect();
+    let events: Vec<&str> = sm.events.iter().map(|e| e.name.as_str()).collect();
+    if locale == Locale::Zh {
+        format!(
+            "```jian\nstate machine {}\n```\n- 状态：{}\n- 事件：{}",
+            sm.name,
+            states.join(", "),
+            events.join(", ")
+        )
+    } else {
+        format!(
+            "```jian\nstate machine {}\n```\n- States: {}\n- Events: {}",
+            sm.name,
+            states.join(", "),
+            events.join(", ")
+        )
+    }
+}
+
+fn lookup_program_hover(
+    prog: &Program,
+    qualifier: Option<&str>,
+    word: &str,
+    locale: Locale,
+) -> Option<String> {
+    if let Some(q) = qualifier {
+        for item in &prog.items {
+            if let Item::Effect(e) = item {
+                if e.name == q {
+                    if let Some(m) = e.methods.iter().find(|m| m.name == word) {
+                        let params: Vec<String> = m
+                            .params
+                            .iter()
+                            .map(|p| format!("{}: {}", p.name, p.ty))
+                            .collect();
+                        return Some(format!(
+                            "```jian\n{}.{}({}) -> {}\n```",
+                            e.name,
+                            m.name,
+                            params.join(", "),
+                            m.ret_ty
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) if f.name == word => {
+                let mut md = format!("```jian\n{}\n```", format_fn_signature(f));
+                if !f.requires.is_empty() || !f.ensures.is_empty() {
+                    let note = if locale == Locale::Zh {
+                        format!(
+                            "\n\n契约：`requires` × {}，`ensures` × {}",
+                            f.requires.len(),
+                            f.ensures.len()
+                        )
+                    } else {
+                        format!(
+                            "\n\nContracts: `requires` × {}, `ensures` × {}",
+                            f.requires.len(),
+                            f.ensures.len()
+                        )
+                    };
+                    md.push_str(&note);
+                }
+                return Some(md);
+            }
+            Item::Effect(e) if e.name == word => return Some(format_effect_doc(e)),
+            Item::StateMachine(sm) => {
+                if sm.name == word {
+                    return Some(format_sm_doc(sm, locale));
+                }
+                if let Some(st) = sm.states.iter().find(|s| s.name == word) {
+                    let kind = if st.is_initial {
+                        "initial state"
+                    } else if st.is_terminal {
+                        "terminal state"
+                    } else {
+                        "state"
+                    };
+                    let fields: Vec<String> = st
+                        .fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, f.ty))
+                        .collect();
+                    return Some(format!(
+                        "```jian\n{} {} {{ {} }}\n```",
+                        kind,
+                        st.name,
+                        fields.join(", ")
+                    ));
+                }
+                if let Some(ev) = sm.events.iter().find(|e| e.name == word) {
+                    let fields: Vec<String> = ev
+                        .fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, f.ty))
+                        .collect();
+                    return Some(format!(
+                        "```jian\nevent {} {{ {} }}\n```",
+                        ev.name,
+                        fields.join(", ")
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn lookup_program_definition(
+    prog: &Program,
+    qualifier: Option<&str>,
+    word: &str,
+) -> Option<Span> {
+    if let Some(q) = qualifier {
+        for item in &prog.items {
+            if let Item::Effect(e) = item {
+                if e.name == q {
+                    if let Some(m) = e.methods.iter().find(|m| m.name == word) {
+                        return Some(m.span);
+                    }
+                }
+            }
+        }
+    }
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) if f.name == word => return Some(f.span),
+            Item::Effect(e) if e.name == word => return Some(e.span),
+            Item::StateMachine(sm) => {
+                if sm.name == word {
+                    return Some(sm.span);
+                }
+                if let Some(st) = sm.states.iter().find(|s| s.name == word) {
+                    return Some(st.span);
+                }
+                if let Some(ev) = sm.events.iter().find(|e| e.name == word) {
+                    return Some(ev.span);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn lookup_builtin_hover(qualifier: Option<&str>, word: &str, locale: Locale) -> Option<&'static str> {
+    if qualifier == Some("Console") {
+        return match (word, locale) {
+            ("println", Locale::Zh) => Some("```jian\nConsole.println(msg: Str) -> Int\n```\n内置终端能力：打印一行文本，要求调用方声明 `uses [Console]`。"),
+            ("println", Locale::En) => Some("```jian\nConsole.println(msg: Str) -> Int\n```\nBuilt-in console effect: prints a line. Requires `uses [Console]`."),
+            ("print", Locale::Zh) => Some("```jian\nConsole.print(msg: Str) -> Int\n```\n内置终端能力：打印不换行文本，要求调用方声明 `uses [Console]`。"),
+            ("print", Locale::En) => Some("```jian\nConsole.print(msg: Str) -> Int\n```\nBuilt-in console effect: prints text without newline. Requires `uses [Console]`."),
+            _ => None,
+        };
+    }
+
+    match (word, locale) {
+        ("uses", Locale::Zh) => Some("**`uses [...]`** — 强制显式能力声明。纯函数须写 `uses []`；调用外部能力（如 `Console`）必须在列表中显式申领。"),
+        ("uses", Locale::En) => Some("**`uses [...]`** — Mandatory explicit capability clause. Pure functions declare `uses []`; effectful calls require declaring the effect."),
+        ("Console", Locale::Zh) => Some("**`effect Console`** — 内置标准终端输出能力，提供 `Console.println(msg: Str)` 与 `Console.print(msg: Str)`。"),
+        ("Console", Locale::En) => Some("**`effect Console`** — Built-in console I/O effect providing `Console.println(msg: Str)` and `Console.print(msg: Str)`."),
+        ("Price", Locale::Zh) => Some("**`Price`** — 金融价格/名义金额量纲。禁止与 `Qty` 或 `Int` 直接加减混算。"),
+        ("Price", Locale::En) => Some("**`Price`** — Financial price/notional unit. Cannot be directly added/subtracted with `Qty` or `Int`."),
+        ("Qty", Locale::Zh) => Some("**`Qty`** — 数量/手数量纲。仅允许与 `Qty` 加减或与 `Int` 乘除。"),
+        ("Qty", Locale::En) => Some("**`Qty`** — Quantity/lot unit. Supports `Qty ± Qty` and scaling by `Int`."),
+        ("Bps", Locale::Zh) => Some("**`Bps<min..=max>`** — 基点精化区间类型（`10_000 bps = 100%`），编译期静态校验范围越界。"),
+        ("Bps", Locale::En) => Some("**`Bps<min..=max>`** — Basis-points refined range type (`10_000 bps = 100%`), statically range-checked at compile time."),
+        ("requires", Locale::Zh) => Some("**`requires <expr>`** — 函数前置契约，必须为无副作用的 `Bool` 表达式。"),
+        ("requires", Locale::En) => Some("**`requires <expr>`** — Function precondition contract; must be a pure `Bool` expression."),
+        ("ensures", Locale::Zh) => Some("**`ensures <expr>`** — 函数后置契约，必须为无副作用的 `Bool` 表达式，可用 `result` 引用返回值。"),
+        ("ensures", Locale::En) => Some("**`ensures <expr>`** — Function postcondition contract; must be a pure `Bool` expression (`result` binds the return value)."),
+        ("state", Locale::Zh) => Some("**`state` / `state machine`** — 简律一等公民 Typestate 状态机：每个状态拥有独立字段并强制穷尽处理所有事件。"),
+        ("state", Locale::En) => Some("**`state` / `state machine`** — First-class Typestate machine with per-state field isolation and exhaustive event handling."),
+        ("deny", Locale::Zh) => Some("**`deny State + Event;`** — 显式声明某非终态拒绝某事件，满足状态机事件穷尽性检查。"),
+        ("deny", Locale::En) => Some("**`deny State + Event;`** — Explicitly rejects an event in a non-terminal state for exhaustiveness."),
+        _ => None,
+    }
+}
+
+fn format_lsp_diagnostic(diag: &Diagnostic, src: &str, catalog: &MessageCatalog) -> String {
+    let range = span_to_lsp_range(diag.span, src);
+    let severity = match diag.severity {
+        Severity::Error => 1,
+        Severity::Warning => 2,
+    };
+    let mut message = diag.render_message(catalog);
+    if let (Some(exp), Some(fnd)) = (&diag.expected, &diag.found) {
+        message.push_str(&catalog.render(
+            "ui.expected_found",
+            &[("expected", exp.as_str()), ("found", fnd.as_str())],
+        ));
+    }
+    if let Some(hint) = diag.render_hint(catalog) {
+        message.push('\n');
+        message.push_str(&catalog.render("ui.fix_hint", &[("hint", hint.as_str())]));
+    }
+    format!(
+        "{{\"range\":{},\"severity\":{},\"code\":{},\"source\":\"jian\",\"message\":{}}}",
+        range,
+        severity,
+        json_quote(diag.code),
+        json_quote(&message)
+    )
+}
+
+/// 将编译器 1-based Unicode 字符列号转换为 LSP 0-based UTF-16 代码单元区间。
+fn span_to_lsp_range(span: Span, src: &str) -> String {
+    let line_idx = span.line.saturating_sub(1);
+    let line_text = src.lines().nth(line_idx).unwrap_or("");
+    let start_col_char = span.col.saturating_sub(1);
+    let end_col_char = span.end_col.max(span.col + 1).saturating_sub(1);
+    let start_u16 = char_col_to_utf16(line_text, start_col_char);
+    let end_u16 = char_col_to_utf16(line_text, end_col_char).max(start_u16 + 1);
+    format!(
+        "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+        line_idx, start_u16, line_idx, end_u16
+    )
+}
+
+fn char_col_to_utf16(line: &str, char_col: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (idx, ch) in line.chars().enumerate() {
+        if idx >= char_col {
+            break;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    u16_pos
+}
+
+fn utf16_col_to_byte(line: &str, utf16_col: usize) -> usize {
+    let mut u16_acc = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if u16_acc >= utf16_col {
+            return byte_idx;
+        }
+        u16_acc += ch.len_utf16();
+    }
+    line.len()
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// 提取光标所在标识符，以及若存在 `Base.member` 结构则返回前缀 `Base`。
+fn word_at_position(src: &str, line: usize, utf16_col: usize) -> Option<(String, Option<String>)> {
+    let line_text = src.lines().nth(line)?;
+    let byte_pos = utf16_col_to_byte(line_text, utf16_col);
+    let bytes = line_text.as_bytes();
+
+    // 若光标正位于标识符末尾之后一格，回退一格尝试命中该标识符。
+    let mut anchor = byte_pos;
+    if anchor == bytes.len() || !is_ident_char(bytes[anchor] as char) {
+        if anchor > 0 && is_ident_char(bytes[anchor - 1] as char) {
+            anchor -= 1;
+        } else {
+            return None;
+        }
+    }
+
+    let mut start = anchor;
+    while start > 0 && is_ident_char(bytes[start - 1] as char) {
+        start -= 1;
+    }
+    let mut end = anchor;
+    while end < bytes.len() && is_ident_char(bytes[end] as char) {
+        end += 1;
+    }
+    let word = line_text[start..end].to_string();
+    if word.is_empty() {
+        return None;
+    }
+
+    let qualifier = if start >= 2 && bytes[start - 1] == b'.' {
+        let q_end = start - 1;
+        let mut q_start = q_end;
+        while q_start > 0 && is_ident_char(bytes[q_start - 1] as char) {
+            q_start -= 1;
+        }
+        if q_start < q_end {
+            Some(line_text[q_start..q_end].to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some((word, qualifier))
+}
+
+/// 判断光标前是否为 `<Owner>.<可选已输入前缀>` 形式，若是则返回 `<Owner>`。
+fn dot_prefix_before_cursor(src: &str, line: usize, utf16_col: usize) -> Option<String> {
+    let line_text = src.lines().nth(line)?;
+    let byte_pos = utf16_col_to_byte(line_text, utf16_col);
+    let prefix = &line_text[..byte_pos];
+    let trimmed = prefix.trim_end_matches(|c: char| is_ident_char(c));
+    let before_dot = trimmed.strip_suffix('.')?;
+    let bytes = before_dot.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_ident_char(bytes[start - 1] as char) {
+        start -= 1;
+    }
+    if start < bytes.len() {
+        Some(before_dot[start..].to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_doc_position(params: Option<&JsonValue>) -> Option<(String, usize, usize)> {
+    let p = params?;
+    let uri = p.get("textDocument")?.get_str("uri")?.to_string();
+    let pos = p.get("position")?;
+    let line = pos.get_usize("line")?;
+    let character = pos.get_usize("character")?;
+    Some((uri, line, character))
+}
+
+fn uri_to_display_name(uri: &str) -> String {
+    let stripped = uri
+        .strip_prefix("file:///")
+        .or_else(|| uri.strip_prefix("file://"))
+        .unwrap_or(uri);
+    let decoded = percent_decode(stripped);
+    decoded
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&decoded)
+        .to_string()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// LSP Content-Length 帧编解码
+// ============================================================================
+
+fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_line = String::new();
+
+    loop {
+        header_line.clear();
+        let n = reader.read_line(&mut header_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = header_line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if content_length.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().ok();
+            }
+        }
+    }
+
+    let len = content_length.unwrap_or(0);
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let body = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Some(body))
+}
+
+fn write_lsp_message<W: Write>(writer: &mut W, body: &str) -> io::Result<()> {
+    write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
+    writer.flush()
+}
+
+fn write_response<W: Write>(writer: &mut W, id: &JsonValue, result_json: &str) -> io::Result<()> {
+    let msg = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+        id.to_json_raw(),
+        result_json
+    );
+    write_lsp_message(writer, &msg)
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ============================================================================
+// 零依赖最小 JSON 解析器（完整支持 UTF-16 \uXXXX 转义与代理对）
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            Self::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn get_str(&self, key: &str) -> Option<&str> {
+        match self.get(key)? {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn get_usize(&self, key: &str) -> Option<usize> {
+        match self.get(key)? {
+            Self::Number(raw) => raw.parse::<usize>().ok(),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn to_json_raw(&self) -> String {
+        match self {
+            Self::Null => "null".to_string(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Self::Number(raw) => raw.clone(),
+            Self::Str(s) => json_quote(s),
+            Self::Array(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_json_raw).collect();
+                format!("[{}]", parts.join(","))
+            }
+            Self::Object(pairs) => {
+                let parts: Vec<String> = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", json_quote(k), v.to_json_raw()))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+fn parse_json(src: &str) -> Result<JsonValue, ()> {
+    let mut parser = JsonParser {
+        bytes: src.as_bytes(),
+        pos: 0,
+    };
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos == parser.bytes.len() {
+        Ok(val)
+    } else {
+        Err(())
+    }
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, ()> {
+        self.skip_ws();
+        match self.peek().ok_or(())? {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => Ok(JsonValue::Str(self.parse_string()?)),
+            b't' => self.expect_bytes(b"true").map(|()| JsonValue::Bool(true)),
+            b'f' => self.expect_bytes(b"false").map(|()| JsonValue::Bool(false)),
+            b'n' => self.expect_bytes(b"null").map(|()| JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(()),
+        }
+    }
+
+    fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), ()> {
+        if self.bytes[self.pos..].starts_with(expected) {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, ()> {
+        self.pos += 1; // 跳过 '{'
+        let mut pairs = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(pairs));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            pairs.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(pairs));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, ()> {
+        self.pos += 1; // 跳过 '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let val = self.parse_value()?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, ()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digits_start {
+            return Err(());
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+        Ok(JsonValue::Number(raw.to_string()))
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or(())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex_u16()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // 处理 UTF-16 高低代理对
+                                self.expect_bytes(b"\\u")?;
+                                let low = self.parse_hex_u16()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(());
+                                }
+                                let combined = 0x10000
+                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                out.push(char::from_u32(combined).ok_or(())?);
+                            } else {
+                                out.push(char::from_u32(code as u32).ok_or(())?);
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                _ => {
+                    // 按 UTF-8 字符边界整体前进，避免拆碎中文等多字节字符
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| ())?;
+                    let ch = rest.chars().next().ok_or(())?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn parse_hex_u16(&mut self) -> Result<u16, ()> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(());
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|_| ())?;
+        self.pos += 4;
+        u16::from_str_radix(hex, 16).map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(json: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+    }
+
+    #[test]
+    fn lsp_lifecycle_diagnostics_hover_and_symbols_work() {
+        let cat = MessageCatalog::builtin(Locale::Zh);
+        let mut server = LspServer::new(&cat, Locale::Zh);
+
+        let bad_doc = "fn main() -> Int uses [] {\n    Console.println(\"你好\");\n    return 0;\n}\n";
+        let fixed_doc = "fn main() -> Int uses [Console] {\n    Console.println(\"你好\");\n    return 0;\n}\n";
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///d:/hello.jian","languageId":"jian","version":1,"text":{}}}}}}}"#,
+            json_quote(bad_doc)
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"file:///d:/hello.jian","version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            json_quote(fixed_doc)
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///d:/hello.jian"}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///d:/hello.jian"},"position":{"line":1,"character":14}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///d:/hello.jian"},"position":{"line":1,"character":12}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":5,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut cursor = io::Cursor::new(input.into_bytes());
+        let mut out_bytes = Vec::new();
+        let exit_code = server.serve(&mut cursor, &mut out_bytes).expect("serve ok");
+        assert_eq!(exit_code, 0);
+
+        let out = String::from_utf8(out_bytes).expect("valid utf8");
+        assert!(out.contains("jian-lsp"), "missing serverInfo: {out}");
+        assert!(
+            out.contains("E_EFFECT_VIOLATION") && out.contains("副作用越权"),
+            "expected zh E_EFFECT_VIOLATION diagnostic: {out}"
+        );
+        assert!(
+            out.contains("\"diagnostics\":[]"),
+            "expected cleared diagnostics after fix: {out}"
+        );
+        assert!(
+            out.contains("\"name\":\"main\""),
+            "expected main in documentSymbol: {out}"
+        );
+        assert!(
+            out.contains("Console.println"),
+            "expected Console.println hover/completion: {out}"
+        );
+    }
+}

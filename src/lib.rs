@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod diag;
 pub mod i18n;
 pub mod lexer;
+pub mod lsp;
 pub mod parser;
 
 use diag::{Diagnostic, Severity};

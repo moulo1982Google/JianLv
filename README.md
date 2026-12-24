@@ -73,6 +73,10 @@ cargo run -- check examples/futures_order.jian
 cargo run -- check examples/bad_cases/typestate_bug.jian
 cargo run -- check --lang en examples/bad_cases/effect_leak.jian
 cargo run -- check --format json examples/bad_cases/unit_and_range.jian
+
+# 打包并安装 VS Code 插件（含语法高亮、实时中文红波浪线、悬停、大纲、跳转定义与一键运行）
+node editors/vscode/scripts/package-vsix.mjs
+code --install-extension editors/vscode/jian-lang-0.1.0.vsix
 ```
 
 ---

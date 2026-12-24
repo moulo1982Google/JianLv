@@ -101,6 +101,9 @@ cargo run --quiet -- compile <file.jian> -o <out.rs>
 
 # 3. 编译并直接运行含 main() 的 .jian 程序
 cargo run --quiet -- run <file.jian>
+
+# 4. 启动内置零依赖语言服务器 (LSP over stdio，供 VS Code 插件调用)
+cargo run --quiet -- lsp --lang zh
 ```
 
 拿到 `{"ok":false,"diagnostics":[...]}` 后，优先按 `code` + `span` + `fix_hint` 定点修补，禁止靠删减 `uses`/契约/状态分支来绕过报错。
