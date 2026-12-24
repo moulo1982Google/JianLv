@@ -1,5 +1,11 @@
 # 简律 (Jian / JianLv)
 
+[![verify](https://github.com/moulo1982Google/JianLv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/JianLv/actions/workflows/ci.yml)
+[![security](https://github.com/moulo1982Google/JianLv/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/JianLv/actions/workflows/security.yml)
+[![coverage](https://github.com/moulo1982Google/JianLv/actions/workflows/coverage.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/JianLv/actions/workflows/coverage.yml)
+[![tag](https://img.shields.io/github/v/tag/moulo1982Google/JianLv?label=tag&sort=semver)](https://github.com/moulo1982Google/JianLv/tags)
+[![license](https://img.shields.io/github/license/moulo1982Google/JianLv?label=license)](LICENSE)
+
 一门从第一天起就奔着**「人类架构师定规矩、AI 写业务代码、纯 Rust 虚拟机兜底运行」**造出来的编程语言。
 
 不画玄乎大饼，不堆学术黑话，先把来龙去脉和家底说清楚。

@@ -1,4 +1,4 @@
-name: Jian CI
+name: verify
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   verify:
