@@ -44,9 +44,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// 保留换行符以保持行号 1:1 对齐，便于精确扫描源码中所有独立 `unsafe` 词法 token（闭环 Minor-03）。
 fn strip_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
     while i < b.len() {
+        let prev_non_ident = i == 0 || !is_ident(b[i - 1]);
         if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
@@ -68,10 +70,11 @@ fn strip_comments_and_strings(src: &str) -> String {
                     i += 1;
                 }
             }
-        } else if (b[i] == b'r' || (b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r'))
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        } else if prev_non_ident
+            && (b[i] == b'r'
+                || ((b[i] == b'b' || b[i] == b'c') && i + 1 < b.len() && b[i + 1] == b'r'))
         {
-            let prefix_len = if b[i] == b'b' { 2 } else { 1 };
+            let prefix_len = if b[i] == b'r' { 1 } else { 2 };
             let mut j = i + prefix_len;
             let mut hashes = 0usize;
             while j < b.len() && b[j] == b'#' {
@@ -105,6 +108,59 @@ fn strip_comments_and_strings(src: &str) -> String {
                 out.push(b[i] as char);
                 i += 1;
             }
+        } else if prev_non_ident
+            && (b[i] == b'b' || b[i] == b'c')
+            && i + 1 < b.len()
+            && b[i + 1] == b'"'
+        {
+            out.push(' ');
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    if b[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'\'' || (prev_non_ident && b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'\'') {
+            // 识别字符/字节字面量 `'...'` / `b'...'`（防 `'"'`/`b'"'` 造成代码/字符串相位反转），同时放行生命周期 `'a` / `'static`
+            let q = if b[i] == b'b' { i + 1 } else { i };
+            let mut consumed_end: Option<usize> = None;
+            if q + 2 < b.len() && b[q + 1] == b'\\' && b[q + 2] != b'\n' && b[q + 2] != b'\r' {
+                let mut k = q + 3;
+                while k < b.len() && b[k] != b'\n' && b[k] != b'\r' {
+                    if b[k] == b'\'' {
+                        consumed_end = Some(k + 1);
+                        break;
+                    }
+                    k += 1;
+                }
+            } else if q + 1 < b.len() {
+                if let Some(ch) = src[q + 1..].chars().next() {
+                    if ch != '\'' && ch != '\\' && ch != '\n' && ch != '\r' {
+                        let close = q + 1 + ch.len_utf8();
+                        if close < b.len() && b[close] == b'\'' {
+                            consumed_end = Some(close + 1);
+                        }
+                    }
+                }
+            }
+            if let Some(end) = consumed_end {
+                out.push(' ');
+                i = end;
+            } else {
+                out.push(b[i] as char);
+                i += 1;
+            }
         } else if b[i] == b'"' {
             out.push(' ');
             i += 1;
@@ -125,8 +181,9 @@ fn strip_comments_and_strings(src: &str) -> String {
                 }
             }
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            let ch = src[i..].chars().next().expect("valid utf8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -159,6 +216,48 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 
 #[test]
 fn t1_01_crate_isolation_and_unsafe_safety_comments() {
+    // 0. 词法剥离器自检：验证奇数个 `'"'` / `b'"'`、转义字符、生命周期 `'a`/`'static`、`c""`/`cr#""#` 绝不导致代码/字符串相位反转
+    {
+        let safe_sample = r###"
+fn sample<'a>(x: &'a str, y: &'static str) -> bool {
+    let q1 = '"';
+    let q2 = b'"';
+    let q3 = '\'';
+    let q4 = '\\';
+    let q5 = '\x22';
+    let q6 = '\u{22}';
+    let q7 = '中';
+    let s1 = "unsafe {}";
+    let s2 = b"unsafe {}";
+    let s3 = c"unsafe {}";
+    let s4 = r#"unsafe {}"#;
+    let s5 = br##"unsafe {}"##;
+    let s6 = cr#"unsafe {}"#;
+    /* nested /* "unsafe {}" */ comment */
+    q1 == '"' && q2 == b'"' && x == y && q3 != q4 && q5 == q6 && q7 == '中'
+        && !s1.is_empty() && !s2.is_empty() && !s3.is_empty()
+        && !s4.is_empty() && !s5.is_empty() && !s6.is_empty()
+}
+"###;
+        let stripped_safe = strip_comments_and_strings(safe_sample);
+        assert!(
+            !contains_word(&stripped_safe, "unsafe"),
+            "strip_comments_and_strings must strip all string/comment occurrences of unsafe"
+        );
+        assert!(
+            contains_word(&stripped_safe, "sample") && contains_word(&stripped_safe, "is_empty"),
+            "strip_comments_and_strings must preserve code tokens after '\"' / b'\"'"
+        );
+
+        let unsafe_after_odd_quote =
+            "fn f<'a>(c: char, b: u8) -> bool { let _ = c == '\"' && b == b'\"'; let _ = '\"'; unsafe { true } }";
+        let stripped_unsafe = strip_comments_and_strings(unsafe_after_odd_quote);
+        assert!(
+            contains_word(&stripped_unsafe, "unsafe"),
+            "odd count of '\"' / b'\"' must NOT hide subsequent real `unsafe` token"
+        );
+    }
+
     let root = repo_root();
 
     // 1. jian-vm / jian-core / 根 src/ 必须零 unsafe token 且根文件含 #![forbid(unsafe_code)]

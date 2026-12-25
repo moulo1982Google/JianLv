@@ -4697,10 +4697,10 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                 }
             }
 
+            env.update_local_consts(func, ins, op);
             if terminated {
                 break;
             }
-            env.update_local_consts(func, ins, op);
             if is_last {
                 env.add_since((end_pc_excl - last_accounted_pc) as i64);
                 if let Some(&next_blk) = env.pc_blocks.get(&end_pc_excl) {

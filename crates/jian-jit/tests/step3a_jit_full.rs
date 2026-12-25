@@ -2886,4 +2886,103 @@ fn neg_i128_and_div(x: I64) -> I64 uses [] {
         let _ = assert_fn_parity(&ver_neg, "neg_i128_and_div", &[v_i64(-5)], None).unwrap();
         let _ = assert_fn_parity(&ver_neg, "neg_i128_and_div", &[v_i64(20)], None).unwrap();
     }
+
+    // 9. [Critical-R2-01] LoopIncLtI64 / LoopIncLtU64 递增终结指令必须清除旧常量，绝不可向单前驱后继块泄漏过期常量
+    {
+        // 反例 A：常规反向循环退出块（preds_of[3] == [1]）——r1 由 0 自增为 1 后退出，1 / 1 == 1（绝不可误折为 DivByZero）
+        let f_back_i64 = mk_raw_fn(
+            "loop_exit_div_i64",
+            "r2_c01.jian",
+            1,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ri(Opcode::Jmp, 0, 0, 0),            // pc=0 -> pc=1
+                enc_ri(Opcode::ConstI32Sign, 0, 1, 0),   // pc=1: r1 = 0
+                enc_br(Opcode::LoopIncLtI64, -2, 1, 0),  // pc=2: r1 += 1; if r1 < r0 goto pc=1 else fallthrough pc=3
+                enc_rrr(Opcode::DivI64, 0, 2, 0, 1),     // pc=3: r2 = r0 / r1 (preds=[1])
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),        // pc=4
+            ],
+            1,
+        );
+        // 反例 B：前向 LoopIncLtI64 目标块（preds_of[3] == [0]）——r1 由 4 自增为 5，20 / 5 == 4（绝不可误折为 20 / 4 == 5）
+        let f_fwd_i64 = mk_raw_fn(
+            "loop_fwd_div_i64",
+            "r2_c01.jian",
+            1,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ri(Opcode::ConstI32Sign, 0, 1, 4),   // pc=0: r1 = 4
+                enc_br(Opcode::LoopIncLtI64, 1, 1, 0),   // pc=1: r1 += 1; if r1 < r0 goto pc=3 else pc=2
+                enc_rrr(Opcode::Ret, 0, 0, 1, 0),        // pc=2
+                enc_rrr(Opcode::DivI64, 0, 2, 0, 1),     // pc=3: r2 = r0 / r1 (preds=[0])
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),        // pc=4
+            ],
+            2,
+        );
+        // 反例 C：前向 LoopIncLtI64 后接 MulFixedBps（r1 由 100 自增为 101，10_000 * 101 / 10_000 == 101，绝不可折为 100）
+        let f_fwd_bps = mk_raw_fn(
+            "loop_fwd_bps",
+            "r2_c01.jian",
+            1,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ri(Opcode::ConstI32Sign, 0, 1, 100), // pc=0: r1 = 100
+                enc_br(Opcode::LoopIncLtI64, 1, 1, 0),   // pc=1: r1 += 1 (101) -> goto pc=3
+                enc_rrr(Opcode::Ret, 0, 0, 1, 0),        // pc=2
+                enc_rrr(Opcode::MulFixedBps, 0, 2, 0, 1),// pc=3: r2 = r0 * r1 / 10_000
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),        // pc=4
+            ],
+            3,
+        );
+        // 反例 D：LoopIncLtU64 反向退出块接 DivU64（r1 由 0 自增为 1，1 / 1 == 1，绝不可误折为 DivByZero）
+        let f_back_u64 = mk_raw_fn(
+            "loop_exit_div_u64",
+            "r2_c01.jian",
+            1,
+            RegTy::U64,
+            vec![RegTy::U64, RegTy::U64, RegTy::U64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ri(Opcode::Jmp, 0, 0, 0),            // pc=0 -> pc=1
+                enc_ri(Opcode::ConstU32Zero, 0, 1, 0),   // pc=1: r1 = 0
+                enc_br(Opcode::LoopIncLtU64, -2, 1, 0),  // pc=2: r1 += 1; if r1 < r0 goto pc=1 else pc=3
+                enc_rrr(Opcode::DivU64, 0, 2, 0, 1),     // pc=3: r2 = r0 / r1 (preds=[1])
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),        // pc=4
+            ],
+            4,
+        );
+        let (bytes, ver) = build_handcrafted_module(
+            Vec::new(),
+            Vec::new(),
+            vec![f_back_i64, f_fwd_i64, f_fwd_bps, f_back_u64],
+            Vec::new(),
+        );
+        assert_eq!(
+            assert_raw_3way_parity("R2-C01 back_i64 n=1", &bytes, &ver, 0, &[1], None).unwrap(),
+            jian_vm::vm::RawRet::Val(1)
+        );
+        assert_eq!(
+            assert_raw_3way_parity("R2-C01 fwd_i64 n=20", &bytes, &ver, 1, &[20], None).unwrap(),
+            jian_vm::vm::RawRet::Val(4)
+        );
+        assert_eq!(
+            assert_raw_3way_parity("R2-C01 fwd_bps n=10000", &bytes, &ver, 2, &[10_000], None)
+                .unwrap(),
+            jian_vm::vm::RawRet::Val(101)
+        );
+        assert_eq!(
+            assert_raw_3way_parity("R2-C01 back_u64 n=1", &bytes, &ver, 3, &[1], None).unwrap(),
+            jian_vm::vm::RawRet::Val(1)
+        );
+    }
 }
