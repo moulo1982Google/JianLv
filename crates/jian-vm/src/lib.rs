@@ -6,6 +6,7 @@
 
 pub mod abi;
 pub mod diag;
+pub mod exe_pack;
 pub mod i18n;
 pub mod jbc;
 pub mod jbc_verify;

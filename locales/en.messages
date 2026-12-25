@@ -10,6 +10,7 @@ ui.compiled = Compiled {file} -> {out}
 ui.lock_written = Wrote deterministic lockfile: {path}
 ui.vendor_written = Vendored external dependencies into: {path}
 ui.jbc_compiled = Compiled bytecode {file} -> {out}
+ui.exe_built = Built standalone executable {file} -> {out}
 ui.jbc_verify_ok = OK: {file} passed all `.jbc` bytecode verification checks.
 ui.vm_trap_header = runtime trap [{code}]: {msg}
 ui.vm_trap_frame =   at function `{func}` ({file}:{line})
@@ -18,7 +19,7 @@ ui.err_invalid_emit = unsupported `--emit` value '{val}' (expected: rust | jbc)
 ui.err_invalid_fuel = invalid `--fuel` budget '{val}' (expected positive u64 integer)
 ui.err_missing_opt_value = missing value for option '{opt}'
 ui.err_jbc_output_required = emitting binary `.jbc` requires `-o <out.jbc>` (refusing to dump raw binary to stdout)
-ui.usage = Jian (简律) v0.2.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian compile [--emit rust|jbc] [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml> [-o <out.rs|.jbc>]\n  jian run [--backend vm|rust] [--fuel <budget>] [--format text|json] [--lang zh|en] [--locale-file <catalog>] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml|file.jbc>\n  jian verify [--format json|text] [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian disasm [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian lock [--offline] [project_dir|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [project_dir|Jian.toml]\n  jian audit [--offline] [--frozen] [project_dir|Jian.toml]\n  jian vendor [--offline] [--frozen] [project_dir|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
+ui.usage = Jian (简律) v0.3.0 — AI-First Compiler & VM\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian compile [--emit rust|jbc] [--no-cache] [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml> [-o <out.rs|.jbc>]\n  jian build --exe [--no-cache] [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml|file.jbc> -o <out_exe>\n  jian run [--backend vm|rust] [--fuel <budget>] [--wal-record <file.jwal>|--wal-replay <file.jwal>] [--no-cache] [--format text|json] [--lang zh|en] [--locale-file <catalog>] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml|file.jbc>\n  jian verify [--format json|text] [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian disasm [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian lock [--offline] [project_dir|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [project_dir|Jian.toml]\n  jian audit [--offline] [--frozen] [project_dir|Jian.toml]\n  jian vendor [--offline] [--frozen] [project_dir|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
 
 # Lexical diagnostics
 E_LEX_ESCAPE.msg = unsupported escape sequence '\{ch}'

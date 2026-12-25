@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-pub use jian_vm::{abi, diag, i18n, jbc, jbc_verify, sha256, vm};
+pub use jian_vm::{abi, diag, exe_pack, i18n, jbc, jbc_verify, sha256, vm};
 
 pub mod ast;
+pub mod cache;
 pub mod checker;
 mod checker_move;
 pub mod checker_pat;
 pub mod checker_scope;
 pub mod codegen;
+pub mod exe_builder;
 pub mod layout_build;
 pub mod lexer;
 pub mod manifest;
@@ -388,34 +390,105 @@ pub fn compile_to_jbc(file: &str, src: &str) -> Result<(Vec<u8>, Vec<Diagnostic>
     Ok((bytes, out.diagnostics))
 }
 
+/// 将单文件源码编译为 `.jbc` 字节流，支持显式缓存目录（`None` 表示绕过缓存）。
+///
+/// 返回 `(jbc_bytes, warnings, cache_hit)`：
+/// - 仅当 `warnings.is_empty()` 时写入缓存，保证告警绝不被静默吞没；
+/// - 命中缓存后强制执行 `verify_jbc_bytes`，坏缓存自动删除并透明重编。
+pub fn compile_to_jbc_with_cache_dir(
+    file: &str,
+    src: &str,
+    cache_dir: Option<&Path>,
+) -> Result<(Vec<u8>, Vec<Diagnostic>, bool), Vec<Diagnostic>> {
+    let cache_key = cache_dir.map(|_| cache::compute_single_file_cache_key(src.as_bytes()));
+    if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
+        if let Some(bytes) = cache::read_verified_cache(dir, key, file) {
+            return Ok((bytes, Vec::new(), true));
+        }
+    }
+    let (bytes, warnings) = compile_to_jbc(file, src)?;
+    if warnings.is_empty() {
+        if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
+            cache::write_cache_atomic(dir, key, &bytes);
+        }
+    }
+    Ok((bytes, warnings, false))
+}
+
+/// 将单文件源码编译为 `.jbc` 字节流，按全局缓存策略（`JIAN_CACHE_DIR` / `~/.jian/cache`）读写。
+pub fn compile_to_jbc_with_cache(
+    file: &str,
+    src: &str,
+    use_cache: bool,
+) -> Result<(Vec<u8>, Vec<Diagnostic>, bool), Vec<Diagnostic>> {
+    let dir = if use_cache {
+        cache::resolve_cache_dir()
+    } else {
+        None
+    };
+    compile_to_jbc_with_cache_dir(file, src, dir.as_deref())
+}
+
 /// 将多文件包或工作区编译为经 Bytecode Verifier 强制校验通过的 `.jbc` 字节流。
 pub fn compile_project_to_jbc(
     input: &Path,
     opts: &ResolveOptions,
 ) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
-    let out = check_project(input, opts)?;
-    if out.has_errors() {
-        return Err(out.diagnostics);
-    }
-    let app_count = out
-        .graph
+    let (bytes, warnings, _) = compile_project_to_jbc_with_cache_dir(input, opts, "jbc", None)?;
+    Ok((bytes, warnings))
+}
+
+/// 将多文件包或工作区编译为 `.jbc` 字节流，支持显式缓存目录（`None` 表示绕过缓存）。
+///
+/// 严格在 `pkg::resolve_package_graph`（含 `--frozen`/`--offline`/MVS/`Jian.toml` 校验）通过后再计算缓存键。
+pub fn compile_project_to_jbc_with_cache_dir(
+    input: &Path,
+    opts: &ResolveOptions,
+    target_kind: &str,
+    cache_dir: Option<&Path>,
+) -> Result<(Vec<u8>, Vec<Diagnostic>, bool), Vec<Diagnostic>> {
+    let disp = pkg::normalize_display_path(input);
+    let manifest_path = pkg::resolve_manifest_path(input).ok_or_else(|| {
+        vec![Diagnostic::error_key(
+            "E_MANIFEST_INVALID_PATH",
+            "E_MANIFEST_INVALID_PATH.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("path", &disp)]
+    })?;
+    let graph = pkg::resolve_package_graph(&manifest_path, opts)?;
+
+    let app_count = graph
         .workspace_member_ids
         .iter()
-        .filter(|&&id| out.graph.packages[id].kind == manifest::PkgKind::App)
+        .filter(|&&id| graph.packages[id].kind == manifest::PkgKind::App)
         .count();
-    let entry_pkg_id = if out.graph.is_virtual_workspace
+    let entry_pkg_id = if graph.is_virtual_workspace
         || opts.target_package.is_some()
         || app_count >= 1
     {
         Some(pkg::select_target_app(
-            &out.graph,
+            &graph,
             opts.target_package.as_deref(),
         )?)
     } else {
         None
     };
+    let member_pkg_name = entry_pkg_id.map(|id| graph.packages[id].name.as_str());
 
-    let disp = pkg::normalize_display_path(input);
+    let cache_key =
+        cache_dir.map(|_| cache::compute_project_cache_key(&graph, target_kind, member_pkg_name));
+    if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
+        if let Some(bytes) = cache::read_verified_cache(dir, key, &disp) {
+            return Ok((bytes, Vec::new(), true));
+        }
+    }
+
+    let out = project_check::check_project_graph(graph, opts);
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
     let module = mir::lower_project_to_jbc(&out.graph, &out.modules, &out.info, entry_pkg_id, None)
         .map_err(|msg| {
             vec![Diagnostic::error_key(
@@ -436,7 +509,27 @@ pub fn compile_project_to_jbc(
         .with_arg("detail", msg)]
     })?;
     let _ = jbc_verify::verify_jbc_bytes(&disp, &bytes)?;
-    Ok((bytes, out.diagnostics))
+    if out.diagnostics.is_empty() {
+        if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
+            cache::write_cache_atomic(dir, key, &bytes);
+        }
+    }
+    Ok((bytes, out.diagnostics, false))
+}
+
+/// 将多文件包或工作区编译为 `.jbc` 字节流，按全局缓存策略（`JIAN_CACHE_DIR` / `~/.jian/cache`）读写。
+pub fn compile_project_to_jbc_with_cache(
+    input: &Path,
+    opts: &ResolveOptions,
+    target_kind: &str,
+    use_cache: bool,
+) -> Result<(Vec<u8>, Vec<Diagnostic>, bool), Vec<Diagnostic>> {
+    let dir = if use_cache {
+        cache::resolve_cache_dir()
+    } else {
+        None
+    };
+    compile_project_to_jbc_with_cache_dir(input, opts, target_kind, dir.as_deref())
 }
 
 /// 校核 `.jbc` 模块是否满足 `jian run` 的标准入口要求（`HAS_MAIN`、`() -> I64` 且仅允许 `Console` 效应）。

@@ -72,11 +72,44 @@ fn run_compiled_rust(rust_code: String, warnings: &[Diagnostic], catalog: &Messa
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
     let default_locale = env::var("JIAN_LANG")
         .ok()
         .and_then(|v| Locale::parse(&v))
         .unwrap_or(Locale::Zh);
+
+    // 启动入口 O(1) 探测 `JIAN_EXE_V1` 52 字节尾标：命中则作为零依赖单文件可执行体直接运行内嵌 `.jbc`
+    if let Ok(exe_path) = env::current_exe() {
+        match jian::exe_pack::try_extract_embedded_jbc(&exe_path) {
+            Ok(Some(jbc_bytes)) => {
+                let exe_disp = pkg::normalize_display_path(&exe_path);
+                let vm_cfg = VmConfig {
+                    max_cold_bytes: 0,
+                    ..VmConfig::default()
+                };
+                match run_jbc_bytes_with_std_host(&exe_disp, &jbc_bytes, vm_cfg, &WalMode::None, true) {
+                    Ok(code) => process::exit(code as i32),
+                    Err(VmRunError::Diagnostics(diags)) => {
+                        let catalog = MessageCatalog::builtin(default_locale);
+                        print_diagnostics(&diags, "text", &catalog);
+                        process::exit(1);
+                    }
+                    Err(VmRunError::Trap(trap_err)) => {
+                        let catalog = MessageCatalog::builtin(default_locale);
+                        eprintln!("{}", trap_err.format_text(&catalog));
+                        process::exit(101);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(diag) => {
+                let catalog = MessageCatalog::builtin(default_locale);
+                print_diagnostics(&[*diag], "text", &catalog);
+                process::exit(1);
+            }
+        }
+    }
+
+    let args: Vec<String> = env::args().skip(1).collect();
 
     if args.is_empty() {
         usage(&MessageCatalog::builtin(default_locale));
@@ -138,6 +171,8 @@ fn main() {
     let mut fuel_raw: Option<String> = None;
     let mut wal_record: Option<PathBuf> = None;
     let mut wal_replay: Option<PathBuf> = None;
+    let mut build_exe = false;
+    let mut no_cache = false;
     let mut offline = false;
     let mut frozen = false;
     let mut duplicates = false;
@@ -229,6 +264,12 @@ fn main() {
             }
             "--offline" => {
                 offline = true;
+            }
+            "--exe" => {
+                build_exe = true;
+            }
+            "--no-cache" => {
+                no_cache = true;
             }
             "--frozen" => {
                 frozen = true;
@@ -415,6 +456,11 @@ fn main() {
         _ => {}
     }
 
+    if cmd == "build" && (!build_exe || output.is_none()) {
+        eprintln!("{}", catalog.render("ui.err_build_missing_exe_flag", &[]));
+        process::exit(2);
+    }
+
     let Some(file) = input else {
         usage(&catalog);
         process::exit(2);
@@ -474,6 +520,67 @@ fn main() {
                 }
             }
         }
+        "build" => {
+            let out_path = output.expect("checked above");
+            let is_jbc_input = !project_mode && file.ends_with(".jbc");
+            let compiled = if is_jbc_input {
+                match fs::read(&file) {
+                    Ok(b) => Ok((b, Vec::new())),
+                    Err(e) => {
+                        eprintln!("failed to read '{file}': {e}");
+                        process::exit(1);
+                    }
+                }
+            } else if project_mode {
+                jian::compile_project_to_jbc_with_cache(path, &resolve_opts, "exe", !no_cache)
+                    .map(|(b, w, _)| (b, w))
+            } else {
+                let src = match fs::read_to_string(&file) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("failed to read '{file}': {e}");
+                        process::exit(1);
+                    }
+                };
+                jian::compile_to_jbc_with_cache(&file, &src, !no_cache).map(|(b, w, _)| (b, w))
+            };
+            match compiled {
+                Ok((jbc_bytes, warnings)) => {
+                    if format == "json" {
+                        println!("{}", diagnostics_to_json_with_catalog(&warnings, &catalog));
+                    } else {
+                        for w in &warnings {
+                            eprintln!("{}", w.format_text(&catalog));
+                        }
+                    }
+                    let host_exe = match env::current_exe() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("failed to locate current executable: {e}");
+                            process::exit(1);
+                        }
+                    };
+                    if let Err(diags) = jian::exe_builder::build_single_file_exe(
+                        &host_exe,
+                        &jbc_bytes,
+                        Path::new(&out_path),
+                    ) {
+                        print_diagnostics(&diags, &format, &catalog);
+                        process::exit(1);
+                    }
+                    if format != "json" {
+                        println!(
+                            "{}",
+                            catalog.render("ui.exe_built", &[("file", &file), ("out", &out_path)])
+                        );
+                    }
+                }
+                Err(diags) => {
+                    print_diagnostics(&diags, &format, &catalog);
+                    process::exit(1);
+                }
+            }
+        }
         "compile" => {
             if emit == "jbc" {
                 let Some(out_path) = output else {
@@ -481,7 +588,8 @@ fn main() {
                     process::exit(2);
                 };
                 let compiled = if project_mode {
-                    jian::compile_project_to_jbc(path, &resolve_opts)
+                    jian::compile_project_to_jbc_with_cache(path, &resolve_opts, "jbc", !no_cache)
+                        .map(|(b, w, _)| (b, w))
                 } else {
                     let src = match fs::read_to_string(&file) {
                         Ok(s) => s,
@@ -490,7 +598,8 @@ fn main() {
                             process::exit(1);
                         }
                     };
-                    jian::compile_to_jbc(&file, &src)
+                    jian::compile_to_jbc_with_cache(&file, &src, !no_cache)
+                        .map(|(b, w, _)| (b, w))
                 };
                 match compiled {
                     Ok((jbc_bytes, warnings)) => {
@@ -623,8 +732,13 @@ fn main() {
                     };
                     run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
                 } else if project_mode {
-                    match jian::compile_project_to_jbc(path, &resolve_opts) {
-                        Ok((bytes, warnings)) => {
+                    match jian::compile_project_to_jbc_with_cache(
+                        path,
+                        &resolve_opts,
+                        "jbc",
+                        !no_cache,
+                    ) {
+                        Ok((bytes, warnings, _)) => {
                             for w in &warnings {
                                 eprintln!("{}", w.format_text(&catalog));
                             }
@@ -640,8 +754,8 @@ fn main() {
                             process::exit(1);
                         }
                     };
-                    match jian::compile_to_jbc(&file, &src) {
-                        Ok((bytes, warnings)) => {
+                    match jian::compile_to_jbc_with_cache(&file, &src, !no_cache) {
+                        Ok((bytes, warnings, _)) => {
                             for w in &warnings {
                                 eprintln!("{}", w.format_text(&catalog));
                             }
