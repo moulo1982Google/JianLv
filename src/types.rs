@@ -12,6 +12,19 @@ pub const MAX_CONTAINER_CAP: usize = 65_536;
 pub const MAX_FIXED_STR_CAP: usize = 4_096;
 /// 硬上限：定点小数精度最大支持 `scale = 12`（默认内置 `Price`/`Qty`/`Notional` 为 `8`）。
 pub const MAX_FIXED_SCALE: u8 = 12;
+/// 硬上限：枚举/状态机变体最大数量（与 `.jbc` `PTR_VAR` 12 位变体索引严格对齐）。
+pub const MAX_ENUM_VARIANTS: usize = 4_096;
+/// 硬上限：结构体/冷态块/变体字段最大数量（与 `.jbc` `PTR_VAR` 12 位字段索引严格对齐）。
+pub const MAX_FIELDS_PER_RECORD: usize = 4_096;
+
+/// 和类型变体标签统一宽度规则（与 `src/layout.rs` 和 `.jbc` ABI v0.1 逐字节对齐）。
+pub const fn sum_tag_bytes(variant_count: usize) -> usize {
+    match variant_count {
+        0 => 0,
+        1..=256 => 1,
+        _ => 2,
+    }
+}
 
 /// 简律三档所有权分类（独立于 Rust 后端 `is_rust_copy()`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1230,9 +1243,10 @@ impl Ty {
                         max_payload = max_payload.max(vsz);
                         max_align = max_align.max(val);
                     }
-                    let tag_sz = if ed.variants.len() <= 1 { 0 } else { 1 };
-                    let total = Self::align_up(tag_sz, max_align).saturating_add(max_payload);
-                    (Self::align_up(total, max_align), max_align)
+                    let tag_sz = sum_tag_bytes(ed.variants.len());
+                    let align = max_align.max(tag_sz.max(1));
+                    let total = Self::align_up(tag_sz, align).saturating_add(max_payload);
+                    (Self::align_up(total, align), align)
                 });
                 visiting.remove(&key);
                 memo.insert(key, layout);
@@ -1254,9 +1268,10 @@ impl Ty {
                         max_payload = max_payload.max(vsz);
                         max_align = max_align.max(val);
                     }
-                    let tag_sz = if sm.states.len() <= 1 { 0 } else { 1 };
-                    let total = Self::align_up(tag_sz, max_align).saturating_add(max_payload);
-                    (Self::align_up(total, max_align), max_align)
+                    let tag_sz = sum_tag_bytes(sm.states.len());
+                    let align = max_align.max(tag_sz.max(1));
+                    let total = Self::align_up(tag_sz, align).saturating_add(max_payload);
+                    (Self::align_up(total, align), align)
                 });
                 visiting.remove(&key);
                 memo.insert(key, layout);
@@ -1278,9 +1293,10 @@ impl Ty {
                         max_payload = max_payload.max(vsz);
                         max_align = max_align.max(val);
                     }
-                    let tag_sz = if sm.events.len() <= 1 { 0 } else { 1 };
-                    let total = Self::align_up(tag_sz, max_align).saturating_add(max_payload);
-                    (Self::align_up(total, max_align), max_align)
+                    let tag_sz = sum_tag_bytes(sm.events.len());
+                    let align = max_align.max(tag_sz.max(1));
+                    let total = Self::align_up(tag_sz, align).saturating_add(max_payload);
+                    (Self::align_up(total, align), align)
                 });
                 visiting.remove(&key);
                 memo.insert(key, layout);

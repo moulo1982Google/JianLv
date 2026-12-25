@@ -9,7 +9,15 @@ ui.check_ok = 通过：{file} 已完成全部静态检查。
 ui.compiled = 已编译：{file} -> {out}
 ui.lock_written = 已生成确定性锁文件：{path}
 ui.vendor_written = 已离线打包外部依赖至：{path}
-ui.usage = 简律 (Jian) v0.2.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml>\n  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml> [-o <输出.rs>]\n  jian run [--lang zh|en] [--locale-file <配置表>] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml>\n  jian lock [--offline] [工程目录|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [工程目录|Jian.toml]\n  jian audit [--offline] [--frozen] [工程目录|Jian.toml]\n  jian vendor [--offline] [--frozen] [工程目录|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <配置表>]
+ui.jbc_compiled = 已编译字节码：{file} -> {out}
+ui.jbc_verify_ok = 通过：{file} 已通过全部 `.jbc` 字节码安全校验。
+ui.vm_trap_header = 运行时陷阱 [{code}]：{msg}
+ui.vm_trap_frame =   位于函数 `{func}` ({file}:{line})
+ui.err_invalid_backend = 不支持的 `--backend` 选项 '{val}'（允许值：vm | rust）
+ui.err_invalid_emit = 不支持的 `--emit` 选项 '{val}'（允许值：rust | jbc）
+ui.err_invalid_fuel = 非法的 `--fuel` 配额 '{val}'（需要正整数 u64）
+ui.err_jbc_output_required = 输出 `.jbc` 二进制字节码时必须通过 `-o <输出.jbc>` 指定目标文件，禁止直接向标准输出倾倒二进制内容
+ui.usage = 简律 (Jian) v0.2.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml>\n  jian compile [--emit rust|jbc] [--lang zh|en] [--locale-file <配置表>] [--format json|text] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml> [-o <输出.rs|.jbc>]\n  jian run [--backend vm|rust] [--fuel <配额>] [--format text|json] [--lang zh|en] [--locale-file <配置表>] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml|文件.jbc>\n  jian verify [--format json|text] [--lang zh|en] [--locale-file <配置表>] <文件.jbc>\n  jian disasm [--lang zh|en] [--locale-file <配置表>] <文件.jbc>\n  jian lock [--offline] [工程目录|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [工程目录|Jian.toml]\n  jian audit [--offline] [--frozen] [工程目录|Jian.toml]\n  jian vendor [--offline] [--frozen] [工程目录|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <配置表>]
 
 # 词法诊断
 E_LEX_ESCAPE.msg = 不支持的转义字符 '\{ch}'
@@ -243,3 +251,40 @@ E_MOVE_WHILE_BORROWED.msg = 变量 '{name}' 正处于活跃只读借用（`Slice
 E_MOVE_IN_GUARD.msg = 状态机 `when` 守卫表达式禁止消费移动字段 '{name}'
 E_MOVE_IN_CONTRACT.msg = 纯契约 `requires` / `ensures` 禁止消费移动变量或形参 '{name}'
 E_ENSURES_MOVED_PARAM.msg = 后置契约 `ensures` 引用了在函数体执行路径中已被移动的形参 '{name}'
+
+# .jbc 字节码校验器诊断
+E_JBC_BAD_MAGIC.msg = 无效的 `.jbc` 文件魔数（期望 `JBC\0`）
+E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1）
+E_JBC_TRUNCATED.msg = `.jbc` 字节码容器截断、段边界不合法或存在尾部冗余字节：{detail}
+E_JBC_BAD_CHECKSUM.msg = `.jbc` 负载 SHA-256 校验和不匹配，字节码可能已损坏或被篡改
+E_JBC_LIMIT_EXCEEDED.msg = `.jbc` 超出安全资源配额上限：{detail}
+E_JBC_INVALID_UTF8.msg = `.jbc` 字符串池包含非法 UTF-8 字节序列或缺少规范空串首项 `pool[0] == ""`：{detail}
+E_JBC_INVALID_LAYOUT.msg = `.jbc` 布局表描述符非法或与重算指标不符：{detail}
+E_JBC_RECURSIVE_LAYOUT.msg = `.jbc` 布局表检测到循环依赖环：{detail}
+E_JBC_COLD_SCHEMA_INVALID.msg = `.jbc` 冷状态表缺失、含非零堆类型或重算 `Schema Hash` 不一致：{detail}
+E_JBC_INVALID_FN.msg = `.jbc` 函数签名、入口函数或 `reads_states` 声明非法：{detail}
+E_JBC_HOTFIX_VIOLATION.msg = `.jbc` 热更模块违反冷热隔离防火墙：{detail}
+E_JBC_INVALID_OPCODE.msg = `.jbc` 函数 '{func}' PC={pc} 包含非法操作码、未用位非零或非法立即数：{detail}
+E_JBC_REG_OOB.msg = `.jbc` 函数 '{func}' PC={pc} 访问越界寄存器或非法寄存器对：{detail}
+E_JBC_TYPE_MISMATCH.msg = `.jbc` 函数 '{func}' PC={pc} 寄存器或字段类型不匹配：{detail}
+E_JBC_WRITE_THROUGH_READONLY.msg = `.jbc` 函数 '{func}' PC={pc} 企图经由只读指针或 `StateView` 写入内存：{detail}
+E_JBC_OFFSET_OOB.msg = `.jbc` 函数 '{func}' PC={pc} 栈槽、字段偏移或常量池索引越界：{detail}
+E_JBC_BAD_JUMP.msg = `.jbc` 函数 '{func}' PC={pc} 跳转目标或跳转表项越界：{detail}
+E_JBC_MISSING_TERMINATOR.msg = `.jbc` 函数 '{func}' 为空或末尾缺少无条件终结指令
+E_JBC_UNINIT_HANDLE.msg = `.jbc` 函数 '{func}' PC={pc} 读取了未经必初始化证明的非标量句柄寄存器 r{reg}
+E_JBC_CALL_MISMATCH.msg = `.jbc` 函数 '{func}' PC={pc} 跨函数调用或效应调用签名/实参窗口/读集合不匹配：{detail}
+E_JBC_EFFECT_VIOLATION.msg = `.jbc` 函数 '{func}' PC={pc} 越权调用未声明效应：{detail}
+
+# jian-vm 运行时陷阱与 Schema 闸门诊断
+E_VM_COLD_SCHEMA_MISMATCH.msg = 冷状态块 '{state}' 布局指纹 `Schema Hash` 不匹配（期望 {expected}，实际 {found}），严禁冷态结构热迁移
+E_VM_INT_OVERFLOW.msg = 整数运算溢出（`{detail}`）
+E_VM_FIXED_OVERFLOW.msg = 定点/基点运算溢出（`{detail}`）
+E_VM_DIV_BY_ZERO.msg = 除零错误（`{detail}`）
+E_VM_INDEX_OUT_OF_BOUNDS.msg = 容器下标越界（下标 {index}，长度 {len}）
+E_VM_REFINEMENT_VIOLATION.msg = 精化类型区间断言失败（`{detail}`）
+E_VM_REQUIRES_VIOLATION.msg = 函数前置契约 `requires` 断言失败（`{detail}`）
+E_VM_ENSURES_VIOLATION.msg = 函数后置契约 `ensures` 断言失败（`{detail}`）
+E_VM_OUT_OF_FUEL.msg = 虚拟机执行步数耗尽（超出 `--fuel` 配额上限 {limit}）
+E_VM_STACK_OVERFLOW.msg = 虚拟机调用栈深度或帧内存溢出（`{detail}`）
+E_VM_HOST_ERROR.msg = 宿主效应执行失败：{detail}
+E_VM_UNREACHABLE.msg = 触发不可达分支或运行期不变量违背（`{detail}`）

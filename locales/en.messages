@@ -9,7 +9,15 @@ ui.check_ok = OK: {file} passed all Jian static checks.
 ui.compiled = Compiled {file} -> {out}
 ui.lock_written = Wrote deterministic lockfile: {path}
 ui.vendor_written = Vendored external dependencies into: {path}
-ui.usage = Jian (简律) v0.2.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian compile [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml> [-o <out.rs>]\n  jian run [--lang zh|en] [--locale-file <catalog>] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian lock [--offline] [project_dir|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [project_dir|Jian.toml]\n  jian audit [--offline] [--frozen] [project_dir|Jian.toml]\n  jian vendor [--offline] [--frozen] [project_dir|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
+ui.jbc_compiled = Compiled bytecode {file} -> {out}
+ui.jbc_verify_ok = OK: {file} passed all `.jbc` bytecode verification checks.
+ui.vm_trap_header = runtime trap [{code}]: {msg}
+ui.vm_trap_frame =   at function `{func}` ({file}:{line})
+ui.err_invalid_backend = unsupported `--backend` value '{val}' (expected: vm | rust)
+ui.err_invalid_emit = unsupported `--emit` value '{val}' (expected: rust | jbc)
+ui.err_invalid_fuel = invalid `--fuel` budget '{val}' (expected positive u64 integer)
+ui.err_jbc_output_required = emitting binary `.jbc` requires `-o <out.jbc>` (refusing to dump raw binary to stdout)
+ui.usage = Jian (简律) v0.2.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian compile [--emit rust|jbc] [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml> [-o <out.rs|.jbc>]\n  jian run [--backend vm|rust] [--fuel <budget>] [--format text|json] [--lang zh|en] [--locale-file <catalog>] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml|file.jbc>\n  jian verify [--format json|text] [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian disasm [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian lock [--offline] [project_dir|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [project_dir|Jian.toml]\n  jian audit [--offline] [--frozen] [project_dir|Jian.toml]\n  jian vendor [--offline] [--frozen] [project_dir|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
 
 # Lexical diagnostics
 E_LEX_ESCAPE.msg = unsupported escape sequence '\{ch}'
@@ -243,3 +251,40 @@ E_MOVE_WHILE_BORROWED.msg = cannot move '{name}' while actively borrowed by `Sli
 E_MOVE_IN_GUARD.msg = state machine `when` guard cannot consume Move-typed field '{name}'
 E_MOVE_IN_CONTRACT.msg = pure contract `requires` / `ensures` cannot consume Move-typed variable or parameter '{name}'
 E_ENSURES_MOVED_PARAM.msg = postcondition `ensures` references parameter '{name}' which was moved in the function body
+
+# .jbc Bytecode Verifier diagnostics
+E_JBC_BAD_MAGIC.msg = invalid `.jbc` magic header (expected `JBC\0`)
+E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1)
+E_JBC_TRUNCATED.msg = truncated `.jbc` container, malformed section boundary, or trailing garbage: {detail}
+E_JBC_BAD_CHECKSUM.msg = `.jbc` payload SHA-256 checksum mismatch (bytecode corrupted or tampered)
+E_JBC_LIMIT_EXCEEDED.msg = `.jbc` exceeds security resource quota: {detail}
+E_JBC_INVALID_UTF8.msg = `.jbc` string pool contains invalid UTF-8 or misses canonical `pool[0] == ""`: {detail}
+E_JBC_INVALID_LAYOUT.msg = invalid `.jbc` layout descriptor or recomputed metric mismatch: {detail}
+E_JBC_RECURSIVE_LAYOUT.msg = cyclic layout dependency detected in `.jbc` layout table: {detail}
+E_JBC_COLD_SCHEMA_INVALID.msg = missing cold schema entry, non-cold heap field, or recomputed `Schema Hash` mismatch: {detail}
+E_JBC_INVALID_FN.msg = invalid `.jbc` function signature, entry function, or `reads_states`: {detail}
+E_JBC_HOTFIX_VIOLATION.msg = `.jbc` hotfix module violates cold/hot isolation firewall: {detail}
+E_JBC_INVALID_OPCODE.msg = invalid opcode, non-zero reserved bits, or out-of-range immediate in '{func}' at PC={pc}: {detail}
+E_JBC_REG_OOB.msg = out-of-bounds register or invalid register pair in '{func}' at PC={pc}: {detail}
+E_JBC_TYPE_MISMATCH.msg = register or field type mismatch in '{func}' at PC={pc}: {detail}
+E_JBC_WRITE_THROUGH_READONLY.msg = attempted write or mutable derivation through read-only pointer or `StateView` in '{func}' at PC={pc}: {detail}
+E_JBC_OFFSET_OOB.msg = out-of-bounds frame slot, field offset, or constant pool index in '{func}' at PC={pc}: {detail}
+E_JBC_BAD_JUMP.msg = out-of-bounds branch target or jump table entry in '{func}' at PC={pc}: {detail}
+E_JBC_MISSING_TERMINATOR.msg = function '{func}' is empty or does not end with an unconditional terminator
+E_JBC_UNINIT_HANDLE.msg = read of uninitialized non-scalar handle register r{reg} in '{func}' at PC={pc}
+E_JBC_CALL_MISMATCH.msg = call/effect signature, argument window, or `reads_states` mismatch in '{func}' at PC={pc}: {detail}
+E_JBC_EFFECT_VIOLATION.msg = undeclared effect invocation in '{func}' at PC={pc}: {detail}
+
+# jian-vm runtime trap & schema gate diagnostics
+E_VM_COLD_SCHEMA_MISMATCH.msg = cold state '{state}' `Schema Hash` mismatch (expected {expected}, found {found}); online cold schema migration is forbidden
+E_VM_INT_OVERFLOW.msg = integer arithmetic overflow (`{detail}`)
+E_VM_FIXED_OVERFLOW.msg = fixed-point or basis-point arithmetic overflow (`{detail}`)
+E_VM_DIV_BY_ZERO.msg = division or remainder by zero (`{detail}`)
+E_VM_INDEX_OUT_OF_BOUNDS.msg = container index out of bounds (index {index}, len {len})
+E_VM_REFINEMENT_VIOLATION.msg = refined type range assertion violated (`{detail}`)
+E_VM_REQUIRES_VIOLATION.msg = function precondition `requires` violated (`{detail}`)
+E_VM_ENSURES_VIOLATION.msg = function postcondition `ensures` violated (`{detail}`)
+E_VM_OUT_OF_FUEL.msg = VM execution fuel exhausted (limit {limit})
+E_VM_STACK_OVERFLOW.msg = VM call stack depth or frame arena overflow (`{detail}`)
+E_VM_HOST_ERROR.msg = host effect execution failed: {detail}
+E_VM_UNREACHABLE.msg = reached unreachable path or violated runtime invariant (`{detail}`)
