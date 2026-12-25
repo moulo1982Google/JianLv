@@ -32,7 +32,7 @@ jobs:
           cargo llvm-cov --all-targets --lcov --output-path lcov.info
           echo "### 简律 (Jian) Rust 测试覆盖率摘要" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          cargo llvm-cov report --summary-only >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传覆盖率至 Codecov（如仓库已配置 CODECOV_TOKEN）
