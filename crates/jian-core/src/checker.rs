@@ -48,7 +48,7 @@ pub fn new_builtin_type_info() -> TypeInfo {
 }
 
 pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, TypeInfo) {
-    let info = new_builtin_type_info();
+    let mut info = new_builtin_type_info();
     let mut scope = ModuleScope {
         is_multi_module: false,
         pkg_id: 0,
@@ -76,7 +76,22 @@ pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, 
         },
     );
 
+    let mut import_diags = Vec::new();
+    for imp in &prog.imports {
+        if crate::std_host::is_std_host_import(imp) {
+            crate::std_host::apply_std_host_import(
+                imp,
+                &mut scope,
+                &mut info,
+                None,
+                file,
+                &mut import_diags,
+            );
+        }
+    }
+
     let mut c = Checker::new(file, info, scope);
+    c.diags.extend(import_diags);
     c.collect_module_type_names(prog);
     c.collect_module_sigs(prog);
     c.validate_module_types_post_sigs(prog);
@@ -1784,8 +1799,10 @@ impl Checker {
             }
         }
 
-        // 3. 普通 1~2 段用户类型（`T` 或 `alias::T`）
-        if segments.len() <= 2 {
+        // 3. 普通 1~2 段用户类型（`T` / `alias::T`）及内置 3 段 `std::host::T`
+        if segments.len() <= 2
+            || (segments.len() == 3 && segments[0] == "std" && segments[1] == "host")
+        {
             if let Some((key, kind)) = self.resolve_symbol_head(segments, span) {
                 match kind {
                     SymKind::Unit => {
@@ -4595,7 +4612,7 @@ impl Checker {
                 call_ctx.direct_await_expr_id = Some(call.id);
                 self.check_expr(call, env, &call_ctx, expected)
             }
-            ExprKind::With(w) => self.check_value_block(&w.body, env, ctx, expected),
+            ExprKind::With(w) => self.check_with_expr(expr.id, w, expr.span, env, ctx, expected),
         };
 
         if let Some((ref ty, _)) = res {
@@ -6420,8 +6437,10 @@ impl Checker {
             return None;
         }
 
-        // Case 1: 2 段 `alias::Struct { ... }` 或 `alias::StateBlock { ... }`
-        if path.len() == 2 && self.scope.imported_mods.contains_key(&path[0]) {
+        // Case 1: 2 段 `alias::Struct { ... }` / `alias::StateBlock { ... }` 或 3 段 `std::host::HttpReq { ... }`
+        if (path.len() == 2 && self.scope.imported_mods.contains_key(&path[0]))
+            || (path.len() == 3 && path[0] == "std" && path[1] == "host")
+        {
             let before_diags = self.diags.len();
             if let Some((sym_key, kind)) = self.resolve_symbol_head(path, span) {
                 match kind {
@@ -7262,6 +7281,399 @@ impl Checker {
             all_arms_return && !still_missing,
             all_arms_diverge && !still_missing,
         )
+    }
+
+    fn is_with_capturable_ty(ty: &Ty) -> bool {
+        matches!(
+            ty.strip_refinement(),
+            Ty::Unit | Ty::Bool | Ty::Int { .. } | Ty::Fixed { .. } | Ty::Bps { .. } | Ty::Str
+        )
+    }
+
+    /// 收集语句序列中所有引用（读或赋值目标根）到的外层变量 `VarId`。
+    fn collect_with_outer_refs_in_stmts(
+        stmts: &[Stmt],
+        outer_visible: &HashMap<String, usize>,
+        out: &mut HashSet<usize>,
+    ) {
+        collect_read_var_ids_in_stmts_and_tail(stmts, None, outer_visible, out);
+        fn walk_stmts(
+            stmts: &[Stmt],
+            vis: &mut HashMap<String, usize>,
+            out: &mut HashSet<usize>,
+        ) {
+            for s in stmts {
+                match s {
+                    Stmt::Let { name: Some(n), .. } => {
+                        vis.remove(n);
+                    }
+                    Stmt::Let { name: None, .. } => {}
+                    Stmt::Assign { target, .. } => {
+                        let mut cur = target;
+                        loop {
+                            match &cur.kind {
+                                ExprKind::Ident(n) => {
+                                    if let Some(&vid) = vis.get(n) {
+                                        out.insert(vid);
+                                    }
+                                    break;
+                                }
+                                ExprKind::FieldAccess { base, .. }
+                                | ExprKind::Index { base, .. } => cur = base,
+                                _ => break,
+                            }
+                        }
+                    }
+                    Stmt::If(node) => {
+                        let mut tv = vis.clone();
+                        walk_stmts(&node.then_block.stmts, &mut tv, out);
+                        if let Some(eb) = node.else_branch.as_deref() {
+                            match eb {
+                                ElseBranch::Block(b) => {
+                                    let mut ev = vis.clone();
+                                    walk_stmts(&b.stmts, &mut ev, out);
+                                }
+                                ElseBranch::ElseIf(inner) => {
+                                    let mut ev = vis.clone();
+                                    walk_stmts(&inner.then_block.stmts, &mut ev, out);
+                                }
+                            }
+                        }
+                    }
+                    Stmt::Match { arms, .. } => {
+                        for a in arms {
+                            if let ExprKind::Block(b) = &a.body.kind {
+                                let mut av = vis.clone();
+                                walk_stmts(&b.stmts, &mut av, out);
+                            }
+                        }
+                    }
+                    Stmt::ForRange { var, body, .. } | Stmt::ForIter { var, body, .. } => {
+                        let mut lv = vis.clone();
+                        if let Some(n) = var {
+                            lv.remove(n);
+                        }
+                        walk_stmts(&body.stmts, &mut lv, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut vis = outer_visible.clone();
+        walk_stmts(stmts, &mut vis, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_with_expr(
+        &mut self,
+        expr_id: usize,
+        w: &WithExpr,
+        span: Span,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+        expected: Option<&Ty>,
+    ) -> ExprCheckRes {
+        if ctx.in_pure_predicate {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_EFFECT_VIOLATION",
+                    "E_EFFECT_VIOLATION.direct.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("effect", w.effect_path.join("::"))
+                .with_arg("method", "with"),
+            );
+        }
+
+        let before_diags = self.diags.len();
+        let Some(eff_key) = self.resolve_effect_path(&w.effect_path, w.effect_span) else {
+            if self.diags.len() == before_diags {
+                let raw = w.effect_path.join("::");
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_UNKNOWN_EFFECT",
+                        "E_UNKNOWN_EFFECT.uses.msg",
+                        &self.file,
+                        w.effect_span,
+                    )
+                    .with_arg("fn_name", &ctx.fn_name)
+                    .with_arg("effect", &raw)
+                    .with_symbol(&raw)
+                    .with_hint_key("E_UNKNOWN_EFFECT.uses.hint"),
+                );
+            }
+            return self.check_value_block(&w.body, env, ctx, expected);
+        };
+
+        self.check_hotfix_effect_allowed(&eff_key, w.effect_span);
+        let eff_disp = self.display_key(&eff_key);
+        let eff_methods = self
+            .info
+            .effect_sigs
+            .get(&eff_key)
+            .cloned()
+            .unwrap_or_default();
+
+        // 1. 校验方法集合 1:1 匹配、签名一致与不可变标量/Str 捕获约束
+        let mut seen_methods = HashSet::new();
+        let mut valid_captures: BTreeMap<String, Ty> = BTreeMap::new();
+        let outer_vis = Self::visible_var_ids(env);
+
+        for m in &w.methods {
+            if !seen_methods.insert(m.name.clone()) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_WITH_UNKNOWN_METHOD",
+                        "E_WITH_UNKNOWN_METHOD.msg",
+                        &self.file,
+                        m.span,
+                    )
+                    .with_arg("effect", &eff_disp)
+                    .with_arg("method", &m.name),
+                );
+                continue;
+            }
+            let Some((exp_params, exp_ret)) = eff_methods.get(&m.name).cloned() else {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_WITH_UNKNOWN_METHOD",
+                        "E_WITH_UNKNOWN_METHOD.msg",
+                        &self.file,
+                        m.span,
+                    )
+                    .with_arg("effect", &eff_disp)
+                    .with_arg("method", &m.name),
+                );
+                continue;
+            };
+            let exp_async = self
+                .info
+                .effect_async_methods
+                .contains(&(eff_key.clone(), m.name.clone()));
+
+            let mut actual_params = Vec::with_capacity(m.params.len());
+            for p in &m.params {
+                if let Some(ty) = self.resolve_type(&p.ty, p.span, false) {
+                    actual_params.push(ty);
+                }
+            }
+            let actual_ret = self
+                .resolve_type(&m.ret_ty, m.span, false)
+                .unwrap_or(Ty::Unit);
+
+            let sig_ok = m.is_async == exp_async
+                && actual_params.len() == exp_params.len()
+                && actual_params
+                    .iter()
+                    .zip(exp_params.iter())
+                    .all(|(a, b)| a == b)
+                && actual_ret == exp_ret;
+            if !sig_ok {
+                let detail = format!(
+                    "expected {}fn({}) -> {}, found {}fn({}) -> {}",
+                    if exp_async { "async " } else { "" },
+                    exp_params
+                        .iter()
+                        .map(|t| self.fmt_ty(t))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    self.fmt_ty(&exp_ret),
+                    if m.is_async { "async " } else { "" },
+                    actual_params
+                        .iter()
+                        .map(|t| self.fmt_ty(t))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    self.fmt_ty(&actual_ret),
+                );
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_WITH_SIG_MISMATCH",
+                        "E_WITH_SIG_MISMATCH.msg",
+                        &self.file,
+                        m.span,
+                    )
+                    .with_arg("effect", &eff_disp)
+                    .with_arg("method", &m.name)
+                    .with_arg("detail", detail),
+                );
+            }
+
+            // 收集该方法体引用的所有外层变量，严格核验不可变标量原语或 Str 捕获铁律
+            let mut m_outer_vis = outer_vis.clone();
+            for p in &m.params {
+                m_outer_vis.remove(&p.name);
+            }
+            let mut ref_vids = HashSet::new();
+            Self::collect_with_outer_refs_in_stmts(&m.body, &m_outer_vis, &mut ref_vids);
+
+            let mut m_env: HashMap<String, VarEntry> = HashMap::new();
+            let mut ref_outer_names: Vec<(&String, &VarEntry)> = env
+                .iter()
+                .filter(|(n, e)| m_outer_vis.contains_key(*n) && ref_vids.contains(&e.var_id))
+                .collect();
+            ref_outer_names.sort_by(|a, b| a.0.cmp(b.0));
+
+            let saved_moves = self.move_states.clone();
+            let saved_rebinds = self.rebound_slice_roots.clone();
+            let saved_loop_live = std::mem::take(&mut self.loop_outer_live_stack);
+            let saved_loop_break = std::mem::take(&mut self.loop_break_moves_stack);
+            self.move_states.clear();
+            self.rebound_slice_roots.clear();
+
+            for (vname, entry) in ref_outer_names {
+                if entry.mutable {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_WITH_CAPTURE_FORBIDDEN",
+                            "E_WITH_CAPTURE_FORBIDDEN.msg",
+                            &self.file,
+                            m.span,
+                        )
+                        .with_arg("name", vname)
+                        .with_arg("detail", "mutable binding"),
+                    );
+                } else if !Self::is_with_capturable_ty(&entry.ty) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_WITH_CAPTURE_FORBIDDEN",
+                            "E_WITH_CAPTURE_FORBIDDEN.msg",
+                            &self.file,
+                            m.span,
+                        )
+                        .with_arg("name", vname)
+                        .with_arg("detail", self.fmt_ty(&entry.ty)),
+                    );
+                } else {
+                    valid_captures.insert(vname.clone(), entry.ty.clone());
+                }
+                let vid = self.alloc_var_id();
+                self.move_states.insert(vid, MoveState::Live);
+                m_env.insert(
+                    vname.clone(),
+                    VarEntry {
+                        var_id: vid,
+                        ty: entry.ty.clone(),
+                        mutable: false,
+                        scope_depth: 0,
+                        slice_roots: vec![],
+                    },
+                );
+            }
+
+            let mut init_active_slices = HashMap::new();
+            for (p, pty) in m.params.iter().zip(exp_params.iter()) {
+                let vid = self.alloc_var_id();
+                self.move_states.insert(vid, MoveState::Live);
+                let roots = if let Some(vk) = self.type_view_kind(pty) {
+                    let r = vec![(vid, p.name.clone(), 0)];
+                    init_active_slices.insert(vid, (p.name.clone(), vk, r.clone()));
+                    r
+                } else {
+                    vec![]
+                };
+                if m_env
+                    .insert(
+                        p.name.clone(),
+                        VarEntry {
+                            var_id: vid,
+                            ty: pty.clone(),
+                            mutable: false,
+                            scope_depth: 0,
+                            slice_roots: roots,
+                        },
+                    )
+                    .is_some()
+                {
+                    self.diags.push(
+                        Diagnostic::error_key("E_DUP_PARAM", "E_DUP_PARAM.msg", &self.file, p.span)
+                            .with_arg("fn_name", &m.name)
+                            .with_arg("param", &p.name),
+                    );
+                }
+            }
+
+            // 处理器方法体内效应权限严格等于外层 `ctx.allowed_effects`（不含本次新压入的 eff_key！）
+            let m_ctx = CheckCtx {
+                fn_name: format!("{}::with_{}::{}", ctx.fn_name, eff_disp, m.name),
+                ret_ty: exp_ret.clone(),
+                allowed_effects: ctx.allowed_effects.clone(),
+                allowed_reads: if m.is_async {
+                    HashSet::new()
+                } else {
+                    ctx.allowed_reads.clone()
+                },
+                in_pure_predicate: false,
+                in_contract: false,
+                in_sm_guard: false,
+                is_async_fn: m.is_async,
+                in_slice_for_loop: false,
+                has_temp_view_in_expr: false,
+                direct_await_expr_id: None,
+                ensures_param_vids: Vec::new(),
+                loop_depth: 0,
+                scope_depth: 0,
+                future_reads: HashSet::new(),
+                for_frozen_roots: HashSet::new(),
+                active_slices: init_active_slices,
+                temp_frozen_roots: Vec::new(),
+                state_fields: None,
+                event_fields: None,
+                state_field_vids: None,
+                event_field_vids: None,
+            };
+            let (returns, _) = self.check_stmts(&m.body, None, &mut m_env, &m_ctx);
+            if !returns {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_MISSING_RETURN",
+                        "E_MISSING_RETURN.msg",
+                        &self.file,
+                        m.span,
+                    )
+                    .with_arg("fn_name", &m.name)
+                    .with_arg("ret_ty", self.fmt_ty(&exp_ret))
+                    .with_symbol(&m.name)
+                    .with_hint_key("E_MISSING_RETURN.hint"),
+                );
+            }
+
+            self.move_states = saved_moves;
+            self.rebound_slice_roots = saved_rebinds;
+            self.loop_outer_live_stack = saved_loop_live;
+            self.loop_break_moves_stack = saved_loop_break;
+        }
+
+        let mut expected_names: Vec<&String> = eff_methods.keys().collect();
+        expected_names.sort();
+        for req_name in expected_names {
+            if !seen_methods.contains(req_name) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_WITH_MISSING_METHOD",
+                        "E_WITH_MISSING_METHOD.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("effect", &eff_disp)
+                    .with_arg("method", req_name),
+                );
+            }
+        }
+
+        self.info
+            .resolved_with_effects
+            .insert(expr_id, eff_key.clone());
+        self.info
+            .with_captures
+            .insert(expr_id, valid_captures.into_iter().collect());
+
+        // 2. 效应消除律：在 `in { body }` 内允许使用 `eff_key`
+        let mut body_ctx = ctx.clone();
+        body_ctx.allowed_effects.insert(eff_key);
+        self.check_value_block(&w.body, env, &body_ctx, expected)
     }
 
     fn eval_pattern_scalar(&mut self, b: &ScalarBound, ty: &Ty) -> Option<i128> {

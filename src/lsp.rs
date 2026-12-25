@@ -605,6 +605,9 @@ impl<'a> LspServer<'a> {
             ("module", "冷/热模块头声明词", "Cold/hot module header keyword"),
             ("hotfix", "声明热更策略模块（禁持冷态、禁高危效应）", "Declare a hotfix policy module"),
             ("reads", "声明函数所需只读冷状态视图权限列表", "Declare read-only cold state view permissions"),
+            ("async", "声明异步无栈协程函数或异步效应方法", "Declare an async stackless coroutine function or effect method"),
+            ("await", "直接挂起等待异步函数或异步效应调用", "Directly await an async function or async effect call"),
+            ("with", "词法作用域效应处理器：`with Eff { ... } in { ... }`", "Lexically scoped effect handler: `with Eff { ... } in { ... }`"),
             ("fn", "声明函数（须显式带 uses [...]）", "Declare a function (requires explicit uses [...])"),
             ("struct", "声明纯值结构体", "Declare a value struct"),
             ("enum", "声明代数枚举类型", "Declare an algebraic enum"),
@@ -911,9 +914,10 @@ fn format_fn_signature(f: &FnDecl) -> String {
         .map(|p| format!("{}: {}", p.name, p.ty))
         .collect();
     let effs: Vec<String> = f.effects.iter().map(|(e, _)| e.join("::")).collect();
+    let prefix = if f.is_async { "async fn" } else { "fn" };
     if f.reads.is_empty() {
         format!(
-            "fn {}({}) -> {} uses [{}]",
+            "{prefix} {}({}) -> {} uses [{}]",
             f.name,
             params.join(", "),
             f.ret_ty,
@@ -922,7 +926,7 @@ fn format_fn_signature(f: &FnDecl) -> String {
     } else {
         let reads: Vec<String> = f.reads.iter().map(|(r, _)| r.join("::")).collect();
         format!(
-            "fn {}({}) -> {} reads [{}] uses [{}]",
+            "{prefix} {}({}) -> {} reads [{}] uses [{}]",
             f.name,
             params.join(", "),
             f.ret_ty,
@@ -940,7 +944,8 @@ fn format_effect_doc(e: &EffectDecl) -> String {
             .iter()
             .map(|p| format!("{}: {}", p.name, p.ty))
             .collect();
-        lines.push(format!("    fn {}({}) -> {};", m.name, params.join(", "), m.ret_ty));
+        let mp = if m.is_async { "async fn" } else { "fn" };
+        lines.push(format!("    {mp} {}({}) -> {};", m.name, params.join(", "), m.ret_ty));
     }
     lines.push("}\n```".to_string());
     lines.join("\n")
@@ -1192,6 +1197,18 @@ fn lookup_builtin_hover(qualifier: Option<&str>, word: &str, locale: Locale) -> 
         ("state", Locale::En) => Some("**`state` / `state machine`** — First-class Typestate machine with per-state field isolation and exhaustive event handling."),
         ("deny", Locale::Zh) => Some("**`deny State + Event;`** — 显式声明某非终态拒绝某事件，满足状态机事件穷尽性检查。"),
         ("deny", Locale::En) => Some("**`deny State + Event;`** — Explicitly rejects an event in a non-terminal state for exhaustiveness."),
+        ("async", Locale::Zh) => Some("**`async fn`** — 简律单线程有界无栈协程函数，须在调用处以 `await` 直接等待，严禁持有冷态/状态机或跨 `await` 持有 `Slice`/`StateView`。"),
+        ("async", Locale::En) => Some("**`async fn`** — Bounded single-threaded stackless coroutine function; must be directly awaited and cannot hold cold state, state machines, or views/slices across `await`."),
+        ("await", Locale::Zh) => Some("**`await <callee>(...)`** — Direct-Await 协程挂起表达式，严禁 `await sleep(...)`（请使用 `std::host::Timer` 事件调度）。"),
+        ("await", Locale::En) => Some("**`await <callee>(...)`** — Direct-Await suspension expression; `await sleep(...)` is statically forbidden (use `std::host::Timer`)."),
+        ("with", Locale::Zh) => Some("**`with <Effect> { ... } in { ... }`** — 词法作用域效应处理器：传递拦截并消除目标效应依赖，仅允许捕获不可变标量原语或 `Str`。"),
+        ("with", Locale::En) => Some("**`with <Effect> { ... } in { ... }`** — Lexically scoped effect handler that discharges the target effect and only captures immutable scalars or `Str`."),
+        ("Http", Locale::Zh) => Some("**`std::host::Http`** — 内置纯标准库 HTTP/1.1 宿主效应（`bind` / `local_port` / `async next_req` / `respond` / `close`），需经 `import std::host::{ Http, HttpReq };` 导入。"),
+        ("Http", Locale::En) => Some("**`std::host::Http`** — Built-in stdlib HTTP/1.1 host effect (`bind` / `local_port` / `async next_req` / `respond` / `close`); import via `import std::host::{ Http, HttpReq };`."),
+        ("HttpReq", Locale::Zh) => Some("**`std::host::HttpReq`** — 内置 HTTP 请求结构体：`{ req_id: U64, method: Str, path: Str, body: Str }`。"),
+        ("HttpReq", Locale::En) => Some("**`std::host::HttpReq`** — Built-in HTTP request struct: `{ req_id: U64, method: Str, path: Str, body: Str }`."),
+        ("Timer", Locale::Zh) => Some("**`std::host::Timer`** — 内置单线程异步定时器队列效应（`schedule_ms` / `cancel` / `async next_expired`）。"),
+        ("Timer", Locale::En) => Some("**`std::host::Timer`** — Built-in single-threaded async timer effect (`schedule_ms` / `cancel` / `async next_expired`)."),
         _ => None,
     }
 }

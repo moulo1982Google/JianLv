@@ -45,6 +45,17 @@ pub trait AsyncHost: HostHandler {
     ) -> Result<AsyncEffectOutcome, String>;
 }
 
+impl<H: AsyncHost + ?Sized> AsyncHost for &mut H {
+    fn call_async_effect(
+        &mut self,
+        effect_id: &str,
+        method: &str,
+        args: &[HostVal],
+    ) -> Result<AsyncEffectOutcome, String> {
+        (**self).call_async_effect(effect_id, method, args)
+    }
+}
+
 impl AsyncHost for CaptureHost {
     fn call_async_effect(
         &mut self,

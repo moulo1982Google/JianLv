@@ -391,6 +391,17 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
             if imp.path.is_empty() {
                 continue;
             }
+            if crate::std_host::is_std_host_import(imp) {
+                crate::std_host::apply_std_host_import(
+                    imp,
+                    &mut scope,
+                    &mut info,
+                    Some(&mut all_item_meta),
+                    &cur_display,
+                    &mut diags,
+                );
+                continue;
+            }
             let first = &imp.path[0];
             let target_pkg_id = if first == "pkg" {
                 cur_pkg_id

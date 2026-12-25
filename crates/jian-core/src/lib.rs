@@ -15,6 +15,7 @@ pub mod mir;
 pub mod parser;
 pub mod pkg;
 pub mod project_check;
+pub mod std_host;
 pub mod types;
 
 /// 统一布局模块门面：合并 `jian-vm` 纯运行期布局校核与 `jian-core` 编译器 `LayoutBuilder`。
@@ -478,14 +479,7 @@ pub fn validate_jbc_runnable_main(
     if strict_console_only {
         for &eid in &entry.required_effects {
             let eff = &m.effects[eid as usize];
-            let console_sig_ok = eff.canonical_id == "Console"
-                && eff.methods.iter().all(|meth| {
-                    matches!(meth.name.as_str(), "print" | "println")
-                        && !meth.has_sret
-                        && meth.param_reg_tys == [jbc::RegTy::Str]
-                        && meth.ret_reg_ty == jbc::RegTy::I64
-                });
-            if !console_sig_ok {
+            if !std_host::is_valid_std_host_effect_desc(eff, &m.layouts) {
                 return Err(vec![Diagnostic::error_key(
                     "E_UNSUPPORTED_MAIN_EFFECT",
                     "E_UNSUPPORTED_MAIN_EFFECT.msg",

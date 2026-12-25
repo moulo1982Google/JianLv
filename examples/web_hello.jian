@@ -1,0 +1,50 @@
+import std::host::{ Http, HttpReq, Log };
+
+struct RouteReply {
+    status: U16,
+    body: Str,
+}
+
+fn route_req(req: HttpReq) -> RouteReply uses [] {
+    if req.path == "/hello" {
+        return RouteReply { status: 200_u16, body: "hello from jian\n" };
+    }
+    return RouteReply { status: 404_u16, body: "not found\n" };
+}
+
+pub async fn serve_once(server_id: U64) -> Result<I64, Str> uses [Http, Log] {
+    let req: HttpReq = await Http.next_req(server_id)?;
+    let reply: RouteReply = route_req(req);
+    let _: Unit = Log.info(req.path);
+    let _: Unit = Http.respond(req.req_id, reply.status, reply.body)?;
+    return Result::Ok(I64::from(reply.status));
+}
+
+async fn main() -> I64 uses [Http, Log] {
+    let sid_res: Result<U64, Str> = Http.bind("127.0.0.1:0");
+    return match sid_res {
+        Result::Ok(sid) => {
+            let port_res: Result<U16, Str> = Http.local_port(sid);
+            let _: Unit = match port_res {
+                Result::Ok(_) => {
+                    let _: Unit = Log.info("web_hello listening");
+                    ()
+                },
+                Result::Err(err) => {
+                    let _: Unit = Log.error(err);
+                    ()
+                },
+            };
+            let code_res: Result<I64, Str> = await serve_once(sid);
+            let _: Unit = Http.close(sid);
+            match code_res {
+                Result::Ok(status) => if status == 200 { 0 } else { 1 },
+                Result::Err(_) => 1,
+            }
+        },
+        Result::Err(err) => {
+            let _: Unit = Log.error(err);
+            1
+        },
+    };
+}

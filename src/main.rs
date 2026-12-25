@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
 use jian::diag::{diagnostics_to_json_with_catalog, Diagnostic};
+use jian::host::{run_jbc_bytes_with_std_host, WalMode};
 use jian::i18n::{Locale, MessageCatalog};
 use jian::pkg::{self, ResolveOptions};
-use jian::vm::{StdConsoleHost, VmConfig};
+use jian::vm::VmConfig;
 use jian::VmRunError;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 fn usage(catalog: &MessageCatalog) {
@@ -111,8 +112,7 @@ fn main() {
             max_cold_bytes: 0,
             ..VmConfig::default()
         };
-        let mut host = StdConsoleHost;
-        match jian::run_jbc_bytes_on_vm(file, &bytes, vm_cfg, &mut host, true) {
+        match run_jbc_bytes_with_std_host(file, &bytes, vm_cfg, &WalMode::None, true) {
             Ok(code) => process::exit(code as i32),
             Err(VmRunError::Diagnostics(diags)) => {
                 let catalog = MessageCatalog::builtin(default_locale);
@@ -136,6 +136,8 @@ fn main() {
     let mut backend_raw: Option<String> = None;
     let mut emit_raw: Option<String> = None;
     let mut fuel_raw: Option<String> = None;
+    let mut wal_record: Option<PathBuf> = None;
+    let mut wal_replay: Option<PathBuf> = None;
     let mut offline = false;
     let mut frozen = false;
     let mut duplicates = false;
@@ -176,6 +178,20 @@ fn main() {
                     missing_opt("--fuel", locale);
                 }
                 fuel_raw = Some(args[i].clone());
+            }
+            "--wal-record" => {
+                i += 1;
+                if i >= args.len() {
+                    missing_opt("--wal-record", locale);
+                }
+                wal_record = Some(PathBuf::from(&args[i]));
+            }
+            "--wal-replay" => {
+                i += 1;
+                if i >= args.len() {
+                    missing_opt("--wal-replay", locale);
+                }
+                wal_replay = Some(PathBuf::from(&args[i]));
             }
             "--lang" => {
                 i += 1;
@@ -281,6 +297,15 @@ fn main() {
                 process::exit(2);
             }
         },
+    };
+    let wal_mode = match (wal_record, wal_replay) {
+        (Some(_), Some(_)) => {
+            eprintln!("{}", catalog.render("ui.err_wal_conflict", &[]));
+            process::exit(2);
+        }
+        (Some(p), None) => WalMode::Record(p),
+        (None, Some(p)) => WalMode::Replay(p),
+        (None, None) => WalMode::None,
     };
 
     if cmd == "lsp" {
@@ -588,7 +613,6 @@ fn main() {
                     max_cold_bytes: 0,
                     ..VmConfig::default()
                 };
-                let mut host = StdConsoleHost;
                 let res = if is_jbc_input {
                     let bytes = match fs::read(&file) {
                         Ok(b) => b,
@@ -597,14 +621,14 @@ fn main() {
                             process::exit(1);
                         }
                     };
-                    jian::run_jbc_bytes_on_vm(&file, &bytes, vm_cfg, &mut host, true)
+                    run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
                 } else if project_mode {
                     match jian::compile_project_to_jbc(path, &resolve_opts) {
                         Ok((bytes, warnings)) => {
                             for w in &warnings {
                                 eprintln!("{}", w.format_text(&catalog));
                             }
-                            jian::run_jbc_bytes_on_vm(&file, &bytes, vm_cfg, &mut host, true)
+                            run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
                         }
                         Err(diags) => Err(VmRunError::Diagnostics(diags)),
                     }
@@ -621,7 +645,7 @@ fn main() {
                             for w in &warnings {
                                 eprintln!("{}", w.format_text(&catalog));
                             }
-                            jian::run_jbc_bytes_on_vm(&file, &bytes, vm_cfg, &mut host, true)
+                            run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
                         }
                         Err(diags) => Err(VmRunError::Diagnostics(diags)),
                     }

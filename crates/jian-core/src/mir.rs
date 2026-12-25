@@ -182,6 +182,26 @@ struct LoweredFnSig {
     fn_flags: u32,
 }
 
+struct PendingHandlerMethod {
+    fn_id: u32,
+    canonical_name: String,
+    file: String,
+    key_prefix: String,
+    module_kind: ModuleKind,
+    is_async: bool,
+    has_sret: bool,
+    sret_layout_id: LayoutId,
+    param_reg_tys: Vec<RegTy>,
+    ret_reg_ty: RegTy,
+    ret_ty: Ty,
+    captures: Vec<(String, Ty)>,
+    params: Vec<(String, Ty)>,
+    required_effects: Vec<u16>,
+    reads_states: Vec<LayoutId>,
+    body: Vec<Stmt>,
+    span_line: u32,
+}
+
 struct MirModuleBuilder<'a> {
     info: &'a TypeInfo,
     lb: LayoutBuilder<'a>,
@@ -198,6 +218,8 @@ struct MirModuleBuilder<'a> {
     effect_call_sites: Vec<EffectCallSite>,
     effect_call_site_map: HashMap<(u16, u16), u32>,
     effect_handlers: Vec<EffectHandlerDesc>,
+    pending_handlers: std::collections::VecDeque<PendingHandlerMethod>,
+    next_fn_id: u32,
     fn_sigs: HashMap<String, LoweredFnSig>,
     sm_step_fn_ids: HashMap<String, u32>,
 }
@@ -222,6 +244,8 @@ impl<'a> MirModuleBuilder<'a> {
             effect_call_sites: Vec::new(),
             effect_call_site_map: HashMap::new(),
             effect_handlers: Vec::new(),
+            pending_handlers: std::collections::VecDeque::new(),
+            next_fn_id: 0,
             fn_sigs: HashMap::new(),
             sm_step_fn_ids: HashMap::new(),
         }
@@ -561,7 +585,8 @@ impl<'a> MirModuleBuilder<'a> {
             }
         }
 
-        // 4. 逐函数降级为 JbcFunc 并执行局部窥孔优化
+        // 4. 逐函数降级为 JbcFunc 并执行局部窥孔优化（同时按 FIFO 队列降级任意嵌套 with 处理器方法）
+        self.next_fn_id = pending.len() as u32;
         let mut functions = Vec::with_capacity(pending.len());
         for p in &pending {
             let func = match p {
@@ -582,6 +607,11 @@ impl<'a> MirModuleBuilder<'a> {
                     ..
                 } => self.lower_sm_step_fn(sm_key, file, key_prefix, *module_kind, decl)?,
             };
+            functions.push(func);
+        }
+        while let Some(job) = self.pending_handlers.pop_front() {
+            let func = self.lower_handler_method_fn(&job)?;
+            debug_assert_eq!(functions.len() as u32, job.fn_id);
             functions.push(func);
         }
 
@@ -771,6 +801,117 @@ impl<'a> MirModuleBuilder<'a> {
             fb.terminated = true;
         }
 
+        fb.finish()
+    }
+
+    fn lower_handler_method_fn(&mut self, job: &PendingHandlerMethod) -> Result<JbcFunc, String> {
+        let mut fflags = 0u32;
+        if job.module_kind == ModuleKind::State {
+            fflags |= fn_flags::IS_COLD_STATE;
+        } else if job.module_kind == ModuleKind::Hotfix {
+            fflags |= fn_flags::IS_HOTFIX;
+        }
+        if job.is_async {
+            fflags |= fn_flags::IS_ASYNC;
+        }
+        let sig = LoweredFnSig {
+            fn_id: job.fn_id,
+            canonical_name: job.canonical_name.clone(),
+            has_sret: job.has_sret,
+            sret_layout_id: job.sret_layout_id,
+            param_reg_tys: job.param_reg_tys.clone(),
+            ret_reg_ty: job.ret_reg_ty,
+            required_effects: job.required_effects.clone(),
+            reads_states: job.reads_states.clone(),
+            fn_flags: fflags,
+        };
+        let mut fb = FnBuilder::new(
+            self,
+            &job.file,
+            &job.key_prefix,
+            job.module_kind,
+            &sig,
+            &job.ret_ty,
+            false,
+        )?;
+
+        let mut slot_cursor = if sig.has_sret { 1usize } else { 0usize };
+        // 先绑定按值捕获的外层标量/Str 变量
+        for (cname, cty) in &job.captures {
+            let lv = match fb.mb.val_kind_of(cty)? {
+                ValKind::Unit => LocalVar::Unit,
+                ValKind::Scalar(_) => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 1;
+                    LocalVar::Reg(r)
+                }
+                ValKind::I128 => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 2;
+                    LocalVar::I128(r)
+                }
+                ValKind::Agg(_) => {
+                    return Err(format!("with capture '{cname}' must be scalar or Str"));
+                }
+            };
+            fb.define_var(cname, lv);
+        }
+
+        // 再绑定处理器方法形参（若为 IS_ASYNC 且有聚合形参，同样拷入独立帧槽消除跨 await 指针）
+        for (pname, pty) in &job.params {
+            let lv = match fb.mb.val_kind_of(pty)? {
+                ValKind::Unit => {
+                    slot_cursor += 1;
+                    LocalVar::Unit
+                }
+                ValKind::Scalar(_) => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 1;
+                    LocalVar::Reg(r)
+                }
+                ValKind::I128 => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 2;
+                    LocalVar::I128(r)
+                }
+                ValKind::Agg(lid) => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 1;
+                    if job.is_async {
+                        let sidx = fb.alloc_frame_slot(lid);
+                        let dp = fb.alloc_reg(RegTy::MutPtr(lid));
+                        fb.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, job.span_line);
+                        let sz = fb.mb.lb.layouts[lid as usize].size;
+                        fb.emit_ptr_off(Opcode::CopyBytes, dp, r, sz, job.span_line);
+                        LocalVar::Slot { slot_idx: sidx, lid }
+                    } else {
+                        LocalVar::ConstPtr { reg: r, lid }
+                    }
+                }
+            };
+            fb.define_var(pname, lv);
+        }
+
+        for stmt in &job.body {
+            if fb.terminated {
+                break;
+            }
+            fb.lower_stmt(stmt)?;
+        }
+        if !fb.terminated {
+            if fb.ret_ty == Ty::Unit {
+                fb.emit_ri(Opcode::RetVoid, 0, 0, 0, job.span_line);
+            } else {
+                fb.emit_ri(
+                    Opcode::Trap,
+                    0,
+                    0,
+                    TrapKind::Unreachable as u32,
+                    job.span_line,
+                );
+            }
+            fb.terminated = true;
+        }
         fb.finish()
     }
 
@@ -1083,6 +1224,7 @@ enum RetCarrier {
 struct LoopCtx {
     continue_patches: Vec<usize>,
     break_patches: Vec<usize>,
+    entry_handler_depth: usize,
 }
 
 enum PlaceLoc {
@@ -1120,6 +1262,8 @@ struct FnBuilder<'a, 'b> {
     sm_state_vars: HashMap<String, LocalVar>,
     sm_event_vars: HashMap<String, LocalVar>,
     loop_stack: Vec<LoopCtx>,
+    /// 当前活跃的词法 `with` 处理器效应 ID 栈（确保 return / ? / break / continue 精确配平 PopHandler）。
+    active_handler_effects: Vec<u16>,
     /// 记录降级期寄存器/分支偏移超限错误，杜绝 `as u16` 或 24 位相对跳转静默回绕（闭环 M-03）。
     overflow_error: Option<String>,
     terminated: bool,
@@ -1197,6 +1341,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             sm_state_vars: HashMap::new(),
             sm_event_vars: HashMap::new(),
             loop_stack: Vec::new(),
+            active_handler_effects: Vec::new(),
             overflow_error: None,
             terminated: false,
         })
@@ -1779,6 +1924,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn emit_return_val(&mut self, val: MirVal, line: u32) -> Result<(), String> {
+        let h_depth = self.active_handler_effects.len();
         if self.has_ensures {
             match (self.ret_carrier, val) {
                 (RetCarrier::Unit, _) => {}
@@ -1797,6 +1943,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 _ => return Err("return carrier type mismatch".to_string()),
             }
+            for _ in 0..h_depth {
+                self.emit_rrr(Opcode::PopHandler, 0, 0, 0, 0, line);
+            }
             let jmp_pc = self.cur_pc();
             self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
             self.epilogue_patches.push(jmp_pc);
@@ -1806,8 +1955,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         if self.has_sret {
             self.copy_val_to_mem(0, self.sret_layout_id, val, line)?;
+            for _ in 0..h_depth {
+                self.emit_rrr(Opcode::PopHandler, 0, 0, 0, 0, line);
+            }
             self.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
         } else {
+            for _ in 0..h_depth {
+                self.emit_rrr(Opcode::PopHandler, 0, 0, 0, 0, line);
+            }
             match self.ret_reg_ty {
                 RegTy::Void => self.emit_ri(Opcode::RetVoid, 0, 0, 0, line),
                 RegTy::I128Lo => {
@@ -2022,8 +2177,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 span,
             } => self.lower_for_iter(var.as_deref(), iter, body, span.line as u32),
             Stmt::Break { span } => {
+                let line = span.line as u32;
+                let pops = self
+                    .loop_stack
+                    .last()
+                    .map(|lp| self.active_handler_effects.len().saturating_sub(lp.entry_handler_depth))
+                    .unwrap_or(0);
+                for _ in 0..pops {
+                    self.emit_rrr(Opcode::PopHandler, 0, 0, 0, 0, line);
+                }
                 let jmp_pc = self.cur_pc();
-                self.emit_ri(Opcode::Jmp, 0, 0, 0, span.line as u32);
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
                 if let Some(lp) = self.loop_stack.last_mut() {
                     lp.break_patches.push(jmp_pc);
                 }
@@ -2031,8 +2195,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(())
             }
             Stmt::Continue { span } => {
+                let line = span.line as u32;
+                let pops = self
+                    .loop_stack
+                    .last()
+                    .map(|lp| self.active_handler_effects.len().saturating_sub(lp.entry_handler_depth))
+                    .unwrap_or(0);
+                for _ in 0..pops {
+                    self.emit_rrr(Opcode::PopHandler, 0, 0, 0, 0, line);
+                }
                 let jmp_pc = self.cur_pc();
-                self.emit_ri(Opcode::Jmp, 0, 0, 0, span.line as u32);
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
                 if let Some(lp) = self.loop_stack.last_mut() {
                     lp.continue_patches.push(jmp_pc);
                 }
@@ -2172,6 +2345,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.loop_stack.push(LoopCtx {
             continue_patches: Vec::new(),
             break_patches: Vec::new(),
+            entry_handler_depth: self.active_handler_effects.len(),
         });
         self.push_scope();
         if let Some(vn) = var {
@@ -2389,6 +2563,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.loop_stack.push(LoopCtx {
             continue_patches: Vec::new(),
             break_patches: Vec::new(),
+            entry_handler_depth: self.active_handler_effects.len(),
         });
         self.push_scope();
         if let Some(vn) = var {
@@ -3163,8 +3338,189 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             ExprKind::Block(blk) => self.lower_block(blk, dst_slot),
             ExprKind::Await { call } => self.lower_await(call, &expr_ty, dst_slot, line),
-            ExprKind::With(w) => self.lower_block(&w.body, dst_slot),
+            ExprKind::With(w) => self.lower_with(expr.id, w, dst_slot, line),
         }
+    }
+
+    fn lower_with(
+        &mut self,
+        expr_id: usize,
+        w: &crate::ast::WithExpr,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let eff_key = self
+            .mb
+            .info
+            .resolved_with_effects
+            .get(&expr_id)
+            .cloned()
+            .ok_or_else(|| format!("unresolved with effect for expr #{expr_id}"))?;
+        let eff_id = *self
+            .mb
+            .effect_id_by_key
+            .get(&eff_key)
+            .ok_or_else(|| format!("unregistered with effect '{eff_key}'"))?;
+        let captures = self
+            .mb
+            .info
+            .with_captures
+            .get(&expr_id)
+            .cloned()
+            .unwrap_or_default();
+
+        // 1. 构建捕获寄存器类型与源值（Unit 不占运行时寄存器槽）
+        let mut capture_reg_tys = Vec::new();
+        let mut capture_srcs: Vec<(ValKind, LocalVar)> = Vec::new();
+        for (cname, cty) in &captures {
+            let vk = self.mb.val_kind_of(cty)?;
+            match vk {
+                ValKind::Unit => {}
+                ValKind::Scalar(rt) => {
+                    capture_reg_tys.push(rt);
+                    let lv = self
+                        .lookup_var(cname)
+                        .ok_or_else(|| format!("unbound with capture '{cname}'"))?;
+                    capture_srcs.push((vk, lv));
+                }
+                ValKind::I128 => {
+                    capture_reg_tys.push(RegTy::I128Lo);
+                    capture_reg_tys.push(RegTy::I128Hi);
+                    let lv = self
+                        .lookup_var(cname)
+                        .ok_or_else(|| format!("unbound with capture '{cname}'"))?;
+                    capture_srcs.push((vk, lv));
+                }
+                ValKind::Agg(_) => {
+                    return Err(format!("invalid aggregate capture '{cname}' in with"));
+                }
+            }
+        }
+
+        // 2. 处理器方法体的允许效应集合 = 当前函数外层允许效应（严禁包含本次新压入的 eff_id）
+        let mut outer_eff_set: BTreeSet<u16> = self.required_effects.iter().copied().collect();
+        for &ae in &self.active_handler_effects {
+            outer_eff_set.insert(ae);
+        }
+        let outer_required_effects: Vec<u16> = outer_eff_set.into_iter().collect();
+
+        // 3. 按 EffectDesc.methods 顺序为每个处理器方法预留 FnId 并入队降级任务
+        let eff_methods_desc = self.mb.effects[eff_id as usize].methods.clone();
+        let eff_sig_map = self
+            .mb
+            .info
+            .effect_sigs
+            .get(&eff_key)
+            .cloned()
+            .unwrap_or_default();
+        let mut method_fn_ids = Vec::with_capacity(eff_methods_desc.len());
+        let hid = self.mb.effect_handlers.len() as u32;
+        for mdesc in &eff_methods_desc {
+            let wm = w
+                .methods
+                .iter()
+                .find(|m| m.name == mdesc.name)
+                .ok_or_else(|| format!("with handler missing method '{}'", mdesc.name))?;
+            let (param_tys, ret_ty) = eff_sig_map
+                .get(&mdesc.name)
+                .cloned()
+                .ok_or_else(|| format!("effect '{}' missing sig '{}'", eff_key, mdesc.name))?;
+            let fn_id = self.mb.next_fn_id;
+            self.mb.next_fn_id += 1;
+            method_fn_ids.push(fn_id);
+
+            // 方法函数 ABI：[sret?, captures..., method_params...]
+            let mut full_param_reg_tys = Vec::new();
+            let method_non_sret_start = if mdesc.has_sret {
+                full_param_reg_tys.push(RegTy::MutPtr(mdesc.sret_layout_id));
+                1usize
+            } else {
+                0usize
+            };
+            full_param_reg_tys.extend_from_slice(&capture_reg_tys);
+            full_param_reg_tys.extend_from_slice(&mdesc.param_reg_tys[method_non_sret_start..]);
+
+            let named_params: Vec<(String, Ty)> = wm
+                .params
+                .iter()
+                .zip(param_tys)
+                .map(|(p, ty)| (p.name.clone(), ty))
+                .collect();
+
+            self.mb.pending_handlers.push_back(PendingHandlerMethod {
+                fn_id,
+                canonical_name: format!("{}::__with_{hid}_{}", self.name, mdesc.name),
+                file: self.file.clone(),
+                key_prefix: self.key_prefix.clone(),
+                module_kind: self.module_kind,
+                is_async: mdesc.is_async,
+                has_sret: mdesc.has_sret,
+                sret_layout_id: mdesc.sret_layout_id,
+                param_reg_tys: full_param_reg_tys,
+                ret_reg_ty: mdesc.ret_reg_ty,
+                ret_ty,
+                captures: captures.clone(),
+                params: named_params,
+                required_effects: outer_required_effects.clone(),
+                reads_states: if mdesc.is_async {
+                    Vec::new()
+                } else {
+                    self.reads_states.clone()
+                },
+                body: wm.body.clone(),
+                span_line: wm.span.line as u32,
+            });
+        }
+
+        self.mb.effect_handlers.push(EffectHandlerDesc {
+            eff_id,
+            capture_reg_tys: capture_reg_tys.clone(),
+            method_fn_ids,
+        });
+
+        // 4. 打包连续捕获窗口并发射 PushHandler
+        let arg_base = if capture_reg_tys.is_empty() {
+            0u16
+        } else {
+            if self.reg_types.len() + capture_reg_tys.len()
+                > crate::jbc::jbc_limits::MAX_REGS_PER_FN
+            {
+                return Err(format!(
+                    "{}: reg_count > {}",
+                    self.name,
+                    crate::jbc::jbc_limits::MAX_REGS_PER_FN
+                ));
+            }
+            let base = self.reg_types.len() as u16;
+            for &rt in &capture_reg_tys {
+                self.reg_types.push(rt);
+            }
+            let mut slot = 0u16;
+            for (vk, lv) in capture_srcs {
+                match (vk, lv) {
+                    (ValKind::Scalar(_), LocalVar::Reg(src)) => {
+                        self.emit_rrr(Opcode::Mov, 0, base + slot, src, 0, line);
+                        slot += 1;
+                    }
+                    (ValKind::I128, LocalVar::I128(src)) => {
+                        self.emit_rrr(Opcode::MovI128, 0, base + slot, src, 0, line);
+                        slot += 2;
+                    }
+                    _ => return Err("unexpected capture local var kind".to_string()),
+                }
+            }
+            base
+        };
+        self.emit_call(Opcode::PushHandler, 0, arg_base, hid, line);
+
+        // 5. 降级 `in { body }`，并在正常流出路径配平 PopHandler
+        self.active_handler_effects.push(eff_id);
+        let res = self.lower_block(&w.body, dst_slot)?;
+        self.active_handler_effects.pop();
+        if !self.terminated {
+            self.emit_rrr(Opcode::PopHandler, 0, 0, 0, 0, line);
+        }
+        Ok(res)
     }
 
     fn lower_await(

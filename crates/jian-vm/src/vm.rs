@@ -125,6 +125,17 @@ pub trait HostHandler {
     ) -> Result<HostVal, String>;
 }
 
+impl<H: HostHandler + ?Sized> HostHandler for &mut H {
+    fn call_effect(
+        &mut self,
+        effect_id: &str,
+        method: &str,
+        args: &[HostVal],
+    ) -> Result<HostVal, String> {
+        (**self).call_effect(effect_id, method, args)
+    }
+}
+
 /// 默认标准输出控制台宿主（实现 `Console.println` / `Console.print`）。
 #[derive(Default)]
 pub struct StdConsoleHost;

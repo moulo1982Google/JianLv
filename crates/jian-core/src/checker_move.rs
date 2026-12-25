@@ -244,6 +244,28 @@ impl Checker {
                 }
                 Some((sym.canonical_key.clone(), sym.kind))
             }
+            [p0, p1, sym] if p0 == "std" && p1 == "host" => {
+                let key = if sym == "Console" {
+                    "Console".to_string()
+                } else {
+                    format!("std::host::{sym}")
+                };
+                let imported_here = self
+                    .scope
+                    .imported_mods
+                    .values()
+                    .any(|m| m.pkg_id == crate::std_host::STD_HOST_PKG_ID)
+                    || self
+                        .scope
+                        .imported_syms
+                        .values()
+                        .any(|s| s.canonical_key == key);
+                if !imported_here {
+                    return None;
+                }
+                let meta = self.scope.item_meta.get(&key)?;
+                Some((meta.canonical_key.clone(), meta.kind))
+            }
             _ => None,
         }
     }
@@ -320,8 +342,12 @@ impl Checker {
                 }
                 None
             }
-            ExprKind::PathValue { path, type_args } if type_args.is_empty() && path.len() == 2 => {
-                if self.scope.imported_mods.contains_key(&path[0]) {
+            ExprKind::PathValue { path, type_args }
+                if type_args.is_empty()
+                    && (path.len() == 2
+                        || (path.len() == 3 && path[0] == "std" && path[1] == "host")) =>
+            {
+                if path.len() == 3 || self.scope.imported_mods.contains_key(&path[0]) {
                     if let Some((key, SymKind::Effect)) =
                         self.resolve_symbol_head(path, receiver.span)
                     {

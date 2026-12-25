@@ -14,3 +14,4 @@ pub mod sha256;
 pub mod vm;
 pub mod vm_coro;
 mod vm_marshal;
+pub mod wal;
