@@ -54,7 +54,7 @@
 7. **JIT 就绪底盘前置铁律（绝不先写慢玩具 VM 再推翻）**：
    - 自 Step 2 定型 `.jbc` 第一天起，强制锁死四条性能基因：① **无装箱（Unboxed）标量寄存器 + 编译期固定 `repr(C)` 扁平聚合布局**（禁万能装箱 `enum Value`，解释器 / Cranelift JIT / Rust 宿主三方共享同一内存布局）；② **强类型定宽寄存器三地址 `.jbc`**（1:1 直译 Cranelift IR）；③ **统一 `VMContext` 调用约定**（Tier-0 与 Tier-1 函数无缝混调）+ 函数入口/循环回边预留**热计数与安全点**（服务懒 JIT / OSR / Fuel / 热更切表）；④ **`cranelift-jit` 与 `cranelift-object` 共用同一份 `Jian-MIR -> Cranelift IR` 翻译器**，一码通吃懒 JIT、后台热更 JIT 与 `--aot` 预编译。
 8. **防 C++ 化膨胀铁律（1.0 核心克制红线 · 零过程宏 · 沙盒代码生成）**：
-   - **明确收入 1.0 核心的 6 项高杠杆原语**（仅此 6 项，严防特性蔓生）：① `Option<T>`/`Result<T, E>` + `?`；② 面向表达式的 `match`/`if` 直接求值（保留函数末尾显式 `return`）；③ 精确位宽整数 `I8..I128`/`U8..U64`（默认业务别名 `Int = I64`，禁隐式截断）；④ 状态机/句柄/容器的默认 Move 语义（**绝不引入 Rust `'a` 显式生命周期标注**）；⑤ 极简 `trait` 接口组合（**禁 GAT、禁高阶生命周期、禁类继承**）；⑥ 惰性 `Iterator`（适配器/消费者分离 + 未消费 `#[must_use]` 告警，业务链式方法留在业务库）。
+   - **明确收入 1.0 核心的 6 项高杠杆原语**（仅此 6 项，严防特性蔓生）：① `Option<T>`/`Result<T, E>` + `?`；② 面向表达式的 `match`/`if` 直接求值（保留函数末尾显式 `return`）；③ 精确位宽整数 `I8..I128`/`U8..U64`（默认业务别名 `Int = I64`，禁隐式截断）；④ 状态机/句柄/容器的默认 Move 语义（**绝不引入 Rust `'a` 显式生命周期标注**）；⑤ 极简 `trait` 接口组合（**方法签名强制显式 `uses [...]` 上限子集律、禁 `uses E` 效应多态、禁 GAT、禁高阶生命周期、禁类继承**）；⑥ 惰性 `Iterator`（`Iterator::next` 锁死 `uses []` 纯过滤、带副作用动作留在外层 `for` 循环体 + 未消费 `#[must_use]` 告警，业务链式方法留在业务库）。
    - **宏与 `build.rs` 的零膨胀替代**：严禁 C 文本宏、Rust `macro_rules!`、图灵完备 `proc_macro` 与黑盒 `build.rs`；改用 **编译器原生白名单 `@derive(Eq, Clone, Debug, Bytes, Json)`** + **内建类型安全格式化** + **跑在 `jian-vm` 纯算沙盒的 `const fn`** + **沙盒内建 `embed_bytes`/`embed_str`** + **仅限主工程/Workspace 显式声明 `inputs`/`outputs`/`allow_effects` 的 `[[codegen]]` / `jian gen`**（三方库严禁静默运行构建脚本）。
    - **新特性准入“三问熔断闸”与外围生态划界**：① 能否用外围库或 `effect` 解决？能就不进核心语法；② 是否会拖复杂单文件前端或破坏单一规范写法？③ 是否会拖慢主线抵达 `1.0.0`？凡跨语言协议（`jian-protobuf` + `protoc-gen-jian`，Step 8 前置独立仓）与轻量化桌面 GUI 壳（`jian-desktop` 基于 `tao` + `wry`，1.0+ 远期生态）一律放外围生态，绝不塞进核心语言拖慢 1.0。
 
@@ -129,7 +129,7 @@ flowchart LR
 ### 2.3 Step 3 (`v0.4.0`)：`jian-vm` 全量 Tier-1 Cranelift JIT / `--aot` 共用编译、SourceMap、内建 `@derive` / `const fn` / `trait`+`Iterator` 与百万轮对拍
 
 - **全量分层 JIT + `--aot` 共用翻译器（对标 .NET CLR / Wasmtime）**：`cranelift-jit`（支持 `jian run` **按函数懒 JIT** 与后台热更 JIT）与 `cranelift-object`（支持 `jian build --exe --aot` 与冷核预编译缓存）**100% 共用同一份 `Jian-MIR -> Cranelift IR` 翻译器**；支持无栈协程 JIT 恢复与 **JIT SourceMap** 精准行号回溯。
-- **贴近 `.jbc` 的语言收口与零过程宏替代**：落地极简 `trait` + 惰性 `Iterator`（含未消费 `#[must_use]` 告警）、编译器原生白名单 `@derive(Eq, Clone, Debug, Bytes, Json)`、跑在 `jian-vm` 纯算沙盒的 `const fn`、沙盒内建 `embed_bytes`/`embed_str`、以及零配置 `jian fmt`（`--check` 100% 幂等）。
+- **贴近 `.jbc` 的语言收口与零过程宏替代**：落地极简 `trait`（方法签名强制 `uses [...]` 上限子集律、禁 `uses E` 效应多态）+ 惰性 `Iterator`（`next` 锁死 `uses []`、含未消费 `#[must_use]` 告警）、编译器原生白名单 `@derive(Eq, Clone, Debug, Bytes, Json)`、跑在 `jian-vm` 纯算沙盒的 `const fn`、沙盒内建 `embed_bytes`/`embed_str`、以及零配置 `jian fmt`（`--check` 100% 幂等）。
 - **同步铺设测试网 L2 & L4**：
   - **L2**：随机合法程序生成器跑通 **Tier-0 解释器 vs Tier-1 JIT 100 万轮差分对拍**（0 偏差，异常自动缩减至最小复现）；
   - **L4**：VM 核心通过 Miri / ASan 检查，挂接 Counting Allocator 实锤冷路径堆分配次数 `== 0`，核心基准性能达到原生 `rustc --release` 的 `>= 70%`（`<= 1.5x`）。
