@@ -101,7 +101,6 @@ fn align_up_usize(val: usize, align: usize) -> Option<usize> {
 
 struct RtSigRefs {
     sync_entry: SigRef,
-    mul_slow: SigRef,
     fixed_from_int: SigRef,
     narrow_or_method: SigRef,
     i128_op: SigRef,
@@ -131,10 +130,6 @@ impl RtSigRefs {
             s
         };
         let sync_entry = fb.import_signature(build_sync_entry_sig(cc, ptr_ty));
-        let mul_slow = fb.import_signature(mk(
-            &[ptr_ty, types::I64, types::I64, types::I32],
-            Some(types::I64),
-        ));
         let fixed_from_int = fb.import_signature(mk(
             &[ptr_ty, types::I64, types::I32, types::I64, types::I32, types::I32],
             Some(types::I32),
@@ -216,7 +211,6 @@ impl RtSigRefs {
 
         Self {
             sync_entry,
-            mul_slow,
             fixed_from_int,
             narrow_or_method,
             i128_op,
@@ -235,17 +229,578 @@ impl RtSigRefs {
     }
 }
 
+/// Hacker's Delight 2nd Ed. Fig. 10-1（64 位精确版）：为常量除数 `d >= 2` 计算有符号除法魔数 `(magic, shift, add_n)`，
+/// 对任意 `n ∈ [i64::MIN, i64::MAX]` 严格满足：
+/// `q0 = smulhi(n, magic) + (if add_n { n } else { 0 })`, `q = (q0 >> shift) + ((q0 as u64) >> 63) as i64 == n / d`。
+fn compute_magic_sdiv_i64(d: i64) -> (i64, u32, bool) {
+    debug_assert!(d >= 2);
+    let two63: u128 = 1u128 << 63;
+    let ad: u128 = d as u128;
+    let anc: u128 = two63 - 1 - (two63 % ad);
+    let mut p: u32 = 63;
+    let mut q1: u128 = two63 / anc;
+    let mut r1: u128 = two63 - q1 * anc;
+    let mut q2: u128 = two63 / ad;
+    let mut r2: u128 = two63 - q2 * ad;
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mag_u = q2 + 1;
+    let add_n = mag_u >= two63;
+    let magic = mag_u as u64 as i64;
+    let shift = p - 64;
+    (magic, shift, add_n)
+}
+
+/// Hacker's Delight 2nd Ed. Fig. 10-2（64 位精确版）：为常量除数 `d >= 2`（非 2 的幂）计算无符号除法魔数 `(magic, shift, add_ind)`。
+fn compute_magic_udiv_u64(d: u64) -> (u64, u32, bool) {
+    debug_assert!(d >= 2 && !d.is_power_of_two());
+    let two63: u128 = 1u128 << 63;
+    let two64: u128 = 1u128 << 64;
+    let ad: u128 = d as u128;
+    let nc: u128 = two64 - 1 - (two64 % ad);
+    let mut p: u32 = 63;
+    let mut q1: u128 = two63 / nc;
+    let mut r1: u128 = two63 - q1 * nc;
+    let mut q2: u128 = (two63 - 1) / ad;
+    let mut r2: u128 = (two63 - 1) - q2 * ad;
+    let mut add_ind = false;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = 2 * q1 + 1;
+            r1 = 2 * r1 - nc;
+        } else {
+            q1 *= 2;
+            r1 *= 2;
+        }
+        if r2 + 1 >= ad - r2 {
+            if q2 >= two63 - 1 {
+                add_ind = true;
+            }
+            q2 = 2 * q2 + 1;
+            r2 = 2 * r2 + 1 - ad;
+        } else {
+            if q2 >= two63 {
+                add_ind = true;
+            }
+            q2 *= 2;
+            r2 = 2 * r2 + 1;
+        }
+        let delta = ad - 1 - r2;
+        if !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))) {
+            break;
+        }
+    }
+    let magic = (q2 + 1) as u64;
+    let shift = p - 64;
+    (magic, shift, add_ind)
+}
+
+/// 为已证非负的 64 位有符号被除数 `0 <= n <= i64::MAX` 与非 2 的幂常量除数 `3 <= d <= i64::MAX`
+/// 计算精确无符号单乘魔数 `(magic, shift)`，严格满足：
+/// `n / d == umulhi(n, magic) >> shift`（零 `add_n`、零符号修正、不占 `%rax`）。
+fn compute_magic_nonneg_i64(d: i64) -> (u64, u32) {
+    debug_assert!(d >= 3 && !(d as u64).is_power_of_two());
+    let du = d as u128;
+    let k = ((d as u64) - 1).ilog2() + 1;
+    let p = 63 + k;
+    let two_p = 1u128 << p;
+    let m = two_p.div_ceil(du);
+    debug_assert!(m <= u64::MAX as u128);
+    (m as u64, p - 64)
+}
+
+/// 保守且 100% 完备的单一定义常量寄存器分析（仅追踪全函数唯一赋值且非参数的 `ConstI32Sign`/`ConstU32Zero`/`Const64` 与单定义 `Mov` 传播）。
+fn analyze_single_def_constants(
+    m: &JbcModule,
+    func: &jian_vm::jbc::JbcFunc,
+) -> (Vec<Option<i64>>, Vec<Option<u64>>) {
+    let n = func.reg_types.len();
+    let pslots = func.param_reg_slots as usize;
+    let mut def_count = vec![0u32; n];
+    let mut const_i64 = vec![None; n];
+    let mut const_u64 = vec![None; n];
+    let mut mov_src = vec![None; n];
+
+    for slot in def_count.iter_mut().take(pslots.min(n)) {
+        *slot = 2;
+    }
+
+    for &ins in &func.code {
+        let Some(op) = Opcode::from_u8((ins >> 56) as u8) else {
+            continue;
+        };
+        match op {
+            Opcode::ConstI32Sign => {
+                let (_, dst, imm32) = dec_ri(ins);
+                let d = dst as usize;
+                if d < n {
+                    def_count[d] = def_count[d].saturating_add(1);
+                    const_i64[d] = Some(imm32 as i32 as i64);
+                }
+            }
+            Opcode::ConstU32Zero => {
+                let (_, dst, imm32) = dec_ri(ins);
+                let d = dst as usize;
+                if d < n {
+                    def_count[d] = def_count[d].saturating_add(1);
+                    const_u64[d] = Some(imm32 as u64);
+                }
+            }
+            Opcode::Const64 => {
+                let (_, dst, idx) = dec_ri(ins);
+                let d = dst as usize;
+                if d < n {
+                    def_count[d] = def_count[d].saturating_add(1);
+                    if let Some(&v) = m.const64.get(idx as usize) {
+                        const_i64[d] = Some(v as i64);
+                        const_u64[d] = Some(v);
+                    }
+                }
+            }
+            Opcode::Mov => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let d = dst as usize;
+                if d < n {
+                    def_count[d] = def_count[d].saturating_add(1);
+                    mov_src[d] = Some(a as usize);
+                }
+            }
+            Opcode::LoopIncLtI64 | Opcode::LoopIncLtU64 => {
+                let (_, a, _) = dec_br(ins);
+                let r = a as usize;
+                if r < n {
+                    def_count[r] = def_count[r].saturating_add(2);
+                }
+            }
+            // 不写任何目标寄存器的指令
+            Opcode::Nop
+            | Opcode::Jmp
+            | Opcode::BrIfTrue
+            | Opcode::BrIfFalse
+            | Opcode::JmpIfEqI64
+            | Opcode::JmpIfNeI64
+            | Opcode::JmpIfLtI64
+            | Opcode::JmpIfLeI64
+            | Opcode::JmpIfGtI64
+            | Opcode::JmpIfGeI64
+            | Opcode::JmpIfEqU64
+            | Opcode::JmpIfNeU64
+            | Opcode::JmpIfLtU64
+            | Opcode::JmpIfLeU64
+            | Opcode::JmpIfGtU64
+            | Opcode::JmpIfGeU64
+            | Opcode::JumpTable
+            | Opcode::StoreVal
+            | Opcode::ZeroMem
+            | Opcode::CopyBytes
+            | Opcode::StoreBoolOff
+            | Opcode::StoreI8Off
+            | Opcode::StoreI16Off
+            | Opcode::StoreI32Off
+            | Opcode::StoreI64Off
+            | Opcode::StoreU8Off
+            | Opcode::StoreU16Off
+            | Opcode::StoreU32Off
+            | Opcode::StoreU64Off
+            | Opcode::StoreI128Off
+            | Opcode::StoreStrOff
+            | Opcode::InitVariant
+            | Opcode::VariantStoreField
+            | Opcode::Ret
+            | Opcode::RetI128
+            | Opcode::RetVoid
+            | Opcode::Trap
+            | Opcode::AssertTrue
+            | Opcode::PushHandler
+            | Opcode::PopHandler => {}
+            // 写 dst（仅当 reg_types[dst] == I128Lo 时才会同时写 dst+1）：按指令格式精确取 dst 并标记非恒定
+            Opcode::Call
+            | Opcode::EffectCall
+            | Opcode::AwaitEffect
+            | Opcode::AwaitCall
+            | Opcode::FieldMutPtr
+            | Opcode::FieldConstPtr
+            | Opcode::ArrayAsSlice
+            | Opcode::LoadBoolOff
+            | Opcode::LoadI8Off
+            | Opcode::LoadI16Off
+            | Opcode::LoadI32Off
+            | Opcode::LoadI64Off
+            | Opcode::LoadU8Off
+            | Opcode::LoadU16Off
+            | Opcode::LoadU32Off
+            | Opcode::LoadU64Off
+            | Opcode::LoadI128Off
+            | Opcode::LoadStrOff
+            | Opcode::VariantLoadField => {
+                let (dst, _, _) = dec_call(ins);
+                let d = dst as usize;
+                if d < n {
+                    def_count[d] = def_count[d].saturating_add(2);
+                    if func.reg_types[d] == RegTy::I128Lo && d + 1 < n {
+                        def_count[d + 1] = def_count[d + 1].saturating_add(2);
+                    }
+                }
+            }
+            _ => {
+                // RI 与 RRR 格式的 dst 均位于位 [47:32]
+                let dst = ((ins >> 32) & 0xFFFF) as usize;
+                if dst < n {
+                    def_count[dst] = def_count[dst].saturating_add(2);
+                    if func.reg_types[dst] == RegTy::I128Lo && dst + 1 < n {
+                        def_count[dst + 1] = def_count[dst + 1].saturating_add(2);
+                    }
+                }
+            }
+        }
+    }
+
+    for r in 0..n {
+        if def_count[r] != 1 {
+            const_i64[r] = None;
+            const_u64[r] = None;
+            mov_src[r] = None;
+        }
+    }
+    // 最多 2 轮单定义 Mov 常量传播（如 `let tick = 0.25_px; px / tick;`）
+    for _ in 0..2 {
+        for r in 0..n {
+            if let Some(src) = mov_src[r] {
+                if src < n && def_count[src] == 1 {
+                    if const_i64[r].is_none() {
+                        const_i64[r] = const_i64[src];
+                    }
+                    if const_u64[r].is_none() {
+                        const_u64[r] = const_u64[src];
+                    }
+                }
+            }
+        }
+    }
+    (const_i64, const_u64)
+}
+
+/// 100% 保守可靠的有符号非负寄存器不动点分析：
+/// 若 `nonneg[r] == true`，则函数任意不陷阱执行路径下寄存器 `r` 的有符号值恒在 `0..=i64::MAX`。
+/// 参数寄存器、协程模式与任何未列入非负闭包的写入指令均保守清零为 `false`。
+fn analyze_nonneg_i64_regs(
+    m: &JbcModule,
+    func: &jian_vm::jbc::JbcFunc,
+    is_coro_mode: bool,
+) -> Vec<bool> {
+    let n = func.reg_types.len();
+    if is_coro_mode || n == 0 {
+        return vec![false; n];
+    }
+    let mut nonneg = vec![true; n];
+    let pslots = (func.param_reg_slots as usize).min(n);
+    for slot in nonneg.iter_mut().take(pslots) {
+        *slot = false;
+    }
+
+    let clear_dst = |nonneg: &mut [bool], d: usize, changed: &mut bool| {
+        if d < n && nonneg[d] {
+            nonneg[d] = false;
+            *changed = true;
+        }
+        if d < n && func.reg_types[d] == RegTy::I128Lo && d + 1 < n && nonneg[d + 1] {
+            nonneg[d + 1] = false;
+            *changed = true;
+        }
+    };
+
+    loop {
+        let mut changed = false;
+        for &ins in &func.code {
+            let Some(op) = Opcode::from_u8((ins >> 56) as u8) else {
+                return vec![false; n];
+            };
+            match op {
+                Opcode::ConstBool | Opcode::ConstU32Zero => {}
+                Opcode::ConstI32Sign => {
+                    let (_, dst, imm32) = dec_ri(ins);
+                    if (imm32 as i32) < 0 {
+                        clear_dst(&mut nonneg, dst as usize, &mut changed);
+                    }
+                }
+                Opcode::Const64 => {
+                    let (_, dst, idx) = dec_ri(ins);
+                    if m.const64.get(idx as usize).is_none_or(|&v| (v as i64) < 0) {
+                        clear_dst(&mut nonneg, dst as usize, &mut changed);
+                    }
+                }
+                Opcode::Mov => {
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    if (a as usize) >= n || !nonneg[a as usize] {
+                        clear_dst(&mut nonneg, dst as usize, &mut changed);
+                    }
+                }
+                Opcode::AddI64
+                | Opcode::MulI64
+                | Opcode::DivI64
+                | Opcode::RemI64
+                | Opcode::MulPriceQty
+                | Opcode::MulFixedBps => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    if (a as usize) >= n
+                        || (b as usize) >= n
+                        || !nonneg[a as usize]
+                        || !nonneg[b as usize]
+                    {
+                        clear_dst(&mut nonneg, dst as usize, &mut changed);
+                    }
+                }
+                Opcode::LoopIncLtI64 => {
+                    let (_, a, _) = dec_br(ins);
+                    if (a as usize) >= n || !nonneg[a as usize] {
+                        clear_dst(&mut nonneg, a as usize, &mut changed);
+                    }
+                }
+                Opcode::LoopIncLtU64 => {
+                    let (_, a, _) = dec_br(ins);
+                    clear_dst(&mut nonneg, a as usize, &mut changed);
+                }
+                Opcode::Nop
+                | Opcode::Jmp
+                | Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::JumpTable
+                | Opcode::StoreVal
+                | Opcode::ZeroMem
+                | Opcode::CopyBytes
+                | Opcode::StoreBoolOff
+                | Opcode::StoreI8Off
+                | Opcode::StoreI16Off
+                | Opcode::StoreI32Off
+                | Opcode::StoreI64Off
+                | Opcode::StoreU8Off
+                | Opcode::StoreU16Off
+                | Opcode::StoreU32Off
+                | Opcode::StoreU64Off
+                | Opcode::StoreI128Off
+                | Opcode::StoreStrOff
+                | Opcode::InitVariant
+                | Opcode::VariantStoreField
+                | Opcode::Ret
+                | Opcode::RetI128
+                | Opcode::RetVoid
+                | Opcode::Trap
+                | Opcode::AssertTrue
+                | Opcode::PushHandler
+                | Opcode::PopHandler => {}
+                Opcode::Call
+                | Opcode::EffectCall
+                | Opcode::AwaitEffect
+                | Opcode::AwaitCall
+                | Opcode::FieldMutPtr
+                | Opcode::FieldConstPtr
+                | Opcode::ArrayAsSlice
+                | Opcode::LoadBoolOff
+                | Opcode::LoadI8Off
+                | Opcode::LoadI16Off
+                | Opcode::LoadI32Off
+                | Opcode::LoadI64Off
+                | Opcode::LoadU8Off
+                | Opcode::LoadU16Off
+                | Opcode::LoadU32Off
+                | Opcode::LoadU64Off
+                | Opcode::LoadI128Off
+                | Opcode::LoadStrOff
+                | Opcode::VariantLoadField => {
+                    let (dst, _, _) = dec_call(ins);
+                    clear_dst(&mut nonneg, dst as usize, &mut changed);
+                }
+                _ => {
+                    let dst = ((ins >> 32) & 0xFFFF) as usize;
+                    clear_dst(&mut nonneg, dst, &mut changed);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    nonneg
+}
+
+/// 100% 保守可靠的合法区标签寄存器不动点分析：
+/// 若 `valid_region[r] == true`，则任意不陷阱执行路径下寄存器 `r` 的高 2 位区标签恒满足 `<= 1`（`REGION_STACK` 或 `REGION_COLD`）。
+fn analyze_valid_region_regs(
+    func: &jian_vm::jbc::JbcFunc,
+    is_coro_mode: bool,
+) -> Vec<bool> {
+    let n = func.reg_types.len();
+    if is_coro_mode || n == 0 {
+        return vec![false; n];
+    }
+    let mut valid = vec![true; n];
+    let pslots = (func.param_reg_slots as usize).min(n);
+    for slot in valid.iter_mut().take(pslots) {
+        *slot = false;
+    }
+
+    let clear_dst = |valid: &mut [bool], d: usize, changed: &mut bool| {
+        if d < n && valid[d] {
+            valid[d] = false;
+            *changed = true;
+        }
+        if d < n && func.reg_types[d] == RegTy::I128Lo && d + 1 < n && valid[d + 1] {
+            valid[d + 1] = false;
+            *changed = true;
+        }
+    };
+
+    loop {
+        let mut changed = false;
+        for &ins in &func.code {
+            let Some(op) = Opcode::from_u8((ins >> 56) as u8) else {
+                return vec![false; n];
+            };
+            match op {
+                // 下列指令本身保证输出高 2 位区标签 <= 1（或越界时先行陷阱）
+                Opcode::FrameSlotPtr
+                | Opcode::ArrayAsSlice
+                | Opcode::FieldMutPtr
+                | Opcode::FieldConstPtr
+                | Opcode::ElemMutPtr
+                | Opcode::ElemConstPtr => {}
+                Opcode::Mov | Opcode::AsConstPtr | Opcode::AsStateView => {
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    if (a as usize) >= n || !valid[a as usize] {
+                        clear_dst(&mut valid, dst as usize, &mut changed);
+                    }
+                }
+                Opcode::LoopIncLtI64 | Opcode::LoopIncLtU64 => {
+                    let (_, a, _) = dec_br(ins);
+                    clear_dst(&mut valid, a as usize, &mut changed);
+                }
+                Opcode::Nop
+                | Opcode::Jmp
+                | Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::JumpTable
+                | Opcode::StoreVal
+                | Opcode::ZeroMem
+                | Opcode::CopyBytes
+                | Opcode::StoreBoolOff
+                | Opcode::StoreI8Off
+                | Opcode::StoreI16Off
+                | Opcode::StoreI32Off
+                | Opcode::StoreI64Off
+                | Opcode::StoreU8Off
+                | Opcode::StoreU16Off
+                | Opcode::StoreU32Off
+                | Opcode::StoreU64Off
+                | Opcode::StoreI128Off
+                | Opcode::StoreStrOff
+                | Opcode::InitVariant
+                | Opcode::VariantStoreField
+                | Opcode::Ret
+                | Opcode::RetI128
+                | Opcode::RetVoid
+                | Opcode::Trap
+                | Opcode::AssertTrue
+                | Opcode::PushHandler
+                | Opcode::PopHandler => {}
+                Opcode::Call
+                | Opcode::EffectCall
+                | Opcode::AwaitEffect
+                | Opcode::AwaitCall
+                | Opcode::LoadBoolOff
+                | Opcode::LoadI8Off
+                | Opcode::LoadI16Off
+                | Opcode::LoadI32Off
+                | Opcode::LoadI64Off
+                | Opcode::LoadU8Off
+                | Opcode::LoadU16Off
+                | Opcode::LoadU32Off
+                | Opcode::LoadU64Off
+                | Opcode::LoadI128Off
+                | Opcode::LoadStrOff
+                | Opcode::VariantLoadField => {
+                    let (dst, _, _) = dec_call(ins);
+                    clear_dst(&mut valid, dst as usize, &mut changed);
+                }
+                _ => {
+                    let dst = ((ins >> 32) & 0xFFFF) as usize;
+                    clear_dst(&mut valid, dst, &mut changed);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    valid
+}
+
+#[derive(Clone, Copy)]
+struct CheckedReadPtr {
+    phys_base: Value,
+    base_off: Value,
+    buf_len: Value,
+    proven_len: u64,
+}
+
 struct LowerEnv<'a, 'b> {
     fb: FunctionBuilder<'a>,
     m: &'b JbcModule,
     is_coro: bool,
+    is_pure_leaf: bool,
     ptr_ty: types::Type,
     mem_trusted: MemFlagsData,
     mem_le: MemFlagsData,
     sigs: RtSigRefs,
     ctx_ptr: Value,
     ret_out_ptr: Value,
-    check_fuel_val: Value,
+    cur_checked_reads: HashMap<Value, CheckedReadPtr>,
+    cur_known_ptr_parts: HashMap<Value, (Value, Value)>,
+    const_i64: Vec<Option<i64>>,
+    const_u64: Vec<Option<u64>>,
+    nonneg_i64: Vec<bool>,
+    valid_region: Vec<bool>,
     coro_reg_base: Option<Value>,
     frame_base_val: Value,
     v_since: Variable,
@@ -306,10 +861,19 @@ impl LowerEnv<'_, '_> {
         let oom_blk = self.fb.create_block();
         let ok_blk = self.fb.create_block();
         let cont_blk = self.fb.create_block();
+        self.fb.set_cold_block(chk_blk);
+        self.fb.set_cold_block(oom_blk);
+        self.fb.set_cold_block(ok_blk);
 
-        self.fb
-            .ins()
-            .brif(self.check_fuel_val, chk_blk, &[], cont_blk, &[]);
+        // 直接按需检测 ctx.check_fuel，避免从序言全程存活占据寄存器或溢出至栈槽
+        let check_fuel = self.fb.ins().load(
+            types::I8,
+            self.mem_trusted,
+            self.ctx_ptr,
+            offset_of!(JitVmCtx, check_fuel) as i32,
+        );
+        self.fb.ins().brif(check_fuel, chk_blk, &[], cont_blk, &[]);
+        self.fb.seal_block(chk_blk);
 
         self.fb.switch_to_block(chk_blk);
         let cur_since = self.fb.use_var(self.v_since);
@@ -325,6 +889,8 @@ impl LowerEnv<'_, '_> {
         );
         let insufficient = self.fb.ins().icmp(IntCC::UnsignedLessThan, rem, cost);
         self.fb.ins().brif(insufficient, oom_blk, &[], ok_blk, &[]);
+        self.fb.seal_block(oom_blk);
+        self.fb.seal_block(ok_blk);
 
         self.fb.switch_to_block(oom_blk);
         let z2 = self.fb.ins().iconst(types::I64, 0);
@@ -361,6 +927,7 @@ impl LowerEnv<'_, '_> {
             offset_of!(JitVmCtx, fuel_remaining) as i32,
         );
         self.fb.ins().jump(cont_blk, &[]);
+        self.fb.seal_block(cont_blk);
 
         self.fb.switch_to_block(cont_blk);
     }
@@ -374,48 +941,54 @@ impl LowerEnv<'_, '_> {
         self.fb.ins().jump(target_blk, &[]);
     }
 
-    /// 发出本帧叶子条件陷阱（`cond != 0` 跳 `leaf_trap_blk`）。
+    /// 发出本帧叶子条件陷阱（`cond != 0` 跳冷桩块再转 `leaf_trap_blk`，避免热路径预装 `trap_code/pc`）。
     fn emit_leaf_trap_if(&mut self, cond: Value, trap_code: u32, pc: usize) {
+        let trap_blk = self.fb.create_block();
         let cont_blk = self.fb.create_block();
+        self.fb.set_cold_block(trap_blk);
+        self.fb.ins().brif(cond, trap_blk, &[], cont_blk, &[]);
+        self.fb.seal_block(trap_blk);
+        self.fb.seal_block(cont_blk);
+        self.fb.switch_to_block(trap_blk);
         let tc = self.fb.ins().iconst(types::I32, trap_code as i64);
         let tp = self.fb.ins().iconst(types::I32, pc as i64);
-        self.fb.ins().brif(
-            cond,
-            self.leaf_trap_blk,
-            &[tc.into(), tp.into()],
-            cont_blk,
-            &[],
-        );
+        self.fb
+            .ins()
+            .jump(self.leaf_trap_blk, &[tc.into(), tp.into()]);
         self.fb.switch_to_block(cont_blk);
     }
 
-    /// 检查 `rt_table` 叶子辅助返回码：非 0 时跳 `leaf_trap_blk`（适用于纯算子/内存/容器叶子辅助）。
+    /// 检查 `rt_table` 叶子辅助返回码：非 0 时跳冷桩块再转 `leaf_trap_blk`（适用于纯算子/内存/容器叶子辅助）。
     fn emit_check_leaf_rt_code(&mut self, code: Value, pc: usize) {
+        let trap_blk = self.fb.create_block();
         let cont_blk = self.fb.create_block();
+        self.fb.set_cold_block(trap_blk);
         let is_err = self.fb.ins().icmp_imm_u(IntCC::NotEqual, code, EXEC_OK as i64);
+        self.fb.ins().brif(is_err, trap_blk, &[], cont_blk, &[]);
+        self.fb.seal_block(trap_blk);
+        self.fb.seal_block(cont_blk);
+        self.fb.switch_to_block(trap_blk);
         let tp = self.fb.ins().iconst(types::I32, pc as i64);
-        self.fb.ins().brif(
-            is_err,
-            self.leaf_trap_blk,
-            &[code.into(), tp.into()],
-            cont_blk,
-            &[],
-        );
+        self.fb
+            .ins()
+            .jump(self.leaf_trap_blk, &[code.into(), tp.into()]);
         self.fb.switch_to_block(cont_blk);
     }
 
-    /// 检查子调用 / `EffectCall` 返回码：非 0 时跳 `prop_trap_blk`（绝不覆写内层陷阱，追加本帧）。
+    /// 检查子调用 / `EffectCall` 返回码：非 0 时跳冷桩块再转 `prop_trap_blk`（绝不覆写内层陷阱，追加本帧）。
     fn emit_check_prop_code(&mut self, code: Value, pc: usize) {
+        let trap_blk = self.fb.create_block();
         let cont_blk = self.fb.create_block();
+        self.fb.set_cold_block(trap_blk);
         let is_err = self.fb.ins().icmp_imm_u(IntCC::NotEqual, code, EXEC_OK as i64);
+        self.fb.ins().brif(is_err, trap_blk, &[], cont_blk, &[]);
+        self.fb.seal_block(trap_blk);
+        self.fb.seal_block(cont_blk);
+        self.fb.switch_to_block(trap_blk);
         let tp = self.fb.ins().iconst(types::I32, pc as i64);
-        self.fb.ins().brif(
-            is_err,
-            self.prop_trap_blk,
-            &[code.into(), tp.into()],
-            cont_blk,
-            &[],
-        );
+        self.fb
+            .ins()
+            .jump(self.prop_trap_blk, &[code.into(), tp.into()]);
         self.fb.switch_to_block(cont_blk);
     }
 
@@ -427,6 +1000,101 @@ impl LowerEnv<'_, '_> {
         access_len: u64,
         pc: usize,
     ) -> Value {
+        // 纯叶函数快速路径：复用单前驱支配链上已核验的同 SSA 指针，并通过 ctx 零寄存器溢出偏移读取 (ptr, len)
+        if let (true, Some(need)) = (
+            self.is_pure_leaf,
+            extra_off
+                .checked_add(access_len)
+                .filter(|&n| n <= u32::MAX as u64),
+        ) {
+            if let Some(&cached) = self.cur_checked_reads.get(&raw_ptr) {
+                if need <= cached.proven_len {
+                    return if extra_off == 0 {
+                        cached.phys_base
+                    } else {
+                        self.fb.ins().iadd_imm_u(cached.phys_base, extra_off as i64)
+                    };
+                }
+                let end_off = self.fb.ins().iadd_imm_u(cached.base_off, need as i64);
+                let oob = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, end_off, cached.buf_len);
+                self.emit_leaf_trap_if(oob, TRAP_UNREACHABLE, pc);
+                self.cur_checked_reads.insert(
+                    raw_ptr,
+                    CheckedReadPtr {
+                        proven_len: need,
+                        ..cached
+                    },
+                );
+                return if extra_off == 0 {
+                    cached.phys_base
+                } else {
+                    self.fb.ins().iadd_imm_u(cached.phys_base, extra_off as i64)
+                };
+            }
+
+            let (region, base_off) = if let Some(&(reg, off)) = self.cur_known_ptr_parts.get(&raw_ptr) {
+                (reg, off)
+            } else {
+                let reg = self.fb.ins().ushr_imm_u(raw_ptr, 62);
+                let bad_reg = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThan, reg, 1);
+                self.emit_leaf_trap_if(bad_reg, TRAP_UNREACHABLE, pc);
+                let mask32 = self.fb.ins().iconst(types::I64, 0xFFFF_FFFFi64);
+                let off = self.fb.ins().band(raw_ptr, mask32);
+                (reg, off)
+            };
+
+            // 利用 JitVmCtx 前 4 字段精确布局：REGION_COLD(1)->偏移 0, REGION_STACK(0)->偏移 2*ptr_bytes
+            let ptr_bytes = self.ptr_ty.bytes() as usize;
+            debug_assert_eq!(offset_of!(JitVmCtx, cold_ptr), 0);
+            debug_assert_eq!(offset_of!(JitVmCtx, cold_len), ptr_bytes);
+            debug_assert_eq!(offset_of!(JitVmCtx, stack_ptr), 2 * ptr_bytes);
+            debug_assert_eq!(offset_of!(JitVmCtx, stack_len), 3 * ptr_bytes);
+            let pair_shift: i64 = if ptr_bytes == 8 { 4 } else { 3 };
+            let inv_reg = self.fb.ins().bxor_imm_u(region, 1);
+            let pair_off = self.fb.ins().ishl_imm_u(inv_reg, pair_shift);
+            let pair_off_ptr = self.cast_ptr_int(pair_off);
+            let pair_base = self.fb.ins().iadd(self.ctx_ptr, pair_off_ptr);
+            let mem_ro = self.mem_trusted.with_readonly(true);
+            let buf_len_raw =
+                self.fb
+                    .ins()
+                    .load(self.ptr_ty, mem_ro, pair_base, ptr_bytes as i32);
+            let buf_len = self.cast_u64(buf_len_raw);
+            let end_off = if need == 0 {
+                base_off
+            } else {
+                self.fb.ins().iadd_imm_u(base_off, need as i64)
+            };
+            let oob = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, end_off, buf_len);
+            self.emit_leaf_trap_if(oob, TRAP_UNREACHABLE, pc);
+            let buf_ptr = self.fb.ins().load(self.ptr_ty, mem_ro, pair_base, 0);
+            let base_off_ptr = self.cast_ptr_int(base_off);
+            let phys_base = self.fb.ins().iadd(buf_ptr, base_off_ptr);
+            self.cur_checked_reads.insert(
+                raw_ptr,
+                CheckedReadPtr {
+                    phys_base,
+                    base_off,
+                    buf_len,
+                    proven_len: need,
+                },
+            );
+            return if extra_off == 0 {
+                phys_base
+            } else {
+                self.fb.ins().iadd_imm_u(phys_base, extra_off as i64)
+            };
+        }
+
         let region = self.fb.ins().ushr_imm_u(raw_ptr, 62);
         let mask32 = self.fb.ins().iconst(types::I64, 0xFFFF_FFFFi64);
         let base_off = self.fb.ins().band(raw_ptr, mask32);
@@ -534,7 +1202,6 @@ impl LowerEnv<'_, '_> {
             .fb
             .ins()
             .icmp_imm_u(IntCC::NotEqual, region, REGION_STACK as i64);
-        self.emit_leaf_trap_if(bad_reg, TRAP_UNREACHABLE, pc);
 
         let mask32 = self.fb.ins().iconst(types::I64, 0xFFFF_FFFFi64);
         let base_off = self.fb.ins().band(raw_ptr, mask32);
@@ -556,15 +1223,16 @@ impl LowerEnv<'_, '_> {
             offset_of!(JitVmCtx, stack_len) as i32,
         );
         let sl = self.cast_u64(sl_raw);
-        let oob = self.fb.ins().icmp(IntCC::UnsignedGreaterThan, end_off, sl);
-        self.emit_leaf_trap_if(oob, TRAP_UNREACHABLE, pc);
-
         let sp = self.fb.ins().load(
             self.ptr_ty,
             self.mem_trusted,
             self.ctx_ptr,
             offset_of!(JitVmCtx, stack_ptr) as i32,
         );
+        let oob = self.fb.ins().icmp(IntCC::UnsignedGreaterThan, end_off, sl);
+        let bad = self.fb.ins().bor(bad_reg, oob);
+        self.emit_leaf_trap_if(bad, TRAP_UNREACHABLE, pc);
+
         let off_ptr = self.cast_ptr_int(abs_off);
         let addr = self.fb.ins().iadd(sp, off_ptr);
         (addr, abs_off)
@@ -915,122 +1583,322 @@ impl LowerEnv<'_, '_> {
         tag
     }
 
-    /// 内联快速定点基点乘法 `MulFixedBps`（无 64 位溢出时单条原生 `sdiv 10_000`，仅溢出时走 128 位慢路径）。
+    /// 100% 内联零 `div`、零 FFI 的 128 位定点乘除：精确计算 `((va as i128) * (vb as i128)) / (2^shift2 * odd_d)`，
+    /// 向零截断，超出 `i64::MIN..=i64::MAX` 立即触发 `TRAP_FIXED_OVERFLOW`。
+    /// 当移位后高 64 位 `x_hi == 0` 时走单次魔数 64 位无符号除法快路径（绝对无溢出），高位非零时落冷块 128 位归约。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_mul_div_pow10_val(
+        &mut self,
+        va: Value,
+        vb: Value,
+        pc: usize,
+        shift2: i64,
+        max_p_hi: i64,
+        odd_d: u64,
+        all_cold: bool,
+    ) -> Value {
+        const TWO64: u128 = 1u128 << 64;
+        let k_q = (TWO64 / (odd_d as u128)) as u64;
+        let k_r = (TWO64 % (odd_d as u128)) as u64;
+
+        // 无分支绝对值与结果符号位（兼容 i64::MIN -> 1u64 << 63）
+        let mask_a = self.fb.ins().sshr_imm_u(va, 63);
+        let mask_b = self.fb.ins().sshr_imm_u(vb, 63);
+        let xor_a = self.fb.ins().bxor(va, mask_a);
+        let xor_b = self.fb.ins().bxor(vb, mask_b);
+        let ua = self.fb.ins().isub(xor_a, mask_a);
+        let ub = self.fb.ins().isub(xor_b, mask_b);
+        let res_neg = self.fb.ins().icmp(IntCC::NotEqual, mask_a, mask_b);
+
+        // 无符号 128 位全精度乘积 (p_lo, p_hi)
+        let p_lo = self.fb.ins().imul(ua, ub);
+        let p_hi = self.fb.ins().umulhi(ua, ub);
+
+        // 右移 shift2 位精确消去 2^shift2 因子
+        let lo_shr = self.fb.ins().ushr_imm_u(p_lo, shift2);
+        let hi_shl = self.fb.ins().ishl_imm_u(p_hi, 64 - shift2);
+        let x_lo = self.fb.ins().bor(lo_shr, hi_shl);
+        let x_hi = self.fb.ins().ushr_imm_u(p_hi, shift2);
+
+        let is_wide = self.fb.ins().icmp_imm_u(IntCC::NotEqual, x_hi, 0);
+        let fast_blk = self.fb.create_block();
+        let wide_blk = self.fb.create_block();
+        let merge_blk = self.fb.create_block();
+        if all_cold {
+            self.fb.set_cold_block(fast_blk);
+            self.fb.set_cold_block(merge_blk);
+        }
+        self.fb.set_cold_block(wide_blk);
+        self.fb.append_block_param(merge_blk, types::I64);
+        self.fb.ins().brif(is_wide, wide_blk, &[], fast_blk, &[]);
+        self.fb.seal_block(fast_blk);
+        self.fb.seal_block(wide_blk);
+
+        self.fb.switch_to_block(fast_blk);
+        // x_hi == 0 时 x_lo <= u64::MAX 且 odd_d >= 625，商必然 < 2^55 << i64::MAX，无需边界陷阱
+        let q_fast = self.emit_udiv_urem_const_pos(x_lo, odd_d, true);
+        self.fb.ins().jump(merge_blk, &[q_fast.into()]);
+
+        self.fb.switch_to_block(wide_blk);
+        // 快速上界截断：若 p_hi > max_p_hi，商必超过 2^63，直接陷阱
+        let hi_ovf = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThan, p_hi, max_p_hi);
+        self.emit_leaf_trap_if(hi_ovf, TRAP_FIXED_OVERFLOW, pc);
+
+        // 按 2^64 = k_q * odd_d + k_r 将 128 位归约为 64 位单次魔数无符号除法（零 div 指令）
+        let kr_c = self.fb.ins().iconst(types::I64, k_r as i64);
+        let rem_add = self.fb.ins().imul(x_hi, kr_c);
+        let s0 = self.fb.ins().iadd(x_lo, rem_add);
+        let carry = self.fb.ins().icmp(IntCC::UnsignedLessThan, s0, x_lo);
+        let zero64 = self.fb.ins().iconst(types::I64, 0);
+        let carry_u64 = self.fb.ins().uextend(types::I64, carry);
+        let extra_rem = self.fb.ins().select(carry, kr_c, zero64);
+        let rem_final = self.fb.ins().iadd(s0, extra_rem);
+
+        let q_rem = self.emit_udiv_urem_const_pos(rem_final, odd_d, true);
+
+        let kq_c = self.fb.ins().iconst(types::I64, k_q as i64);
+        let x_hi_adj = self.fb.ins().iadd(x_hi, carry_u64);
+        let q_hi = self.fb.ins().imul(x_hi_adj, kq_c);
+        let q_wide = self.fb.ins().iadd(q_hi, q_rem);
+
+        // 精确有符号 i64 边界核验：正上限 i64::MAX，负上限 2^63 (0x8000_0000_0000_0000)
+        let max_pos = self.fb.ins().iconst(types::I64, i64::MAX);
+        let max_neg = self.fb.ins().iconst(types::I64, i64::MIN);
+        let lim = self.fb.ins().select(res_neg, max_neg, max_pos);
+        let mag_ovf = self.fb.ins().icmp(IntCC::UnsignedGreaterThan, q_wide, lim);
+        self.emit_leaf_trap_if(mag_ovf, TRAP_FIXED_OVERFLOW, pc);
+        self.fb.ins().jump(merge_blk, &[q_wide.into()]);
+
+        self.fb.switch_to_block(merge_blk);
+        self.fb.seal_block(merge_blk);
+        let q_u64 = self.fb.block_params(merge_blk)[0];
+        let neg_q = self.fb.ins().ineg(q_u64);
+        self.fb.ins().select(res_neg, neg_q, q_u64)
+    }
+
+    /// 100% 内联无 `div` 定点基点乘法 `MulFixedBps`（`10_000 = 2^4 * 625`）：
+    /// 若右操作数为 `10_000` 的正约数常量（如 1/2/4/5/10/20/25/50/100 bps），代数精确约简为单次无溢出常量除法；
+    /// 否则 64 位乘积未溢出走直接魔数除以 `10_000` 快路径，溢出时落冷块 128 位全精度路径。
     fn emit_mul_fixed_bps(&mut self, dst: u16, a: u16, b: u16, pc: usize) {
         let va = self.fb.use_var(self.reg_vars[a as usize]);
+        let a_nonneg = self.nonneg_i64.get(a as usize).copied().unwrap_or(false);
+        if let Some(cb) = self.const_i64.get(b as usize).copied().flatten() {
+            if cb == 0 {
+                let z = self.fb.ins().iconst(types::I64, 0);
+                self.fb.def_var(self.reg_vars[dst as usize], z);
+                return;
+            }
+            if cb > 0 && 10_000 % cb == 0 {
+                let k = 10_000 / cb;
+                let res = if a_nonneg {
+                    self.emit_nonneg_sdiv_srem_const_pos(va, k, true)
+                } else {
+                    self.emit_sdiv_srem_const_pos(va, k, true)
+                };
+                self.fb.def_var(self.reg_vars[dst as usize], res);
+                return;
+            }
+        }
         let vb = self.fb.use_var(self.reg_vars[b as usize]);
-        let lo = self.fb.ins().imul(va, vb);
-        let hi = self.fb.ins().smulhi(va, vb);
-        let sign_ext = self.fb.ins().sshr_imm_u(lo, 63);
-        let ovf = self.fb.ins().icmp(IntCC::NotEqual, hi, sign_ext);
-
+        let (prod, ovf) = self.fb.ins().smul_overflow(va, vb);
         let fast_blk = self.fb.create_block();
         let slow_blk = self.fb.create_block();
         let merge_blk = self.fb.create_block();
+        self.fb.set_cold_block(slow_blk);
         self.fb.append_block_param(merge_blk, types::I64);
-
         self.fb.ins().brif(ovf, slow_blk, &[], fast_blk, &[]);
+        self.fb.seal_block(fast_blk);
+        self.fb.seal_block(slow_blk);
 
         self.fb.switch_to_block(fast_blk);
-        let c10k = self.fb.ins().iconst(types::I64, 10_000);
-        let q = self.fb.ins().sdiv(lo, c10k);
-        self.fb.ins().jump(merge_blk, &[q.into()]);
+        let b_nonneg = self.nonneg_i64.get(b as usize).copied().unwrap_or(false);
+        let fast_q = if a_nonneg && b_nonneg {
+            self.emit_nonneg_sdiv_srem_const_pos(prod, 10_000, true)
+        } else {
+            self.emit_sdiv_srem_const_pos(prod, 10_000, true)
+        };
+        self.fb.ins().jump(merge_blk, &[fast_q.into()]);
 
         self.fb.switch_to_block(slow_blk);
-        let fn_ptr = self.load_rt_fn(offset_of!(JitRtTable, mul_fixed_bps_slow));
-        let pc_v = self.fb.ins().iconst(types::I32, pc as i64);
-        let call = self
-            .fb
-            .ins()
-            .call_indirect(self.sigs.mul_slow, fn_ptr, &[self.ctx_ptr, va, vb, pc_v]);
-        let slow_res = self.fb.inst_results(call)[0];
-        let tc_now = self.fb.ins().load(
-            types::I32,
-            self.mem_trusted,
-            self.ctx_ptr,
-            offset_of!(JitVmCtx, trap_code) as i32,
-        );
-        let trapped = self.fb.ins().icmp_imm_u(IntCC::NotEqual, tc_now, 0);
-        self.emit_leaf_trap_if(trapped, TRAP_FIXED_OVERFLOW, pc);
-        self.fb.ins().jump(merge_blk, &[slow_res.into()]);
+        let slow_q = self.emit_mul_div_pow10_val(va, vb, pc, 4, 5_000, 625, true);
+        self.fb.ins().jump(merge_blk, &[slow_q.into()]);
 
         self.fb.switch_to_block(merge_blk);
+        self.fb.seal_block(merge_blk);
         let res = self.fb.block_params(merge_blk)[0];
         self.fb.def_var(self.reg_vars[dst as usize], res);
     }
 
-    /// 内联快速定点乘法 `MulPriceQty`（与 `vm::fast_mul_price_qty` 位级等价，`ub <= 184_467_440_736` 无 `__divti3` 快速路径）。
+    /// 100% 内联无 `div` 128 位定点成交额乘法 `MulPriceQty`（`100_000_000 = 2^8 * 390_625`）：
+    /// 非负且移位高位为 0（覆盖全部 `0 <= a * b < 256 * 2^64` 常规成交额）走零溢出极速路径，
+    /// 负值或超大乘积落全冷块完整有符号 128 位全精度路径。
     fn emit_mul_price_qty(&mut self, dst: u16, a: u16, b: u16, pc: usize) {
         let va = self.fb.use_var(self.reg_vars[a as usize]);
         let vb = self.fb.use_var(self.reg_vars[b as usize]);
-
-        let zero = self.fb.ins().iconst(types::I64, 0);
-        let a_neg = self.fb.ins().icmp(IntCC::SignedLessThan, va, zero);
-        let b_neg = self.fb.ins().icmp(IntCC::SignedLessThan, vb, zero);
-        let neg_va = self.fb.ins().ineg(va);
-        let neg_vb = self.fb.ins().ineg(vb);
-        let ua = self.fb.ins().select(a_neg, neg_va, va);
-        let ub = self.fb.ins().select(b_neg, neg_vb, vb);
-
-        let fast_ub_blk = self.fb.create_block();
-        let fast_add_blk = self.fb.create_block();
+        let both_nonneg = self.nonneg_i64.get(a as usize).copied().unwrap_or(false)
+            && self.nonneg_i64.get(b as usize).copied().unwrap_or(false);
         let slow_blk = self.fb.create_block();
         let merge_blk = self.fb.create_block();
+        self.fb.set_cold_block(slow_blk);
         self.fb.append_block_param(merge_blk, types::I64);
 
-        let ub_limit = self.fb.ins().iconst(types::I64, 184_467_440_736i64);
-        let ub_ok = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, ub, ub_limit);
-        self.fb.ins().brif(ub_ok, fast_ub_blk, &[], slow_blk, &[]);
+        if !both_nonneg {
+            let either_neg = self.fb.ins().bor(va, vb);
+            let is_neg = self
+                .fb
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThan, either_neg, 0);
+            let pos_blk = self.fb.create_block();
+            self.fb.ins().brif(is_neg, slow_blk, &[], pos_blk, &[]);
+            self.fb.seal_block(pos_blk);
+            self.fb.switch_to_block(pos_blk);
+        }
 
-        self.fb.switch_to_block(fast_ub_blk);
-        let scale = self.fb.ins().iconst(types::I64, 100_000_000i64);
-        let qa = self.fb.ins().udiv(ua, scale);
-        let ra = self.fb.ins().urem(ua, scale);
-        let hi_part = self.fb.ins().imul(qa, ub);
-        let hi_ovf_hi = self.fb.ins().umulhi(qa, ub);
-        let hi_ovf = self.fb.ins().icmp_imm_u(IntCC::NotEqual, hi_ovf_hi, 0);
-        self.fb.ins().brif(hi_ovf, slow_blk, &[], fast_add_blk, &[]);
+        let p_lo = self.fb.ins().imul(va, vb);
+        let p_hi = self.fb.ins().umulhi(va, vb);
+        let lo_shr = self.fb.ins().ushr_imm_u(p_lo, 8);
+        let hi_shl = self.fb.ins().ishl_imm_u(p_hi, 56);
+        let x_lo = self.fb.ins().bor(lo_shr, hi_shl);
+        let x_hi = self.fb.ins().ushr_imm_u(p_hi, 8);
+        let is_wide = self.fb.ins().icmp_imm_u(IntCC::NotEqual, x_hi, 0);
+        let fast_div_blk = self.fb.create_block();
+        self.fb.ins().brif(is_wide, slow_blk, &[], fast_div_blk, &[]);
+        self.fb.seal_block(fast_div_blk);
+        self.fb.seal_block(slow_blk);
 
-        self.fb.switch_to_block(fast_add_blk);
-        let ra_ub = self.fb.ins().imul(ra, ub);
-        let lo_part = self.fb.ins().udiv(ra_ub, scale);
-        let (mag, add_ovf) = self.fb.ins().uadd_overflow(hi_part, lo_part);
-        let res_neg = self.fb.ins().bxor(a_neg, b_neg);
-        // signed_from_abs 精确上限：非负 mag <= i64::MAX，负 mag <= (i64::MAX as u64) + 1
-        let max_pos = self.fb.ins().iconst(types::I64, i64::MAX);
-        let max_neg = self.fb.ins().iconst(types::I64, i64::MIN); // 0x8000_0000_0000_0000u64
-        let lim = self.fb.ins().select(res_neg, max_neg, max_pos);
-        let mag_too_big = self.fb.ins().icmp(IntCC::UnsignedGreaterThan, mag, lim);
-        let need_slow = self.fb.ins().bor(add_ovf, mag_too_big);
-        let fast_done_blk = self.fb.create_block();
-        self.fb.ins().brif(need_slow, slow_blk, &[], fast_done_blk, &[]);
-
-        self.fb.switch_to_block(fast_done_blk);
-        let neg_mag = self.fb.ins().ineg(mag);
-        let signed_val = self.fb.ins().select(res_neg, neg_mag, mag);
-        self.fb.ins().jump(merge_blk, &[signed_val.into()]);
+        self.fb.switch_to_block(fast_div_blk);
+        let q_fast = self.emit_udiv_urem_const_pos(x_lo, 390_625, true);
+        self.fb.ins().jump(merge_blk, &[q_fast.into()]);
 
         self.fb.switch_to_block(slow_blk);
-        let fn_ptr = self.load_rt_fn(offset_of!(JitRtTable, mul_price_qty_slow));
-        let pc_v = self.fb.ins().iconst(types::I32, pc as i64);
-        let call = self
-            .fb
-            .ins()
-            .call_indirect(self.sigs.mul_slow, fn_ptr, &[self.ctx_ptr, va, vb, pc_v]);
-        let slow_res = self.fb.inst_results(call)[0];
-        let tc_now = self.fb.ins().load(
-            types::I32,
-            self.mem_trusted,
-            self.ctx_ptr,
-            offset_of!(JitVmCtx, trap_code) as i32,
-        );
-        let trapped = self.fb.ins().icmp_imm_u(IntCC::NotEqual, tc_now, 0);
-        self.emit_leaf_trap_if(trapped, TRAP_FIXED_OVERFLOW, pc);
-        self.fb.ins().jump(merge_blk, &[slow_res.into()]);
+        let q_slow = self.emit_mul_div_pow10_val(va, vb, pc, 8, 50_000_000, 390_625, true);
+        self.fb.ins().jump(merge_blk, &[q_slow.into()]);
 
         self.fb.switch_to_block(merge_blk);
+        self.fb.seal_block(merge_blk);
         let res = self.fb.block_params(merge_blk)[0];
         self.fb.def_var(self.reg_vars[dst as usize], res);
+    }
+
+    /// 已证非负被除数 `0 <= va <= i64::MAX` 与常量正除数 `d >= 1` 的两指令强降级除法/取模（零 `add_n`、零符号修正）。
+    fn emit_nonneg_sdiv_srem_const_pos(&mut self, va: Value, d: i64, is_div: bool) -> Value {
+        debug_assert!(d >= 1);
+        if d == 1 {
+            return if is_div {
+                va
+            } else {
+                self.fb.ins().iconst(types::I64, 0)
+            };
+        }
+        if (d as u64).is_power_of_two() {
+            return if is_div {
+                self.fb.ins().ushr_imm_u(va, d.trailing_zeros() as i64)
+            } else {
+                let mask = self.fb.ins().iconst(types::I64, d - 1);
+                self.fb.ins().band(va, mask)
+            };
+        }
+        let (magic, shift) = compute_magic_nonneg_i64(d);
+        let m_val = self.fb.ins().iconst(types::I64, magic as i64);
+        let mut q = self.fb.ins().umulhi(va, m_val);
+        if shift > 0 {
+            q = self.fb.ins().ushr_imm_u(q, shift as i64);
+        }
+        if is_div {
+            q
+        } else {
+            let d_val = self.fb.ins().iconst(types::I64, d);
+            let prod = self.fb.ins().imul(q, d_val);
+            self.fb.ins().isub(va, prod)
+        }
+    }
+
+    /// 常量正除数 `d >= 1` 的有符号 64 位强降级除法/取模（零硬件 `idiv`、零除零与溢出分支）。
+    fn emit_sdiv_srem_const_pos(&mut self, va: Value, d: i64, is_div: bool) -> Value {
+        debug_assert!(d >= 1);
+        if d == 1 {
+            return if is_div {
+                va
+            } else {
+                self.fb.ins().iconst(types::I64, 0)
+            };
+        }
+        if (d as u64).is_power_of_two() {
+            let k = d.trailing_zeros() as i64;
+            let sign = self.fb.ins().sshr_imm_u(va, 63);
+            let bias = self.fb.ins().ushr_imm_u(sign, 64 - k);
+            let biased = self.fb.ins().iadd(va, bias);
+            let q = self.fb.ins().sshr_imm_u(biased, k);
+            if is_div {
+                return q;
+            }
+            let mul_q = self.fb.ins().ishl_imm_u(q, k);
+            return self.fb.ins().isub(va, mul_q);
+        }
+        let (magic, shift, add_n) = compute_magic_sdiv_i64(d);
+        let m_val = self.fb.ins().iconst(types::I64, magic);
+        let mut q = self.fb.ins().smulhi(va, m_val);
+        if add_n {
+            q = self.fb.ins().iadd(q, va);
+        }
+        if shift > 0 {
+            q = self.fb.ins().sshr_imm_u(q, shift as i64);
+        }
+        let sign_fix = self.fb.ins().ushr_imm_u(q, 63);
+        let q_exact = self.fb.ins().iadd(q, sign_fix);
+        if is_div {
+            q_exact
+        } else {
+            let d_val = self.fb.ins().iconst(types::I64, d);
+            let prod = self.fb.ins().imul(q_exact, d_val);
+            self.fb.ins().isub(va, prod)
+        }
+    }
+
+    /// 常量正除数 `d >= 1` 的无符号 64 位强降级除法/取模（零硬件 `div`）。
+    fn emit_udiv_urem_const_pos(&mut self, va: Value, d: u64, is_div: bool) -> Value {
+        debug_assert!(d >= 1);
+        if d == 1 {
+            return if is_div {
+                va
+            } else {
+                self.fb.ins().iconst(types::I64, 0)
+            };
+        }
+        if d.is_power_of_two() {
+            let k = d.trailing_zeros() as i64;
+            return if is_div {
+                self.fb.ins().ushr_imm_u(va, k)
+            } else {
+                let mask = self.fb.ins().iconst(types::I64, (d - 1) as i64);
+                self.fb.ins().band(va, mask)
+            };
+        }
+        let (magic, shift, add_ind) = compute_magic_udiv_u64(d);
+        let m_val = self.fb.ins().iconst(types::I64, magic as i64);
+        let mut q = self.fb.ins().umulhi(va, m_val);
+        if add_ind {
+            let diff = self.fb.ins().isub(va, q);
+            let half = self.fb.ins().ushr_imm_u(diff, 1);
+            let t = self.fb.ins().iadd(half, q);
+            q = if shift > 1 {
+                self.fb.ins().ushr_imm_u(t, (shift - 1) as i64)
+            } else {
+                t
+            };
+        } else if shift > 0 {
+            q = self.fb.ins().ushr_imm_u(q, shift as i64);
+        }
+        if is_div {
+            q
+        } else {
+            let d_val = self.fb.ins().iconst(types::I64, d as i64);
+            let prod = self.fb.ins().imul(q, d_val);
+            self.fb.ins().isub(va, prod)
+        }
     }
 
     /// 发出单条同步 `Call (0xA0)`：优先命中 `ctx.fn_table[callee_id]` 间接直调，空槽回退 `rt.call_fallback`。
@@ -1423,9 +2291,11 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
     let ret_epilogue_blk = fb.create_block();
     fb.append_block_param(ret_epilogue_blk, types::I32);
     let leaf_trap_blk = fb.create_block();
+    fb.set_cold_block(leaf_trap_blk);
     fb.append_block_param(leaf_trap_blk, types::I32);
     fb.append_block_param(leaf_trap_blk, types::I32);
     let prop_trap_blk = fb.create_block();
+    fb.set_cold_block(prop_trap_blk);
     fb.append_block_param(prop_trap_blk, types::I32);
     fb.append_block_param(prop_trap_blk, types::I32);
 
@@ -1439,13 +2309,6 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         (p[0], Some(p[1]), None, None, p[2])
     };
 
-    let check_fuel_val = fb.ins().load(
-        types::I8,
-        mem_trusted,
-        ctx_ptr,
-        offset_of!(JitVmCtx, check_fuel) as i32,
-    );
-
     // 同步帧：检查 call_depth < max_call_depth，分配并清零 frame_mem_bytes，按需 save_handler_mark
     let saved_stack_top_var = fb.declare_var(ptr_ty);
     let saved_handler_mark_var = fb.declare_var(types::I64);
@@ -1455,6 +2318,7 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
     fb.def_var(saved_handler_mark_var, zero64);
 
     let early_depth_trap_blk = fb.create_block();
+    fb.set_cold_block(early_depth_trap_blk);
     let frame_base_val = if is_coro_mode {
         fb.block_params(entry_block)[3]
     } else {
@@ -1538,6 +2402,7 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
             let bad_st = fb.ins().bor(ovf, oob);
             let st_ok_blk = fb.create_block();
             let st_ovf_blk = fb.create_block();
+            fb.set_cold_block(st_ovf_blk);
             fb.ins().brif(bad_st, st_ovf_blk, &[], st_ok_blk, &[]);
 
             fb.switch_to_block(st_ovf_blk);
@@ -1706,6 +2571,25 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         fb.def_var(v_since, zero64);
     }
 
+    // 纯叶函数判定（不含任何 Call / EffectCall / Handler / Await）：启用单前驱支配链只读指针缓存与零溢出内存校验
+    let is_pure_leaf = !is_coro_mode
+        && func.code.iter().all(|&ins| {
+            !matches!(
+                Opcode::from_u8((ins >> 56) as u8),
+                Some(
+                    Opcode::Call
+                        | Opcode::EffectCall
+                        | Opcode::PushHandler
+                        | Opcode::PopHandler
+                        | Opcode::AwaitEffect
+                        | Opcode::AwaitCall
+                )
+            )
+        });
+    let (const_i64, const_u64) = analyze_single_def_constants(m, func);
+    let nonneg_i64 = analyze_nonneg_i64_regs(m, func, is_coro_mode);
+    let valid_region = analyze_valid_region_regs(func, is_coro_mode);
+
     // 入口路由：同步函数直接跳 pc=0，协程分段模式按 R 集合路由 entry_pc
     if is_coro_mode {
         let entry_pc = entry_pc_opt.unwrap();
@@ -1814,17 +2698,100 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
     }
     fb.ins().return_(&[ret_code]);
 
+    // 计算基本块精确前驱列表（供纯叶函数沿严格单前驱支配链复用已核验只读指针）
+    let mut preds_of: HashMap<usize, Vec<usize>> = HashMap::with_capacity(leader_vec.len());
+    for &lpc in &leader_vec {
+        preds_of.insert(lpc, Vec::new());
+    }
+    if is_coro_mode {
+        for &lpc in &leader_vec {
+            if let Some(v) = preds_of.get_mut(&lpc) {
+                v.push(usize::MAX);
+            }
+        }
+    } else if let Some(v) = preds_of.get_mut(&0) {
+        v.push(usize::MAX);
+    }
+    for (bi, &start_pc) in leader_vec.iter().enumerate() {
+        let end_pc_excl = leader_vec.get(bi + 1).copied().unwrap_or(code.len());
+        if end_pc_excl == start_pc {
+            continue;
+        }
+        let last_pc = end_pc_excl - 1;
+        let last_ins = code[last_pc];
+        if let Some(last_op) = Opcode::from_u8((last_ins >> 56) as u8) {
+            match last_op {
+                Opcode::Jmp => {
+                    let (_, _, imm) = dec_ri(last_ins);
+                    if let Some(t) = rel_target(last_pc, imm as i32) {
+                        if let Some(v) = preds_of.get_mut(&t) {
+                            v.push(start_pc);
+                        }
+                    }
+                }
+                Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::LoopIncLtI64
+                | Opcode::LoopIncLtU64 => {
+                    let (rel, _, _) = dec_br(last_ins);
+                    if let Some(t) = rel_target(last_pc, rel) {
+                        if let Some(v) = preds_of.get_mut(&t) {
+                            v.push(start_pc);
+                        }
+                    }
+                    if let Some(v) = preds_of.get_mut(&(last_pc + 1)) {
+                        v.push(start_pc);
+                    }
+                }
+                Opcode::JumpTable => {
+                    let (_, _, jt_idx) = dec_ri(last_ins);
+                    if let Some(jt) = m.jump_tables.get(jt_idx as usize) {
+                        for &t in jt {
+                            if let Some(v) = preds_of.get_mut(&(t as usize)) {
+                                v.push(start_pc);
+                            }
+                        }
+                    }
+                }
+                Opcode::Ret | Opcode::RetI128 | Opcode::RetVoid | Opcode::Trap => {}
+                _ => {
+                    if let Some(v) = preds_of.get_mut(&end_pc_excl) {
+                        v.push(start_pc);
+                    }
+                }
+            }
+        }
+    }
+
     let mut env = LowerEnv {
         fb,
         m,
         is_coro: is_coro_mode,
+        is_pure_leaf,
         ptr_ty,
         mem_trusted,
         mem_le,
         sigs,
         ctx_ptr,
         ret_out_ptr,
-        check_fuel_val,
+        cur_checked_reads: HashMap::new(),
+        cur_known_ptr_parts: HashMap::new(),
+        const_i64,
+        const_u64,
+        nonneg_i64,
+        valid_region,
         coro_reg_base,
         frame_base_val,
         v_since,
@@ -1839,9 +2806,29 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
     };
 
     // 3. 逐基本块降级全部 132 条 `.jbc` v0.2 指令（精确维护 last_accounted_pc 与 SourceLoc）
+    let mut block_out_checked_reads: HashMap<usize, HashMap<Value, CheckedReadPtr>> =
+        HashMap::new();
+    let mut block_out_known_parts: HashMap<usize, HashMap<Value, (Value, Value)>> = HashMap::new();
     for (bi, &start_pc) in leader_vec.iter().enumerate() {
         let end_pc_excl = leader_vec.get(bi + 1).copied().unwrap_or(code.len());
         let blk = env.pc_blocks[&start_pc];
+
+        env.cur_checked_reads.clear();
+        env.cur_known_ptr_parts.clear();
+        if let Some(ps) = preds_of.get(&start_pc) {
+            if ps.len() == 1 && ps[0] != usize::MAX && ps[0] < start_pc {
+                // 唯一前驱已完全降级完毕：提前封块使 use_var 直接复用原 SSA Value，杜绝冗余块参数并精确命中只读指针缓存
+                env.fb.seal_block(blk);
+                if env.is_pure_leaf {
+                    if let Some(inherited) = block_out_checked_reads.get(&ps[0]) {
+                        env.cur_checked_reads = inherited.clone();
+                    }
+                    if let Some(inherited_parts) = block_out_known_parts.get(&ps[0]) {
+                        env.cur_known_ptr_parts = inherited_parts.clone();
+                    }
+                }
+            }
+        }
         env.fb.switch_to_block(blk);
 
         let mut last_accounted_pc = start_pc;
@@ -1936,10 +2923,7 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     let (aux, dst, a, b) = dec_rrr(ins);
                     let va = env.fb.use_var(env.reg_vars[a as usize]);
                     let vb = env.fb.use_var(env.reg_vars[b as usize]);
-                    let lo = env.fb.ins().imul(va, vb);
-                    let hi = env.fb.ins().smulhi(va, vb);
-                    let sign_ext = env.fb.ins().sshr_imm_u(lo, 63);
-                    let ovf = env.fb.ins().icmp(IntCC::NotEqual, hi, sign_ext);
+                    let (lo, ovf) = env.fb.ins().smul_overflow(va, vb);
                     let tc = if aux == 0 {
                         TRAP_INT_OVERFLOW
                     } else {
@@ -1951,24 +2935,54 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                 Opcode::DivI64 | Opcode::RemI64 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     let va = env.fb.use_var(env.reg_vars[a as usize]);
-                    let vb = env.fb.use_var(env.reg_vars[b as usize]);
-                    let is_zero = env.fb.ins().icmp_imm_s(IntCC::Equal, vb, 0);
-                    env.emit_leaf_trap_if(is_zero, TRAP_DIV_BY_ZERO, pc);
-                    let is_min = env.fb.ins().icmp_imm_s(IntCC::Equal, va, i64::MIN);
-                    let is_neg1 = env.fb.ins().icmp_imm_s(IntCC::Equal, vb, -1);
-                    let is_ovf = env.fb.ins().band(is_min, is_neg1);
-                    let tc = if aux == 0 {
-                        TRAP_INT_OVERFLOW
+                    if let Some(d) = env.const_i64.get(b as usize).copied().flatten() {
+                        if d >= 1 {
+                            let res = if env.nonneg_i64.get(a as usize).copied().unwrap_or(false) {
+                                env.emit_nonneg_sdiv_srem_const_pos(va, d, op == Opcode::DivI64)
+                            } else {
+                                env.emit_sdiv_srem_const_pos(va, d, op == Opcode::DivI64)
+                            };
+                            env.fb.def_var(env.reg_vars[dst as usize], res);
+                        } else {
+                            let vb = env.fb.use_var(env.reg_vars[b as usize]);
+                            let is_zero = env.fb.ins().icmp_imm_s(IntCC::Equal, vb, 0);
+                            env.emit_leaf_trap_if(is_zero, TRAP_DIV_BY_ZERO, pc);
+                            let is_min = env.fb.ins().icmp_imm_s(IntCC::Equal, va, i64::MIN);
+                            let is_neg1 = env.fb.ins().icmp_imm_s(IntCC::Equal, vb, -1);
+                            let is_ovf = env.fb.ins().band(is_min, is_neg1);
+                            let tc = if aux == 0 {
+                                TRAP_INT_OVERFLOW
+                            } else {
+                                TRAP_FIXED_OVERFLOW
+                            };
+                            env.emit_leaf_trap_if(is_ovf, tc, pc);
+                            let res = if op == Opcode::DivI64 {
+                                env.fb.ins().sdiv(va, vb)
+                            } else {
+                                env.fb.ins().srem(va, vb)
+                            };
+                            env.fb.def_var(env.reg_vars[dst as usize], res);
+                        }
                     } else {
-                        TRAP_FIXED_OVERFLOW
-                    };
-                    env.emit_leaf_trap_if(is_ovf, tc, pc);
-                    let res = if op == Opcode::DivI64 {
-                        env.fb.ins().sdiv(va, vb)
-                    } else {
-                        env.fb.ins().srem(va, vb)
-                    };
-                    env.fb.def_var(env.reg_vars[dst as usize], res);
+                        let vb = env.fb.use_var(env.reg_vars[b as usize]);
+                        let is_zero = env.fb.ins().icmp_imm_s(IntCC::Equal, vb, 0);
+                        env.emit_leaf_trap_if(is_zero, TRAP_DIV_BY_ZERO, pc);
+                        let is_min = env.fb.ins().icmp_imm_s(IntCC::Equal, va, i64::MIN);
+                        let is_neg1 = env.fb.ins().icmp_imm_s(IntCC::Equal, vb, -1);
+                        let is_ovf = env.fb.ins().band(is_min, is_neg1);
+                        let tc = if aux == 0 {
+                            TRAP_INT_OVERFLOW
+                        } else {
+                            TRAP_FIXED_OVERFLOW
+                        };
+                        env.emit_leaf_trap_if(is_ovf, tc, pc);
+                        let res = if op == Opcode::DivI64 {
+                            env.fb.ins().sdiv(va, vb)
+                        } else {
+                            env.fb.ins().srem(va, vb)
+                        };
+                        env.fb.def_var(env.reg_vars[dst as usize], res);
+                    }
                 }
                 Opcode::NegI64 => {
                     let (aux, dst, a, _) = dec_rrr(ins);
@@ -2003,24 +3017,39 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     let (_, dst, a, b) = dec_rrr(ins);
                     let va = env.fb.use_var(env.reg_vars[a as usize]);
                     let vb = env.fb.use_var(env.reg_vars[b as usize]);
-                    let lo = env.fb.ins().imul(va, vb);
-                    let hi = env.fb.ins().umulhi(va, vb);
-                    let ovf = env.fb.ins().icmp_imm_u(IntCC::NotEqual, hi, 0);
+                    let (lo, ovf) = env.fb.ins().umul_overflow(va, vb);
                     env.emit_leaf_trap_if(ovf, TRAP_INT_OVERFLOW, pc);
                     env.fb.def_var(env.reg_vars[dst as usize], lo);
                 }
                 Opcode::DivU64 | Opcode::RemU64 => {
                     let (_, dst, a, b) = dec_rrr(ins);
                     let va = env.fb.use_var(env.reg_vars[a as usize]);
-                    let vb = env.fb.use_var(env.reg_vars[b as usize]);
-                    let is_zero = env.fb.ins().icmp_imm_u(IntCC::Equal, vb, 0);
-                    env.emit_leaf_trap_if(is_zero, TRAP_DIV_BY_ZERO, pc);
-                    let res = if op == Opcode::DivU64 {
-                        env.fb.ins().udiv(va, vb)
+                    if let Some(d) = env.const_u64.get(b as usize).copied().flatten() {
+                        if d >= 1 {
+                            let res = env.emit_udiv_urem_const_pos(va, d, op == Opcode::DivU64);
+                            env.fb.def_var(env.reg_vars[dst as usize], res);
+                        } else {
+                            let vb = env.fb.use_var(env.reg_vars[b as usize]);
+                            let is_zero = env.fb.ins().icmp_imm_u(IntCC::Equal, vb, 0);
+                            env.emit_leaf_trap_if(is_zero, TRAP_DIV_BY_ZERO, pc);
+                            let res = if op == Opcode::DivU64 {
+                                env.fb.ins().udiv(va, vb)
+                            } else {
+                                env.fb.ins().urem(va, vb)
+                            };
+                            env.fb.def_var(env.reg_vars[dst as usize], res);
+                        }
                     } else {
-                        env.fb.ins().urem(va, vb)
-                    };
-                    env.fb.def_var(env.reg_vars[dst as usize], res);
+                        let vb = env.fb.use_var(env.reg_vars[b as usize]);
+                        let is_zero = env.fb.ins().icmp_imm_u(IntCC::Equal, vb, 0);
+                        env.emit_leaf_trap_if(is_zero, TRAP_DIV_BY_ZERO, pc);
+                        let res = if op == Opcode::DivU64 {
+                            env.fb.ins().udiv(va, vb)
+                        } else {
+                            env.fb.ins().urem(va, vb)
+                        };
+                        env.fb.def_var(env.reg_vars[dst as usize], res);
+                    }
                 }
                 Opcode::MulPriceQty => {
                     let (_, dst, a, b) = dec_rrr(ins);
@@ -2401,7 +3430,8 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                         JitCompileError::Ineligible(format!("bad LoopIncLt at pc={pc}"))
                     })?;
                     let fall_blk = env.pc_blocks[&(pc + 1)];
-                    let lt_cc = if op == Opcode::LoopIncLtI64 {
+                    let is_signed = op == Opcode::LoopIncLtI64;
+                    let lt_cc = if is_signed {
                         IntCC::SignedLessThan
                     } else {
                         IntCC::UnsignedLessThan
@@ -2409,19 +3439,38 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     env.add_since((end_pc_excl - last_accounted_pc) as i64);
                     let va = env.fb.use_var(env.reg_vars[a as usize]);
                     let vb = env.fb.use_var(env.reg_vars[b as usize]);
-                    let cond1 = env.fb.ins().icmp(lt_cc, va, vb);
-                    let inc_blk = env.fb.create_block();
-                    env.fb.ins().brif(cond1, inc_blk, &[], fall_blk, &[]);
 
-                    env.fb.switch_to_block(inc_blk);
-                    let next = env.fb.ins().iadd_imm_s(va, 1);
-                    env.fb.def_var(env.reg_vars[a as usize], next);
-                    let cond2 = env.fb.ins().icmp(lt_cc, next, vb);
-                    let taken_blk = env.fb.create_block();
-                    env.fb.ins().brif(cond2, taken_blk, &[], fall_blk, &[]);
+                    // 单分支热回边：lim = vb.saturating_sub(1) 可被 Cranelift 外提至环外，
+                    // va < lim 严格等价于 (va < vb && va + 1 < vb)，且末轮/越界退出路径归入冷块无分支写回。
+                    let is_floor = if is_signed {
+                        env.fb.ins().icmp_imm_s(IntCC::Equal, vb, i64::MIN)
+                    } else {
+                        env.fb.ins().icmp_imm_u(IntCC::Equal, vb, 0)
+                    };
+                    let vb_minus_1 = env.fb.ins().iadd_imm_s(vb, -1);
+                    let lim = env.fb.ins().select(is_floor, vb, vb_minus_1);
+                    let keep_looping = env.fb.ins().icmp(lt_cc, va, lim);
 
-                    env.fb.switch_to_block(taken_blk);
+                    let cont_loop_blk = env.fb.create_block();
+                    let exit_chk_blk = env.fb.create_block();
+                    env.fb.set_cold_block(exit_chk_blk);
+                    env.fb
+                        .ins()
+                        .brif(keep_looping, cont_loop_blk, &[], exit_chk_blk, &[]);
+                    env.fb.seal_block(cont_loop_blk);
+                    env.fb.seal_block(exit_chk_blk);
+
+                    env.fb.switch_to_block(cont_loop_blk);
+                    let next_hot = env.fb.ins().iadd_imm_s(va, 1);
+                    env.fb.def_var(env.reg_vars[a as usize], next_hot);
                     env.emit_edge_jump(pc, target);
+
+                    env.fb.switch_to_block(exit_chk_blk);
+                    let final_inc = env.fb.ins().icmp(lt_cc, va, vb);
+                    let next_exit = env.fb.ins().iadd_imm_s(va, 1);
+                    let final_val = env.fb.ins().select(final_inc, next_exit, va);
+                    env.fb.def_var(env.reg_vars[a as usize], final_val);
+                    env.fb.ins().jump(fall_blk, &[]);
                     terminated = true;
                 }
                 Opcode::JumpTable => {
@@ -2436,6 +3485,7 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     env.emit_leaf_trap_if(oob, TRAP_UNREACHABLE, pc);
 
                     let def_trap_blk = env.fb.create_block();
+                    env.fb.set_cold_block(def_trap_blk);
                     // 对 JumpTable 中所有回边（target <= pc）分配独立去重 Fuel 跳板块（闭环 C-03）
                     let mut back_trampolines: HashMap<usize, Block> = HashMap::new();
                     let mut arm_blocks: Vec<Block> = Vec::with_capacity(jt.len());
@@ -2716,8 +3766,11 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     let base_v = env.fb.use_var(env.reg_vars[a as usize]);
                     let idx = env.fb.use_var(env.reg_vars[b as usize]);
                     let region = env.fb.ins().ushr_imm_u(base_v, 62);
-                    let bad_reg = env.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, region, 1);
-                    env.emit_leaf_trap_if(bad_reg, TRAP_UNREACHABLE, pc);
+                    if !env.valid_region.get(a as usize).copied().unwrap_or(false) {
+                        let bad_reg =
+                            env.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, region, 1);
+                        env.emit_leaf_trap_if(bad_reg, TRAP_UNREACHABLE, pc);
+                    }
                     let mask32 = env.fb.ins().iconst(types::I64, 0xFFFF_FFFFi64);
                     let off = env.fb.ins().band(base_v, mask32);
 
@@ -2755,7 +3808,10 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                         .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len_val);
                     let oob_blk = env.fb.create_block();
                     let ok_blk = env.fb.create_block();
+                    env.fb.set_cold_block(oob_blk);
                     env.fb.ins().brif(oob, oob_blk, &[], ok_blk, &[]);
+                    env.fb.seal_block(oob_blk);
+                    env.fb.seal_block(ok_blk);
 
                     env.fb.switch_to_block(oob_blk);
                     env.fb.ins().store(
@@ -2783,21 +3839,24 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     let st_v = env.fb.ins().iconst(types::I64, stride as i64);
                     let delta = env.fb.ins().imul(idx, st_v);
                     let new_off = env.fb.ins().iadd(off, delta);
-                    let off_ovf = env
-                        .fb
-                        .ins()
-                        .icmp_imm_u(IntCC::UnsignedGreaterThan, new_off, 0xFFFF_FFFFi64);
+                    let hi32 = env.fb.ins().ushr_imm_u(new_off, 32);
+                    let off_ovf = env.fb.ins().icmp_imm_u(IntCC::NotEqual, hi32, 0);
                     env.emit_leaf_trap_if(off_ovf, TRAP_UNREACHABLE, pc);
                     let reg_bits = env.fb.ins().ishl_imm_u(region, 62);
                     let ptr_res = env.fb.ins().bor(reg_bits, new_off);
+                    if env.is_pure_leaf {
+                        env.cur_known_ptr_parts.insert(ptr_res, (region, new_off));
+                    }
                     env.fb.def_var(env.reg_vars[dst as usize], ptr_res);
                 }
                 Opcode::SliceLen => {
                     let (_, dst, a, _) = dec_rrr(ins);
                     let va = env.fb.use_var(env.reg_vars[a as usize]);
-                    let region = env.fb.ins().ushr_imm_u(va, 62);
-                    let bad = env.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, region, 1);
-                    env.emit_leaf_trap_if(bad, TRAP_UNREACHABLE, pc);
+                    if !env.valid_region.get(a as usize).copied().unwrap_or(false) {
+                        let region = env.fb.ins().ushr_imm_u(va, 62);
+                        let bad = env.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, region, 1);
+                        env.emit_leaf_trap_if(bad, TRAP_UNREACHABLE, pc);
+                    }
                     let shifted = env.fb.ins().ushr_imm_u(va, 32);
                     let mask30 = env.fb.ins().iconst(types::I64, 0x3FFF_FFFFi64);
                     let len = env.fb.ins().band(shifted, mask30);
@@ -3143,9 +4202,143 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                 }
             }
         }
+        if env.is_pure_leaf {
+            if !env.cur_checked_reads.is_empty() {
+                block_out_checked_reads.insert(start_pc, env.cur_checked_reads.clone());
+            }
+            if !env.cur_known_ptr_parts.is_empty() {
+                block_out_known_parts.insert(start_pc, env.cur_known_ptr_parts.clone());
+            }
+        }
     }
 
     env.fb.seal_all_blocks();
     env.fb.finalize(target_cfg);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_magic_sdiv(n: i64, d: i64) -> i64 {
+        if d == 1 {
+            return n;
+        }
+        if (d as u64).is_power_of_two() {
+            let k = d.trailing_zeros();
+            let sign = n >> 63;
+            let bias = ((sign as u64) >> (64 - k)) as i64;
+            return n.wrapping_add(bias) >> k;
+        }
+        let (m, shift, add_n) = compute_magic_sdiv_i64(d);
+        let mut q = (((n as i128) * (m as i128)) >> 64) as i64;
+        if add_n {
+            q = q.wrapping_add(n);
+        }
+        if shift > 0 {
+            q >>= shift;
+        }
+        q.wrapping_add(((q as u64) >> 63) as i64)
+    }
+
+    fn eval_magic_udiv(n: u64, d: u64) -> u64 {
+        if d == 1 {
+            return n;
+        }
+        if d.is_power_of_two() {
+            return n >> d.trailing_zeros();
+        }
+        let (m, shift, add_ind) = compute_magic_udiv_u64(d);
+        let mut q = (((n as u128) * (m as u128)) >> 64) as u64;
+        if add_ind {
+            let t = ((n.wrapping_sub(q)) >> 1).wrapping_add(q);
+            if shift > 1 {
+                q = t >> (shift - 1);
+            } else {
+                q = t;
+            }
+        } else if shift > 0 {
+            q >>= shift;
+        }
+        q
+    }
+
+    #[test]
+    fn magic_sdiv_and_udiv_exact_across_extremes() {
+        let divisors_i64 = [
+            2i64,
+            3,
+            4,
+            5,
+            7,
+            10,
+            20,
+            100,
+            625,
+            1500,
+            10_000,
+            30_000,
+            390_625,
+            25_000_000,
+            100_000_000,
+            1_000_000_007,
+            2_147_483_647,
+            i64::MAX,
+        ];
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        for &d in &divisors_i64 {
+            let mut edges = vec![
+                i64::MIN,
+                i64::MIN + 1,
+                i64::MAX,
+                i64::MAX - 1,
+                -1,
+                0,
+                1,
+                -d,
+                d,
+                d.saturating_sub(1),
+                d.saturating_add(1),
+                (-d).saturating_sub(1),
+                (-d).saturating_add(1),
+            ];
+            for _ in 0..500 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                edges.push(s as i64);
+            }
+            for n in edges {
+                assert_eq!(eval_magic_sdiv(n, d), n / d, "sdiv mismatch n={n} d={d}");
+                if n >= 0 && d >= 3 && !(d as u64).is_power_of_two() {
+                    let (m_nn, sh_nn) = compute_magic_nonneg_i64(d);
+                    let q_nn = ((((n as u128) * (m_nn as u128)) >> 64) as u64) >> sh_nn;
+                    assert_eq!(q_nn as i64, n / d, "nonneg_sdiv mismatch n={n} d={d}");
+                }
+            }
+        }
+
+        let divisors_u64 = [
+            2u64,
+            3,
+            5,
+            7,
+            625,
+            10_000,
+            390_625,
+            100_000_000,
+            1_000_000_007,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &d in &divisors_u64 {
+            let mut edges = vec![0u64, 1, d - 1, d, d.saturating_add(1), u64::MAX - 1, u64::MAX];
+            for _ in 0..500 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                edges.push(s);
+            }
+            for n in edges {
+                assert_eq!(eval_magic_udiv(n, d), n / d, "udiv mismatch n={n} d={d}");
+            }
+        }
+    }
 }
