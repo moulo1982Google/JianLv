@@ -1389,7 +1389,7 @@ fn extract_doc_position(params: Option<&JsonValue>) -> Option<(String, usize, us
 
 fn uri_to_fs_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let decoded = percent_decode(rest);
+    let mut decoded = percent_decode(rest);
     // Windows URI 形如 `file:///d:/foo/bar.jian`，剥离前导 `/` 后保留驱动器盘符
     if cfg!(windows) {
         if let Some(stripped) = decoded.strip_prefix('/') {
@@ -1397,6 +1397,11 @@ fn uri_to_fs_path(uri: &str) -> Option<PathBuf> {
             if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
                 return Some(PathBuf::from(stripped));
             }
+        }
+    } else {
+        // Unix 环境下折叠多余前导 `/`（如某些客户端误发 `file:////tmp/...`）
+        while decoded.starts_with("//") {
+            decoded.remove(0);
         }
     }
     Some(PathBuf::from(decoded))

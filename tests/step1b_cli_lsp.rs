@@ -551,14 +551,8 @@ fn t5_08_cli_localized_lock_vendor_and_lsp_sm_imported_cross_file_refresh() {
     );
 
     // 2. m-02: LSP 支持 state machine `Ord::` 补全、顶层已导入项补全、及修改被导入模块后联动刷新已打开调用方诊断
-    let main_uri = format!(
-        "file:///{}",
-        root.join("app/src/main.jian").to_string_lossy().replace('\\', "/")
-    );
-    let helper_uri = format!(
-        "file:///{}",
-        root.join("app/src/helper.jian").to_string_lossy().replace('\\', "/")
-    );
+    let main_uri = file_uri(&root.join("app/src/main.jian"));
+    let helper_uri = file_uri(&root.join("app/src/helper.jian"));
     let cat = MessageCatalog::builtin(Locale::En);
     let mut server = LspServer::new(&cat, Locale::En);
     let main_text = "import dep::val;\nimport pkg::helper as h;\nstate machine Ord {\n    initial state Open {}\n    terminal state Closed {}\n    event Close {}\n    on Open + Close -> Closed {}\n}\nfn main() -> Int uses [] {\n    let _a: I64 = val() + h::help_fn();\n    let _b: Ord = Ord::\n    return 0;\n}\n";

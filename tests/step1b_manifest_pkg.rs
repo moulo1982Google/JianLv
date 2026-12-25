@@ -228,7 +228,12 @@ fn t1_05_local_file_git_shallow_clone_commit_pin_and_offline_cache() {
         .expect("git tag");
     assert!(t.status.success(), "git tag failed");
 
-    let repo_url = format!("file:///{}", normalize_display_path(&repo_dir));
+    let repo_norm = normalize_display_path(&repo_dir);
+    let repo_url = if repo_norm.starts_with('/') {
+        format!("file://{repo_norm}")
+    } else {
+        format!("file:///{repo_norm}")
+    };
     let app_dir = root.join("app");
     write_file(
         &app_dir,
@@ -451,7 +456,12 @@ fn t1_08_frozen_detects_tampered_source_and_manifest_drift() {
     git_ok(&["commit", "-q", "-m", "v1"]);
     git_ok(&["tag", "v1.0.0"]);
 
-    let repo_url = format!("file:///{}", repo.to_string_lossy().replace('\\', "/"));
+    let repo_norm = normalize_display_path(&repo);
+    let repo_url = if repo_norm.starts_with('/') {
+        format!("file://{repo_norm}")
+    } else {
+        format!("file:///{repo_norm}")
+    };
     let gapp = root.join("git_app");
     write_file(
         &gapp,
