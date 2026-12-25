@@ -1,0 +1,8 @@
+[package]
+name = "jian-jit"
+version = "0.3.0"
+edition = "2021"
+description = "Jian (简律) isolated Cranelift Tier-1 JIT smoke backend (sole crate permitted to audit unsafe JIT boundaries)"
+
+[dependencies]
+jian-vm = { path = "../jian-vm" }

@@ -26,11 +26,15 @@ jobs:
         with:
           components: clippy
 
-      - name: 运行全部单元测试与端到端测试
-        run: cargo test --all-targets
+      - name: 运行全部单元测试与端到端测试（全 Workspace + jit 特性）
+        run: |
+          cargo test --workspace --all-targets
+          cargo test --features jit --workspace --all-targets
 
-      - name: 运行 Clippy 零警告门禁
-        run: cargo clippy --all-targets -- -D warnings
+      - name: 运行 Clippy 零警告门禁（全 Workspace 与 jit 特性）
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --features jit -- -D warnings
 
       - name: 校验 VS Code 插件脚本与 JSON 语法
         shell: bash

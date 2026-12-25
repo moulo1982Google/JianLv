@@ -311,33 +311,40 @@ fn t5_05_i18n_parity_and_zero_unsafe_across_all_compiler_sources() {
         assert!(en.contains_key(k), "missing en key {k}");
     }
 
-    // 静态扫描全仓 `src/*.rs` 严禁出现 `unsafe ` 代码块（允许 `#![forbid(unsafe_code)]` 与注释/字符串中的词）
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(&src_dir).expect("read src") {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
-        let text = fs::read_to_string(&path).unwrap();
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") || trimmed.starts_with("#![forbid(unsafe_code)]") {
+    // 静态扫描纯安全 Crate（根 src/、crates/jian-vm/src、crates/jian-core/src）严禁出现 `unsafe ` 代码块
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel_dir in ["src", "crates/jian-vm/src", "crates/jian-core/src"] {
+        let src_dir = root_dir.join(rel_dir);
+        for entry in fs::read_dir(&src_dir).expect("read src") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
                 continue;
             }
-            assert!(
-                !trimmed.starts_with("unsafe ") && !trimmed.contains(" unsafe {"),
-                "forbidden unsafe block at {}:{}: {trimmed}",
-                path.display(),
-                idx + 1
-            );
+            let text = fs::read_to_string(&path).unwrap();
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") || trimmed.starts_with("#![forbid(unsafe_code)]") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.starts_with("unsafe ") && !trimmed.contains(" unsafe {"),
+                    "forbidden unsafe block at {}:{}: {trimmed}",
+                    path.display(),
+                    idx + 1
+                );
+            }
         }
     }
 }
 
 #[test]
 fn t5_06_step1b_zero_external_cargo_deps_and_forbid_unsafe_preserved() {
-    let cargo_toml = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("read Cargo.toml");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vm_toml = fs::read_to_string(root.join("crates/jian-vm/Cargo.toml")).unwrap();
+    let vm_deps = vm_toml.split("[dependencies]").nth(1).unwrap_or("").trim();
+    assert!(vm_deps.is_empty(), "jian-vm must have zero deps: {vm_deps}");
+
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let deps_pos = cargo_toml.find("[dependencies]").expect("[dependencies]");
     let after = &cargo_toml[deps_pos + "[dependencies]".len()..];
     for line in after.lines() {
@@ -346,13 +353,19 @@ fn t5_06_step1b_zero_external_cargo_deps_and_forbid_unsafe_preserved() {
             break;
         }
         assert!(
-            t.is_empty() || t.starts_with('#'),
-            "unexpected external dependency in Cargo.toml: {t}"
+            t.is_empty() || t.starts_with('#') || t.contains("path = \"crates/"),
+            "unexpected external dependency in root Cargo.toml: {t}"
         );
     }
-    let lib_rs = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
-        .expect("read lib.rs");
-    assert!(lib_rs.contains("#![forbid(unsafe_code)]"));
+    for rel in [
+        "src/lib.rs",
+        "src/main.rs",
+        "crates/jian-vm/src/lib.rs",
+        "crates/jian-core/src/lib.rs",
+    ] {
+        let lib_rs = fs::read_to_string(root.join(rel)).unwrap();
+        assert!(lib_rs.contains("#![forbid(unsafe_code)]"), "missing forbid(unsafe_code) in {rel}");
+    }
 }
 
 #[test]

@@ -22,24 +22,7 @@ impl Visibility {
     }
 }
 
-/// 模块冷热层级声明（`state module;` / `hotfix module;` / 缺省 `Normal`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ModuleKind {
-    #[default]
-    Normal,
-    State,
-    Hotfix,
-}
-
-impl ModuleKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::State => "state module",
-            Self::Hotfix => "hotfix module",
-        }
-    }
-}
+pub use jian_vm::abi::ModuleKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {

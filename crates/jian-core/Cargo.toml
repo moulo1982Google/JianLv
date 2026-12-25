@@ -1,0 +1,8 @@
+[package]
+name = "jian-core"
+version = "0.3.0"
+edition = "2021"
+description = "Jian (简律) zero-external-dependency compiler frontend, type/effect/move checker, package resolver, and MIR/.jbc emitter"
+
+[dependencies]
+jian-vm = { path = "../jian-vm" }

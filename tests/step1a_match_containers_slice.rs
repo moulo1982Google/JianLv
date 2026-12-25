@@ -1321,16 +1321,28 @@ fn t5_06_generated_rust_forbids_unsafe() {
 
 #[test]
 fn t5_07_zero_external_deps_preserved() {
-    let cargo_toml = include_str!("../Cargo.toml");
-    let deps_section = cargo_toml
-        .split("[dependencies]")
-        .nth(1)
-        .unwrap_or("")
-        .trim();
+    // Workspace 拆分后：jian-vm 保持绝对零依赖，jian-core 与根包仅允许引用本仓 path Crate
+    let vm_toml = include_str!("../crates/jian-vm/Cargo.toml");
+    let vm_deps = vm_toml.split("[dependencies]").nth(1).unwrap_or("").trim();
     assert!(
-        deps_section.is_empty(),
-        "Phase 0/Step 1A must keep zero external dependencies, found: {deps_section}"
+        vm_deps.is_empty(),
+        "crates/jian-vm must keep zero external dependencies, found: {vm_deps}"
     );
+    let root_toml = include_str!("../Cargo.toml");
+    let root_deps = root_toml.split("[dependencies]").nth(1).unwrap_or("");
+    for line in root_deps.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            break;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        assert!(
+            t.contains("path = \"crates/"),
+            "root Cargo.toml must only depend on local workspace crates, found: {t}"
+        );
+    }
 }
 
 #[test]

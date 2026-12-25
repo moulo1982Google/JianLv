@@ -1,0 +1,7 @@
+[package]
+name = "jian-vm"
+version = "0.3.0"
+edition = "2021"
+description = "Jian (简律) zero-dependency, safe-Rust Tier-0 bytecode VM, Verifier, flat repr(C) layout ABI, and bounded coroutine runtime"
+
+[dependencies]

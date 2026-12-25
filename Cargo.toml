@@ -1,8 +1,12 @@
+[workspace]
+members = [".", "crates/jian-vm", "crates/jian-core", "crates/jian-jit"]
+resolver = "2"
+
 [package]
 name = "jian"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Jian (简律) — AI-first language with explicit effects, typestate state machines, unit/refinement types, and Rust codegen"
+description = "Jian (简律) — AI-first language with explicit effects, typestate state machines, unit/refinement types, bounded coroutines, and Tier-0/Tier-1 VM"
 
 # 独立 CLI 二进制发布配置：在保持 #![forbid(unsafe_code)] 与默认完整栈限前提下，
 # 消除 Windows SEH 展开表膨胀以控制体积与 .jbc 冷启动 < 10ms；
@@ -14,4 +18,11 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+[features]
+default = []
+jit = ["dep:jian-jit"]
+
 [dependencies]
+jian-vm = { path = "crates/jian-vm" }
+jian-core = { path = "crates/jian-core" }
+jian-jit = { path = "crates/jian-jit", optional = true }

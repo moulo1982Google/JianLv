@@ -18,15 +18,13 @@ use crate::jbc_verify::VerifiedModule;
 use crate::layout::{
     verify_cold_schema_entries, ColdSchemaEntry, LayoutId, LayoutKind, TypeLayout,
 };
-use crate::types::IntWidth;
+use crate::abi::{decode_ptr_raw, encode_ptr, IntWidth, REGION_COLD, REGION_STACK};
 use std::collections::HashMap;
 use std::io::Write;
 
 /// 固定内存区硬上限：1 GiB（严格小于 `u32::MAX`，确保 32 位偏移编码与未来 JIT 基址绝对安全）。
 pub const MAX_VM_ARENA_BYTES: usize = 1024 * 1024 * 1024;
 
-const REGION_STACK: u8 = 0;
-const REGION_COLD: u8 = 1;
 const OPT_SLICE_NONE: u64 = 3u64 << 62;
 
 /// 虚拟机资源与运行模式配置。
@@ -589,7 +587,7 @@ fn signed_from_abs(mag: u64, neg: bool) -> Option<i64> {
 
 /// 64 位定点乘法 `Price * Qty -> Notional` 零 `__divti3` 快速路径（数学上与 128 位实现 100% 位级等价）。
 #[inline(always)]
-fn fast_mul_price_qty(va: i64, vb: i64) -> Option<i64> {
+pub fn fast_mul_price_qty(va: i64, vb: i64) -> Option<i64> {
     let ua = va.unsigned_abs();
     let ub = vb.unsigned_abs();
     if ub <= 184_467_440_736 {
@@ -608,7 +606,7 @@ fn fast_mul_price_qty(va: i64, vb: i64) -> Option<i64> {
 
 /// 64 位基点乘法 `Fixed * Bps` 零 `__divti3` 快速路径（无溢出时走单周期 64 位常量魔数除）。
 #[inline(always)]
-fn fast_mul_fixed_bps(va: i64, vb: i64) -> Option<i64> {
+pub fn fast_mul_fixed_bps(va: i64, vb: i64) -> Option<i64> {
     if let Some(prod) = va.checked_mul(vb) {
         return Some(prod / 10_000);
     }
@@ -5816,17 +5814,11 @@ const fn align_up_usize(val: usize, align: usize) -> Option<usize> {
 }
 
 #[inline(always)]
-const fn encode_ptr(region: u8, byte_off: usize) -> u64 {
-    (((region as u64) & 0x3) << 62) | ((byte_off as u64) & 0xFFFF_FFFF)
-}
-
-#[inline(always)]
 const fn decode_ptr(bits: u64) -> Result<(u8, usize), VmTrap> {
-    let region = (bits >> 62) as u8;
-    if region > 1 {
-        return Err(VmTrap::Unreachable);
+    match decode_ptr_raw(bits) {
+        Some(v) => Ok(v),
+        None => Err(VmTrap::Unreachable),
     }
-    Ok((region, (bits & 0xFFFF_FFFF) as usize))
 }
 
 #[inline(always)]

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-const BUILTIN_ZH: &str = include_str!("../locales/zh.messages");
-const BUILTIN_EN: &str = include_str!("../locales/en.messages");
+const BUILTIN_ZH: &str = include_str!("../../../locales/zh.messages");
+const BUILTIN_EN: &str = include_str!("../../../locales/en.messages");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Locale {

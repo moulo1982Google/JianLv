@@ -6,14 +6,14 @@
 //! - 64 位小端定宽指令字，6 种零歧义格式（`RRR`/`RI`/`BR`/`CALL`/`PTR_OFF`/`PTR_VAR`）；
 //! - 全流程确定性编码（SHA-256 跨平台位级可复现）与零 panic 解码。
 
-use crate::ast::ModuleKind;
+use crate::abi::ModuleKind;
 use crate::diag::{Diagnostic, Span};
 use crate::layout::{
     hash_to_hex, ColdSchemaEntry, ColdSchemaRole, FieldDesc, LayoutId, LayoutKind, TypeLayout,
     VariantDesc,
 };
 use crate::sha256::sha256_bytes;
-use crate::types::{IntWidth, MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD};
+use crate::abi::{IntWidth, MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 

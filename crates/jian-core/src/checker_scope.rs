@@ -4,17 +4,7 @@ use crate::ast::{ModuleKind, Visibility};
 use crate::diag::Span;
 use std::collections::HashMap;
 
-/// 保留高危系统效应名集合（无论在何处声明，`hotfix module` 均严禁直接/别名/传递调用）。
-pub const FORBIDDEN_HOTFIX_EFFECTS: &[&str] =
-    &["Fs", "Process", "Net", "RawSocket", "UnsafeHost"];
-
-pub fn is_forbidden_hotfix_effect_name(name: &str) -> bool {
-    FORBIDDEN_HOTFIX_EFFECTS.contains(&name)
-}
-
-pub fn is_builtin_or_reserved_system_effect(name: &str) -> bool {
-    name == "Console" || is_forbidden_hotfix_effect_name(name)
-}
+pub use jian_vm::abi::{is_builtin_or_reserved_system_effect, is_forbidden_hotfix_effect_name, FORBIDDEN_HOTFIX_EFFECTS};
 
 /// 顶层声明类别（用于模块导入分派与 `E_VISIBILITY_LEAK` 完整审计）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

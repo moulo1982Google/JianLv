@@ -243,8 +243,12 @@ fn t5_07_and_t5_08_rust_compile_compat_zero_unsafe_and_zero_deps() {
     assert!(rs.contains("#![forbid(unsafe_code)]"));
     let _ = fs::remove_dir_all(&dir);
 
-    // 2. T5-08：Cargo.toml 零第三方依赖 + 全 src/ 零 unsafe 关键字 + locales 双语 100% 对等
+    // 2. T5-08：Workspace 纯安全边界审计（jian-vm 零依赖、jian-core/根包仅本地 path 依赖、全纯安全 Crate forbid(unsafe_code)）
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vm_toml = fs::read_to_string(root.join("crates/jian-vm/Cargo.toml")).unwrap();
+    let vm_after = vm_toml.split("[dependencies]").nth(1).unwrap_or("").trim();
+    assert!(vm_after.is_empty(), "jian-vm must keep zero external deps: {vm_after}");
+
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let deps_idx = cargo_toml.find("[dependencies]").expect("Cargo.toml must have [dependencies]");
     let after_deps = &cargo_toml[deps_idx + "[dependencies]".len()..];
@@ -254,15 +258,20 @@ fn t5_07_and_t5_08_rust_compile_compat_zero_unsafe_and_zero_deps() {
             break;
         }
         assert!(
-            trimmed.is_empty() || trimmed.starts_with('#'),
-            "unexpected external dependency in Cargo.toml: {trimmed}"
+            trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains("path = \"crates/"),
+            "unexpected external dependency in root Cargo.toml: {trimmed}"
         );
     }
 
-    let lib_rs = fs::read_to_string(root.join("src/lib.rs")).unwrap();
-    let main_rs = fs::read_to_string(root.join("src/main.rs")).unwrap();
-    assert!(lib_rs.contains("#![forbid(unsafe_code)]"));
-    assert!(main_rs.contains("#![forbid(unsafe_code)]"));
+    for rel in [
+        "src/lib.rs",
+        "src/main.rs",
+        "crates/jian-vm/src/lib.rs",
+        "crates/jian-core/src/lib.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).unwrap();
+        assert!(src.contains("#![forbid(unsafe_code)]"), "missing forbid(unsafe_code) in {rel}");
+    }
 
     let zh = jian::i18n::MessageCatalog::parse_str(
         &fs::read_to_string(root.join("locales/zh.messages")).unwrap(),

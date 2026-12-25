@@ -9,8 +9,8 @@
 //! - P5：可达块 $\top = \text{ALL\_ONES}$ 单调不动点 CFG 必初始化数据流（覆盖全部非标量句柄）；
 //! - P6：跨函数 `Call` / `EffectCall` 实参窗口、`dst`（`Void`/`I128`）、`required_effects`、`reads_states` 与 `Hotfix` 调有状态函数拦截。
 
-use crate::ast::ModuleKind;
-use crate::checker_scope::is_forbidden_hotfix_effect_name;
+use crate::abi::ModuleKind;
+use crate::abi::is_forbidden_hotfix_effect_name;
 use crate::diag::{Diagnostic, Span};
 use crate::jbc::{
     code_to_int_width, dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr,
@@ -21,7 +21,7 @@ use crate::layout::{
     compute_cold_schema_hash, compute_cold_table_hash, layout_flags, recompute_layout_metrics,
     ColdSchemaRole, LayoutId, LayoutKind,
 };
-use crate::types::IntWidth;
+use crate::abi::IntWidth;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// 经 6 阶段 Fail-Closed 校验器签发的不可伪造字节码令牌（`Vm::new` 唯一合法入口）。
@@ -1097,7 +1097,7 @@ impl<'a> Verifier<'a> {
                 }
                 Opcode::FixedFromInt => {
                     let (aux, dst, a, b) = dec_rrr(ins);
-                    if aux > crate::types::MAX_FIXED_SCALE || b != 0 {
+                    if aux > crate::abi::MAX_FIXED_SCALE || b != 0 {
                         self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("FixedFromInt invalid scale={aux} or b"));
                     } else {
                         self.expect_reg_ty(f, a, RegTy::I64, pc);
