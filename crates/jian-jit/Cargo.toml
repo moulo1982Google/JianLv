@@ -6,3 +6,11 @@ description = "Jian (简律) isolated Cranelift Tier-1 JIT smoke backend (sole c
 
 [dependencies]
 jian-vm = { path = "../jian-vm" }
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+
+[dev-dependencies]
+jian-core = { path = "../jian-core" }

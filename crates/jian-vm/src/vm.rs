@@ -792,6 +792,11 @@ impl Vm {
         self.cold_mem.as_ptr() as usize
     }
 
+    /// 返回当前 `cold_mem` 固定缓冲只读字节视图（供 Tier-1 JIT 与宿主零拷贝只读加载）。
+    pub fn cold_mem_slice(&self) -> &[u8] {
+        &self.cold_mem
+    }
+
     /// 重置剩余 Fuel 配额。
     pub fn reset_fuel(&mut self, fuel: Option<u64>) {
         self.config.fuel_limit = fuel;
