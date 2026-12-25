@@ -4,6 +4,9 @@ version = "0.2.0"
 edition = "2021"
 description = "Jian (简律) — AI-first language with explicit effects, typestate state machines, unit/refinement types, and Rust codegen"
 
+# 独立 CLI 二进制发布配置：在保持 #![forbid(unsafe_code)] 与默认完整栈限前提下，
+# 消除 Windows SEH 展开表膨胀以控制体积与 .jbc 冷启动 < 10ms；
+# 按 Cargo 规范，下游作为库依赖引入 jian 时仅采用其自身工作区的 [profile.release]，不受此段影响。
 [profile.release]
 opt-level = "s"
 lto = true

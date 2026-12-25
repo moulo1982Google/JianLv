@@ -111,11 +111,10 @@ impl HostHandler for StdConsoleHost {
         method: &str,
         args: &[HostVal],
     ) -> Result<HostVal, String> {
-        let short = effect_id.rsplit("::").next().unwrap_or(effect_id);
-        if short == "Console" {
+        if effect_id == "Console" {
             let msg = match args.first() {
-                Some(HostVal::Str(s)) => s.as_str(),
-                _ => return Err("Console 方法需要单个 Str 参数".to_string()),
+                Some(HostVal::Str(s)) if args.len() == 1 => s.as_str(),
+                _ => return Err("Console requires (Str)".to_string()),
             };
             match method {
                 "println" => {
@@ -130,7 +129,7 @@ impl HostHandler for StdConsoleHost {
                 _ => {}
             }
         }
-        Err(format!("未注册宿主效应方法 '{effect_id}.{method}'"))
+        Err(format!("unknown effect method '{effect_id}.{method}'"))
     }
 }
 
@@ -171,10 +170,10 @@ impl HostHandler for CaptureHost {
         if let Some(cb) = self.handlers.get_mut(short) {
             return cb(method, args);
         }
-        if short == "Console" {
+        if effect_id == "Console" {
             let msg = match args.first() {
-                Some(HostVal::Str(s)) => s.as_str(),
-                _ => return Err("Console 方法需要单个 Str 参数".to_string()),
+                Some(HostVal::Str(s)) if args.len() == 1 => s.as_str(),
+                _ => return Err("Console requires (Str)".to_string()),
             };
             match method {
                 "println" => {
@@ -189,7 +188,7 @@ impl HostHandler for CaptureHost {
                 _ => {}
             }
         }
-        Err(format!("未注册宿主效应方法 '{effect_id}.{method}'"))
+        Err(format!("unknown effect method '{effect_id}.{method}'"))
     }
 }
 
@@ -293,9 +292,22 @@ pub struct TrapFrame {
 pub struct VmTrapError {
     pub trap: VmTrap,
     pub backtrace: Vec<TrapFrame>,
+    /// 容器越界陷阱的精确 `(index, len)` 元数据。
+    pub index_oob: Option<(u64, u64)>,
+    /// Fuel 耗尽陷阱的精确配额上限。
+    pub fuel_limit: Option<u64>,
 }
 
 impl VmTrapError {
+    fn new(trap: VmTrap, backtrace: Vec<TrapFrame>) -> Self {
+        Self {
+            trap,
+            backtrace,
+            index_oob: None,
+            fuel_limit: None,
+        }
+    }
+
     /// 转换为统一双语 `Diagnostic`（供 `--format json` 与测试消费）。
     pub fn to_diagnostic(&self) -> Diagnostic {
         let (file, line, func) = self
@@ -317,12 +329,18 @@ impl VmTrapError {
                     .with_arg("found", detail.clone());
             }
             VmTrap::IndexOutOfBounds => {
-                d = d
-                    .with_arg("index", "out_of_range")
-                    .with_arg("len", func);
+                let (idx_s, len_s) = self
+                    .index_oob
+                    .map(|(i, l)| (i.to_string(), l.to_string()))
+                    .unwrap_or_else(|| ("?".to_string(), "?".to_string()));
+                d = d.with_arg("index", idx_s).with_arg("len", len_s);
             }
             VmTrap::OutOfFuel => {
-                d = d.with_arg("limit", "fuel_limit");
+                let lim_s = self
+                    .fuel_limit
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "0".to_string());
+                d = d.with_arg("limit", lim_s);
             }
             VmTrap::HostError(detail) => {
                 d = d.with_arg("detail", detail.clone());
@@ -645,7 +663,7 @@ impl Vm {
                 .with_arg(
                     "detail",
                     format!(
-                        "VM 内存区配置超出 1 GiB 上限（stack={}, cold={}）",
+                        "arena_limit_exceeded(stack={}, cold={}, max={MAX_VM_ARENA_BYTES})",
                         config.max_stack_bytes, config.max_cold_bytes
                     ),
                 ),
@@ -717,6 +735,269 @@ impl Vm {
         self.fuel_remaining = fuel.unwrap_or(0);
     }
 
+    /// 递归校核外部传入字节切片的布局不变量与内嵌字段精化区间（闭环 M-05）。
+    fn validate_external_bytes(&self, lid: LayoutId, bytes: &[u8]) -> Result<(), VmTrap> {
+        let layouts = &self.module.module().layouts;
+        let lay = layouts
+            .get(lid as usize)
+            .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
+        if bytes.len() != lay.size as usize {
+            return Err(VmTrap::HostError(format!(
+                "bytes.len()={} != L{lid}.size={}",
+                bytes.len(),
+                lay.size
+            )));
+        }
+        self.validate_external_bytes_at(lid, bytes, 0)
+    }
+
+    fn read_scalar_i128_from_slice(kind: &LayoutKind, slice: &[u8]) -> Option<i128> {
+        match kind {
+            LayoutKind::Int(IntWidth::I8) => Some((slice[0] as i8) as i128),
+            LayoutKind::Int(IntWidth::I16) => {
+                Some(i16::from_le_bytes([slice[0], slice[1]]) as i128)
+            }
+            LayoutKind::Int(IntWidth::I32) => {
+                Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i128)
+            }
+            LayoutKind::Int(IntWidth::I64) | LayoutKind::Fixed { .. } | LayoutKind::Bps => {
+                Some(read_u64_le(slice) as i64 as i128)
+            }
+            LayoutKind::Int(IntWidth::U8) => Some(slice[0] as i128),
+            LayoutKind::Int(IntWidth::U16) => {
+                Some(u16::from_le_bytes([slice[0], slice[1]]) as i128)
+            }
+            LayoutKind::Int(IntWidth::U32) => {
+                Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i128)
+            }
+            LayoutKind::Int(IntWidth::U64) => Some(read_u64_le(slice) as i128),
+            LayoutKind::Int(IntWidth::I128) => {
+                let lo = read_u64_le(&slice[0..8]);
+                let hi = read_u64_le(&slice[8..16]);
+                Some(combine_i128(lo, hi))
+            }
+            _ => None,
+        }
+    }
+
+    fn validate_external_bytes_at(
+        &self,
+        lid: LayoutId,
+        buf: &[u8],
+        base: usize,
+    ) -> Result<(), VmTrap> {
+        let layouts = &self.module.module().layouts;
+        let lay = layouts
+            .get(lid as usize)
+            .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
+        let sz = lay.size as usize;
+        let slice = buf
+            .get(base..base.checked_add(sz).ok_or_else(|| VmTrap::HostError("offset overflow".to_string()))?)
+            .ok_or_else(|| VmTrap::HostError(format!("L{lid} slice OOB")))?;
+
+        match &lay.kind {
+            LayoutKind::Unit
+            | LayoutKind::Int(_)
+            | LayoutKind::Fixed { .. }
+            | LayoutKind::Bps => Ok(()),
+            LayoutKind::Bool => {
+                if slice[0] > 1 {
+                    return Err(VmTrap::HostError(format!("invalid Bool byte {}", slice[0])));
+                }
+                Ok(())
+            }
+            LayoutKind::Str => {
+                let h = usize::try_from(read_u64_le(slice))
+                    .map_err(|_| VmTrap::HostError("Str handle exceeds usize".to_string()))?;
+                if h >= self.strings.len() {
+                    return Err(VmTrap::HostError(format!(
+                        "invalid Str handle {h} >= {}",
+                        self.strings.len()
+                    )));
+                }
+                Ok(())
+            }
+            LayoutKind::FixedStr { cap } => {
+                let len = usize::try_from(read_u64_le(&slice[0..8]))
+                    .map_err(|_| VmTrap::HostError("FixedStr len exceeds usize".to_string()))?;
+                if len > *cap as usize || 8 + len > sz {
+                    return Err(VmTrap::HostError(format!(
+                        "FixedStr len={len} > cap={cap}"
+                    )));
+                }
+                if std::str::from_utf8(&slice[8..8 + len]).is_err() {
+                    return Err(VmTrap::HostError("FixedStr invalid UTF-8".to_string()));
+                }
+                if slice[8 + len..].iter().any(|&b| b != 0) {
+                    return Err(VmTrap::HostError(
+                        "FixedStr non-zero trailing bytes".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+                for f in fields {
+                    let foff = base
+                        .checked_add(f.offset as usize)
+                        .ok_or_else(|| VmTrap::HostError("field offset overflow".to_string()))?;
+                    self.validate_external_bytes_at(f.layout_id, buf, foff)?;
+                    if let Some((lo, hi)) = f.refinement {
+                        let flay = &layouts[f.layout_id as usize];
+                        let fslice = &buf[foff..foff + flay.size as usize];
+                        if let Some(val) = Self::read_scalar_i128_from_slice(&flay.kind, fslice) {
+                            if val < lo || val > hi {
+                                return Err(VmTrap::RefinementViolation);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            LayoutKind::Array {
+                elem_layout,
+                cap,
+                stride,
+            } => {
+                let st = *stride as usize;
+                for i in 0..(*cap as usize) {
+                    let eoff = base
+                        .checked_add(
+                            i.checked_mul(st)
+                                .ok_or_else(|| VmTrap::HostError("array stride overflow".to_string()))?,
+                        )
+                        .ok_or_else(|| VmTrap::HostError("array offset overflow".to_string()))?;
+                    self.validate_external_bytes_at(*elem_layout, buf, eoff)?;
+                }
+                Ok(())
+            }
+            LayoutKind::RingBuf {
+                elem_layout,
+                cap,
+                stride,
+                slots_off,
+            } => {
+                let cap_u = *cap as usize;
+                if cap_u == 0 {
+                    return Err(VmTrap::HostError("RingBuf cap == 0".to_string()));
+                }
+                let head = usize::try_from(read_u64_le(&slice[0..8]))
+                    .map_err(|_| VmTrap::HostError("RingBuf head exceeds usize".to_string()))?;
+                let len = usize::try_from(read_u64_le(&slice[8..16]))
+                    .map_err(|_| VmTrap::HostError("RingBuf len exceeds usize".to_string()))?;
+                if head >= cap_u || len > cap_u {
+                    return Err(VmTrap::HostError(format!(
+                        "RingBuf head={head}, len={len}, cap={cap_u}"
+                    )));
+                }
+                let st = *stride as usize;
+                let so = *slots_off as usize;
+                for k in 0..len {
+                    let slot = (head + k) % cap_u;
+                    let eoff = base
+                        .checked_add(so)
+                        .and_then(|v| v.checked_add(slot.checked_mul(st)?))
+                        .ok_or_else(|| VmTrap::HostError("RingBuf offset overflow".to_string()))?;
+                    self.validate_external_bytes_at(*elem_layout, buf, eoff)?;
+                }
+                Ok(())
+            }
+            LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } => {
+                let tag = slice[0];
+                if tag > 1 {
+                    return Err(VmTrap::HostError(format!("Option invalid tag {tag}")));
+                }
+                if tag == 1 {
+                    let poff = base
+                        .checked_add(*payload_off as usize)
+                        .ok_or_else(|| VmTrap::HostError("Option payload overflow".to_string()))?;
+                    self.validate_external_bytes_at(*some_layout, buf, poff)?;
+                }
+                Ok(())
+            }
+            LayoutKind::Result {
+                payload_off,
+                ok_layout,
+                err_layout,
+            } => {
+                let tag = slice[0];
+                if tag > 1 {
+                    return Err(VmTrap::HostError(format!("Result invalid tag {tag}")));
+                }
+                let inner = if tag == 0 { *ok_layout } else { *err_layout };
+                let poff = base
+                    .checked_add(*payload_off as usize)
+                    .ok_or_else(|| VmTrap::HostError("Result payload overflow".to_string()))?;
+                self.validate_external_bytes_at(inner, buf, poff)
+            }
+            LayoutKind::Enum {
+                tag_bytes,
+                payload_off,
+                variants,
+            }
+            | LayoutKind::StateMachine {
+                tag_bytes,
+                payload_off,
+                variants,
+                ..
+            }
+            | LayoutKind::StateMachineEvent {
+                tag_bytes,
+                payload_off,
+                variants,
+            } => {
+                if variants.is_empty() || *tag_bytes == 0 {
+                    return Err(VmTrap::HostError("empty sum layout".to_string()));
+                }
+                let tag = match *tag_bytes {
+                    1 => slice[0] as usize,
+                    2 => u16::from_le_bytes([slice[0], slice[1]]) as usize,
+                    _ => return Err(VmTrap::HostError("invalid tag_bytes".to_string())),
+                };
+                if tag >= variants.len() {
+                    return Err(VmTrap::HostError(format!(
+                        "sum tag {tag} >= {}",
+                        variants.len()
+                    )));
+                }
+                let pbase = base
+                    .checked_add(*payload_off as usize)
+                    .ok_or_else(|| VmTrap::HostError("sum payload overflow".to_string()))?;
+                for f in &variants[tag].fields {
+                    let foff = pbase
+                        .checked_add(f.offset as usize)
+                        .ok_or_else(|| VmTrap::HostError("variant field overflow".to_string()))?;
+                    self.validate_external_bytes_at(f.layout_id, buf, foff)?;
+                    if let Some((lo, hi)) = f.refinement {
+                        let flay = &layouts[f.layout_id as usize];
+                        let fslice = &buf[foff..foff + flay.size as usize];
+                        if let Some(val) = Self::read_scalar_i128_from_slice(&flay.kind, fslice) {
+                            if val < lo || val > hi {
+                                return Err(VmTrap::RefinementViolation);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            LayoutKind::StateMachineError { str_layout } => {
+                let tag = slice[0];
+                if tag > 2 {
+                    return Err(VmTrap::HostError(format!(
+                        "StateMachineError invalid tag {tag}"
+                    )));
+                }
+                self.validate_external_bytes_at(*str_layout, buf, base + 8)?;
+                if tag == 0 || tag == 2 {
+                    self.validate_external_bytes_at(*str_layout, buf, base + 16)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// 在固定不重迁 `cold_mem` 中按对齐分配一个冷态块并返回受保护 `ColdHandle`。
     pub fn alloc_cold_state(
         &mut self,
@@ -732,7 +1013,7 @@ impl Vm {
                     "<vm>",
                     Span::new(1, 1, 1),
                 )
-                .with_arg("detail", format!("无效冷态布局 L{layout_id}")),
+                .with_arg("detail", format!("invalid layout L{layout_id}")),
             )
         })?;
         if !matches!(lay.kind, LayoutKind::StateBlock { .. }) {
@@ -745,7 +1026,7 @@ impl Vm {
                 )
                 .with_arg(
                     "detail",
-                    format!("布局 L{layout_id} ('{}') 非 StateBlock", lay.canonical_name),
+                    format!("L{layout_id}('{}') != StateBlock", lay.canonical_name),
                 ),
             ));
         }
@@ -762,7 +1043,7 @@ impl Vm {
                         Span::new(1, 1, 1),
                     )
                     .with_arg("state", lay.canonical_name.clone())
-                    .with_arg("expected", "registered_in_ColdSchemaTable")
+                    .with_arg("expected", "ColdSchemaTable")
                     .with_arg("found", "missing"),
                 )
             })?;
@@ -770,18 +1051,15 @@ impl Vm {
         let size = lay.size as usize;
         let align = (lay.align as usize).max(1);
         if let Some(init) = initial_bytes {
-            if init.len() != size {
+            if let Err(trap) = self.validate_external_bytes(layout_id, init) {
                 return Err(Box::new(
                     Diagnostic::error_key(
-                        "E_VM_HOST_ERROR",
-                        "E_VM_HOST_ERROR.msg",
+                        trap.diag_code(),
+                        trap.msg_key(),
                         "<vm>",
                         Span::new(1, 1, 1),
                     )
-                    .with_arg(
-                        "detail",
-                        format!("初始字节长度 {} 与冷态尺寸 {size} 不符", init.len()),
-                    ),
+                    .with_arg("detail", format!("alloc_cold_state(L{layout_id}): {trap:?}")),
                 ));
             }
         }
@@ -793,7 +1071,7 @@ impl Vm {
                     "<vm>",
                     Span::new(1, 1, 1),
                 )
-                .with_arg("detail", "alloc_cold_state 对齐溢出"),
+                .with_arg("detail", "alloc_cold_state align overflow"),
             )
         })?;
         let end = aligned.checked_add(size).ok_or_else(|| {
@@ -804,7 +1082,7 @@ impl Vm {
                     "<vm>",
                     Span::new(1, 1, 1),
                 )
-                .with_arg("detail", "alloc_cold_state 尺寸溢出"),
+                .with_arg("detail", "alloc_cold_state size overflow"),
             )
         })?;
         if end > self.cold_mem.len() {
@@ -815,13 +1093,26 @@ impl Vm {
                     "<vm>",
                     Span::new(1, 1, 1),
                 )
-                .with_arg("detail", "cold_mem 容量不足"),
+                .with_arg("detail", "cold_mem exhausted"),
             ));
         }
         if let Some(init) = initial_bytes {
             self.cold_mem[aligned..end].copy_from_slice(init);
         } else {
             self.cold_mem[aligned..end].fill(0);
+            if let Err(trap) =
+                self.validate_external_bytes(layout_id, &self.cold_mem[aligned..end])
+            {
+                return Err(Box::new(
+                    Diagnostic::error_key(
+                        trap.diag_code(),
+                        trap.msg_key(),
+                        "<vm>",
+                        Span::new(1, 1, 1),
+                    )
+                    .with_arg("detail", format!("alloc_cold_state(L{layout_id}): {trap:?}")),
+                ));
+            }
         }
         self.cold_top = end;
         Ok(ColdHandle {
@@ -839,23 +1130,32 @@ impl Vm {
         self.cold_mem.get(handle.offset..end)
     }
 
-    /// 覆写冷态区字节（供宿主更新冷态后再次触发热更观测）。
+    /// 覆写冷态区字节（供宿主更新冷态后再次触发热更观测，写入前强制校核布局与精化不变量）。
     pub fn write_cold_bytes(&mut self, handle: &ColdHandle, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() != handle.size {
-            return Err(format!(
-                "写入长度 {} 与冷态尺寸 {} 不符",
-                bytes.len(),
-                handle.size
-            ));
+            return Err(format!("bytes.len()={} != handle.size={}", bytes.len(), handle.size));
         }
+        let lid = self
+            .cold_schema_by_layout
+            .iter()
+            .find_map(|(&lid, (name, hash))| {
+                if *name == handle.canonical_name && *hash == handle.schema_hash {
+                    Some(lid)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("unknown ColdHandle '{}'", handle.canonical_name))?;
+        self.validate_external_bytes(lid, bytes)
+            .map_err(|t| format!("write_cold_bytes({}): {t:?}", handle.canonical_name))?;
         let end = handle
             .offset
             .checked_add(handle.size)
-            .ok_or_else(|| "冷态偏移溢出".to_string())?;
+            .ok_or_else(|| "cold offset overflow".to_string())?;
         let slice = self
             .cold_mem
             .get_mut(handle.offset..end)
-            .ok_or_else(|| "冷态句柄越界".to_string())?;
+            .ok_or_else(|| "cold handle OOB".to_string())?;
         slice.copy_from_slice(bytes);
         Ok(())
     }
@@ -867,15 +1167,19 @@ impl Vm {
             || (entry_id as usize) >= self.module.module().functions.len()
         {
             return Err(VmTrapError {
-                trap: VmTrap::HostError("模块不含合法入口 main 函数".to_string()),
+                trap: VmTrap::HostError("module has no valid main entry function".to_string()),
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         }
         match self.call(entry_id, &[], host)? {
             HostVal::I64(v) => Ok(v),
             other => Err(VmTrapError {
-                trap: VmTrap::HostError(format!("main 返回非 I64 值: {other:?}")),
+                trap: VmTrap::HostError(format!("main returned non-I64 value: {other:?}")),
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             }),
         }
     }
@@ -893,9 +1197,11 @@ impl Vm {
             .functions
             .iter()
             .position(|f| f.name == fn_name)
-            .ok_or_else(|| VmTrapError {
-                trap: VmTrap::HostError(format!("未找到函数 '{fn_name}'")),
-                backtrace: Vec::new(),
+            .ok_or_else(|| {
+                VmTrapError::new(
+                    VmTrap::HostError(format!("function '{fn_name}' not found")),
+                    Vec::new(),
+                )
             })? as u32;
         self.call(fn_id, args, host)
     }
@@ -908,9 +1214,11 @@ impl Vm {
         host: &mut dyn HostHandler,
     ) -> Result<HostVal, VmTrapError> {
         let m = self.module.module();
-        let f = m.functions.get(fn_id as usize).ok_or_else(|| VmTrapError {
-            trap: VmTrap::HostError(format!("无效函数索引 F{fn_id}")),
-            backtrace: Vec::new(),
+        let f = m.functions.get(fn_id as usize).ok_or_else(|| {
+            VmTrapError::new(
+                VmTrap::HostError(format!("invalid fn_id F{fn_id}")),
+                Vec::new(),
+            )
         })?;
         let pslots = f.param_reg_slots as usize;
         let has_sret = f.has_sret;
@@ -933,6 +1241,8 @@ impl Vm {
                 .map_err(|t| VmTrapError {
                     trap: t,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 })?;
             sret_stack_info = Some((off, sz));
             marshaled.push(encode_ptr(REGION_STACK, off));
@@ -944,12 +1254,10 @@ impl Vm {
             let rt = param_tys[slot_i];
             let Some(arg) = args.get(arg_idx) else {
                 self.stack_top = saved_stack_top;
-                return Err(VmTrapError {
-                    trap: VmTrap::HostError(format!(
-                        "调用 F{fn_id} 实参不足（缺少第 {arg_idx} 个参数）"
-                    )),
-                    backtrace: Vec::new(),
-                });
+                return Err(VmTrapError::new(
+                    VmTrap::HostError(format!("F{fn_id}: missing arg #{arg_idx}")),
+                    Vec::new(),
+                ));
             };
             arg_idx += 1;
 
@@ -969,36 +1277,26 @@ impl Vm {
                     };
                     if !ok {
                         self.stack_top = saved_stack_top;
-                        return Err(VmTrapError {
-                            trap: VmTrap::ColdSchemaMismatch(format!(
-                                "ColdHandle('{}') 与形参 StateView(L{lid}) 的 Schema Hash 或边界不匹配",
+                        return Err(VmTrapError::new(
+                            VmTrap::ColdSchemaMismatch(format!(
+                                "ColdHandle('{}') != StateView(L{lid})",
                                 ch.canonical_name
                             )),
-                            backtrace: Vec::new(),
-                        });
+                            Vec::new(),
+                        ));
                     }
                     marshaled.push(encode_ptr(REGION_COLD, ch.offset));
                     slot_i += 1;
                 }
                 (RegTy::StateView(lid), VmArg::Val(HostVal::Bytes(b))) => {
-                    let lay = &self.module.module().layouts[lid as usize];
-                    if b.len() != lay.size as usize {
+                    if let Err(t) = self.validate_external_bytes(lid, b) {
                         self.stack_top = saved_stack_top;
-                        return Err(VmTrapError {
-                            trap: VmTrap::HostError(format!(
-                                "StateView 字节长度 {} 与布局尺寸 {} 不符",
-                                b.len(),
-                                lay.size
-                            )),
-                            backtrace: Vec::new(),
-                        });
+                        return Err(VmTrapError::new(t, Vec::new()));
                     }
+                    let align = (self.module.module().layouts[lid as usize].align as usize).max(1);
                     let off = self
-                        .alloc_temp_stack(b.len(), (lay.align as usize).max(1))
-                        .map_err(|t| VmTrapError {
-                            trap: t,
-                            backtrace: Vec::new(),
-                        })?;
+                        .alloc_temp_stack(b.len(), align)
+                        .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                     self.stack_mem[off..off + b.len()].copy_from_slice(b);
                     marshaled.push(encode_ptr(REGION_STACK, off));
                     slot_i += 1;
@@ -1010,24 +1308,14 @@ impl Vm {
                     slot_i += 2;
                 }
                 (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(HostVal::Bytes(b))) => {
-                    let lay = &self.module.module().layouts[lid as usize];
-                    if b.len() != lay.size as usize {
+                    if let Err(t) = self.validate_external_bytes(lid, b) {
                         self.stack_top = saved_stack_top;
-                        return Err(VmTrapError {
-                            trap: VmTrap::HostError(format!(
-                                "聚合实参长度 {} 与布局尺寸 {} 不符",
-                                b.len(),
-                                lay.size
-                            )),
-                            backtrace: Vec::new(),
-                        });
+                        return Err(VmTrapError::new(t, Vec::new()));
                     }
+                    let align = (self.module.module().layouts[lid as usize].align as usize).max(1);
                     let off = self
-                        .alloc_temp_stack(b.len(), (lay.align as usize).max(1))
-                        .map_err(|t| VmTrapError {
-                            trap: t,
-                            backtrace: Vec::new(),
-                        })?;
+                        .alloc_temp_stack(b.len(), align)
+                        .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                     self.stack_mem[off..off + b.len()].copy_from_slice(b);
                     marshaled.push(encode_ptr(REGION_STACK, off));
                     slot_i += 1;
@@ -1040,22 +1328,29 @@ impl Vm {
                         data,
                     }),
                 ) => {
-                    let el = &self.module.module().layouts[elid as usize];
-                    let exp_stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
-                        .unwrap_or(0);
+                    let (el_size, el_align, exp_stride) = {
+                        let el = &self.module.module().layouts[elid as usize];
+                        let al = (el.align as usize).max(1);
+                        let st = align_up_usize(el.size as usize, al).unwrap_or(0);
+                        (el.size as usize, al, st)
+                    };
                     if *elem_stride != exp_stride || data.len() != len.saturating_mul(exp_stride) {
                         self.stack_top = saved_stack_top;
-                        return Err(VmTrapError {
-                            trap: VmTrap::HostError("SliceBytes 步长或字节数不符".to_string()),
-                            backtrace: Vec::new(),
-                        });
+                        return Err(VmTrapError::new(
+                            VmTrap::HostError("SliceBytes stride/len mismatch".to_string()),
+                            Vec::new(),
+                        ));
+                    }
+                    for i in 0..*len {
+                        let eslice = &data[i * exp_stride..i * exp_stride + el_size];
+                        if let Err(t) = self.validate_external_bytes(elid, eslice) {
+                            self.stack_top = saved_stack_top;
+                            return Err(VmTrapError::new(t, Vec::new()));
+                        }
                     }
                     let off = self
-                        .alloc_temp_stack(data.len(), (el.align as usize).max(1))
-                        .map_err(|t| VmTrapError {
-                            trap: t,
-                            backtrace: Vec::new(),
-                        })?;
+                        .alloc_temp_stack(data.len(), el_align)
+                        .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                     self.stack_mem[off..off + data.len()].copy_from_slice(data);
                     marshaled.push(encode_slice(REGION_STACK, *len, off));
                     slot_i += 1;
@@ -1068,6 +1363,8 @@ impl Vm {
                             return Err(VmTrapError {
                                 trap: VmTrap::HostError(msg),
                                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                             });
                         }
                     }
@@ -1075,24 +1372,22 @@ impl Vm {
                 }
                 _ => {
                     self.stack_top = saved_stack_top;
-                    return Err(VmTrapError {
-                        trap: VmTrap::HostError(format!(
-                            "实参 #{arg_idx} 与形参类型 {rt:?} 不兼容"
-                        )),
-                        backtrace: Vec::new(),
-                    });
+                    return Err(VmTrapError::new(
+                        VmTrap::HostError(format!("arg #{arg_idx} incompatible with {rt:?}")),
+                        Vec::new(),
+                    ));
                 }
             }
         }
         if arg_idx != args.len() {
             self.stack_top = saved_stack_top;
-            return Err(VmTrapError {
-                trap: VmTrap::HostError(format!(
-                    "调用 F{fn_id} 传入过多参数（期望 {arg_idx}，实际 {}）",
+            return Err(VmTrapError::new(
+                VmTrap::HostError(format!(
+                    "F{fn_id}: too many args (expected {arg_idx}, found {})",
                     args.len()
                 )),
-                backtrace: Vec::new(),
-            });
+                Vec::new(),
+            ));
         }
 
         if self.config.fuel_limit.is_some() {
@@ -1110,6 +1405,8 @@ impl Vm {
                         .map_err(|t| VmTrapError {
                             trap: t,
                             backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                         })
                 }
             }
@@ -1145,7 +1442,7 @@ impl Vm {
             (RegTy::U32, HostVal::U32(v)) => Ok(*v as u64),
             (RegTy::U64, HostVal::U64(v)) => Ok(*v),
             (RegTy::Str, HostVal::Str(s)) => Ok(self.intern_dynamic_str(s)),
-            _ => Err(format!("标量实参类型不匹配（期望 {rt:?}，实际 {hv:?}）")),
+            _ => Err(format!("scalar arg type mismatch (expected {rt:?}, got {hv:?})")),
         }
     }
 
@@ -1197,8 +1494,10 @@ impl Vm {
             self.exec_fn_dispatch_stats(fn_id, init_args, check_fuel, host)
         } else if check_fuel {
             self.exec_fn_dispatch::<true>(fn_id, init_args, host)
+                .map_err(|e| *e)
         } else {
             self.exec_fn_dispatch::<false>(fn_id, init_args, host)
+                .map_err(|e| *e)
         }
     }
 
@@ -1213,6 +1512,8 @@ impl Vm {
             return Err(VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         }
         let f_idx = fn_id as usize;
@@ -1220,6 +1521,8 @@ impl Vm {
             return Err(VmTrapError {
                 trap: VmTrap::Unreachable,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         };
         let num_regs = fm.num_regs;
@@ -1231,6 +1534,8 @@ impl Vm {
             .ok_or_else(|| VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             })?;
         if new_reg_top > self.config.max_regs_total
             || saved_reg_top.saturating_add(256) > self.reg_stack.len()
@@ -1238,23 +1543,31 @@ impl Vm {
             return Err(VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         }
         let frame_base = if frame_bytes > 0 {
             let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             })?;
             let new_stack_top = aligned
                 .checked_add(frame_bytes)
                 .ok_or_else(|| VmTrapError {
                     trap: VmTrap::StackOverflow,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 })?;
             if new_stack_top > self.stack_mem.len() {
                 return Err(VmTrapError {
                     trap: VmTrap::StackOverflow,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 });
             }
             self.stack_mem[aligned..new_stack_top].fill(0);
@@ -1291,17 +1604,20 @@ impl Vm {
         res
     }
 
+    #[cold]
+    #[inline(never)]
+    fn trap_boxed(trap: VmTrap) -> Box<VmTrapError> {
+        Box::new(VmTrapError::new(trap, Vec::new()))
+    }
+
     fn exec_fn_dispatch<const CHECK_FUEL: bool>(
         &mut self,
         fn_id: u32,
         init_args: &[u64],
         host: &mut dyn HostHandler,
-    ) -> Result<RawRet, VmTrapError> {
+    ) -> Result<RawRet, Box<VmTrapError>> {
         if self.call_depth >= self.config.max_call_depth {
-            return Err(VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            });
+            return Err(Self::trap_boxed(VmTrap::StackOverflow));
         }
         let f_idx = fn_id as usize;
         let (num_regs, frame_bytes) = {
@@ -1310,10 +1626,7 @@ impl Vm {
                 .module()
                 .functions
                 .get(f_idx)
-                .ok_or_else(|| VmTrapError {
-                    trap: VmTrap::Unreachable,
-                    backtrace: Vec::new(),
-                })?;
+                .ok_or_else(|| Self::trap_boxed(VmTrap::Unreachable))?;
             (f.reg_types.len(), f.frame_mem_bytes as usize)
         };
 
@@ -1322,37 +1635,23 @@ impl Vm {
         let reg_alloc = num_regs.max(1);
         let new_reg_top = saved_reg_top
             .checked_add(reg_alloc)
-            .ok_or_else(|| VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            })?;
+            .ok_or_else(|| Self::trap_boxed(VmTrap::StackOverflow))?;
         // 保证快速路径拥有 256 槽安全窗口
         if new_reg_top > self.config.max_regs_total
             || saved_reg_top.saturating_add(256) > self.reg_stack.len()
         {
-            return Err(VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            });
+            return Err(Self::trap_boxed(VmTrap::StackOverflow));
         }
 
         // 栈内存按 16 字节对齐分配并在 frame_mem_bytes > 0 时强制全量清零防残留伪造（闭环 C-02）
         let frame_base = if frame_bytes > 0 {
-            let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            })?;
+            let aligned = align_up_usize(saved_stack_top, 16)
+                .ok_or_else(|| Self::trap_boxed(VmTrap::StackOverflow))?;
             let new_stack_top = aligned
                 .checked_add(frame_bytes)
-                .ok_or_else(|| VmTrapError {
-                    trap: VmTrap::StackOverflow,
-                    backtrace: Vec::new(),
-                })?;
+                .ok_or_else(|| Self::trap_boxed(VmTrap::StackOverflow))?;
             if new_stack_top > self.stack_mem.len() {
-                return Err(VmTrapError {
-                    trap: VmTrap::StackOverflow,
-                    backtrace: Vec::new(),
-                });
+                return Err(Self::trap_boxed(VmTrap::StackOverflow));
             }
             self.stack_mem[aligned..new_stack_top].fill(0);
             self.stack_top = new_stack_top;
@@ -1390,6 +1689,7 @@ impl Vm {
                 false,
                 host,
             )
+            .map_err(Box::new)
         };
 
         self.call_depth -= 1;
@@ -1404,28 +1704,36 @@ impl Vm {
         reg_base: usize,
         frame_base: usize,
         host: &mut dyn HostHandler,
-    ) -> Result<RawRet, VmTrapError> {
+    ) -> Result<RawRet, Box<VmTrapError>> {
         self.run_loop_fast_pinned::<CHECK_FUEL>(f_idx, reg_base, frame_base, host)
     }
 
     #[cold]
     #[inline(never)]
-    fn wrap_trap_at(&self, f_idx: usize, trap: VmTrap, pc: usize) -> VmTrapError {
+    fn wrap_trap_at(&self, f_idx: usize, trap: VmTrap, pc: usize) -> Box<VmTrapError> {
         let f = &self.module.module().functions[f_idx];
-        VmTrapError {
+        Box::new(VmTrapError::new(
             trap,
-            backtrace: vec![TrapFrame {
+            vec![TrapFrame {
                 fn_name: f.name.clone(),
                 file: f.file.clone(),
                 line: f.lookup_line(pc),
                 pc,
             }],
-        }
+        ))
     }
 
     #[cold]
     #[inline(never)]
-    fn append_frame_at(&self, f_idx: usize, mut err: VmTrapError, pc: usize) -> VmTrapError {
+    fn wrap_oob_at(&self, f_idx: usize, idx: u64, len: u64, pc: usize) -> Box<VmTrapError> {
+        let mut e = self.wrap_trap_at(f_idx, VmTrap::IndexOutOfBounds, pc);
+        e.index_oob = Some((idx, len));
+        e
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_frame_at(&self, f_idx: usize, mut err: Box<VmTrapError>, pc: usize) -> Box<VmTrapError> {
         let f = &self.module.module().functions[f_idx];
         err.backtrace.push(TrapFrame {
             fn_name: f.name.clone(),
@@ -1443,12 +1751,14 @@ impl Vm {
         f_idx: usize,
         since_safepoint: &mut u64,
         pc: usize,
-    ) -> Result<(), VmTrapError> {
+    ) -> Result<(), Box<VmTrapError>> {
         let cost = (*since_safepoint).max(1);
         *since_safepoint = 0;
         if self.fuel_remaining < cost {
             self.fuel_remaining = 0;
-            return Err(self.wrap_trap_at(f_idx, VmTrap::OutOfFuel, pc));
+            let mut e = self.wrap_trap_at(f_idx, VmTrap::OutOfFuel, pc);
+            e.fuel_limit = self.config.fuel_limit;
+            return Err(e);
         }
         self.fuel_remaining -= cost;
         Ok(())
@@ -1466,7 +1776,7 @@ impl Vm {
         op: u8,
         ins: u64,
         pc: usize,
-    ) -> Result<(), VmTrapError> {
+    ) -> Result<(), Box<VmTrapError>> {
         let num_regs = self.fast_fns[f_idx].num_regs;
         let mut ctx = FrameCtx {
             vm: self,
@@ -1475,7 +1785,7 @@ impl Vm {
             frame_base,
             host,
         };
-        ctx.exec_non_branch_op(op, ins, pc, num_regs)
+        ctx.exec_non_branch_op(op, ins, pc, num_regs).map_err(Box::new)
     }
 
     /// 极速安全分发循环（`<= 256` 寄存器函数）：
@@ -1487,7 +1797,7 @@ impl Vm {
         reg_base: usize,
         frame_base: usize,
         host: &mut dyn HostHandler,
-    ) -> Result<RawRet, VmTrapError> {
+    ) -> Result<RawRet, Box<VmTrapError>> {
         let mut pc: usize = 0;
         let mut since_safepoint: u64 = 0;
 
@@ -2475,7 +2785,7 @@ impl Vm {
                             return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
                         };
                         if idx >= len as u64 {
-                            return Err(self.wrap_trap_at(f_idx, VmTrap::IndexOutOfBounds, pc));
+                            return Err(self.wrap_oob_at(f_idx, idx, len as u64, pc));
                         }
                         let Some(elem_off) = (idx as usize)
                             .checked_mul(stride)
@@ -2490,7 +2800,7 @@ impl Vm {
                             return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
                         };
                         if idx >= cap {
-                            return Err(self.wrap_trap_at(f_idx, VmTrap::IndexOutOfBounds, pc));
+                            return Err(self.wrap_oob_at(f_idx, idx, cap, pc));
                         }
                         let Some(elem_off) = (idx as usize)
                             .checked_mul(stride)
@@ -2616,6 +2926,8 @@ impl Vm {
             return Err(VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         }
         let f_idx = callee_id as usize;
@@ -2623,6 +2935,8 @@ impl Vm {
             return Err(VmTrapError {
                 trap: VmTrap::Unreachable,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         };
         let num_regs = fm.num_regs;
@@ -2634,6 +2948,8 @@ impl Vm {
             .ok_or_else(|| VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             })?;
         if new_reg_top > self.config.max_regs_total
             || saved_reg_top.saturating_add(256) > self.reg_stack.len()
@@ -2641,23 +2957,31 @@ impl Vm {
             return Err(VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             });
         }
         let frame_base = if frame_bytes > 0 {
             let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
                 trap: VmTrap::StackOverflow,
                 backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
             })?;
             let new_stack_top = aligned
                 .checked_add(frame_bytes)
                 .ok_or_else(|| VmTrapError {
                     trap: VmTrap::StackOverflow,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 })?;
             if new_stack_top > self.stack_mem.len() {
                 return Err(VmTrapError {
                     trap: VmTrap::StackOverflow,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 });
             }
             self.stack_mem[aligned..new_stack_top].fill(0);
@@ -2672,11 +2996,15 @@ impl Vm {
                 .ok_or_else(|| VmTrapError {
                     trap: VmTrap::Unreachable,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 })?;
             if src_end > self.reg_stack.len() {
                 return Err(VmTrapError {
                     trap: VmTrap::Unreachable,
                     backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
                 });
             }
             self.reg_stack
@@ -2704,8 +3032,10 @@ impl Vm {
         let res = if !track_stats && num_regs <= 256 {
             if check_fuel {
                 self.exec_frame_fast::<true>(f_idx, saved_reg_top, frame_base, host)
+                    .map_err(|e| *e)
             } else {
                 self.exec_frame_fast::<false>(f_idx, saved_reg_top, frame_base, host)
+                    .map_err(|e| *e)
             }
         } else {
             self.exec_frame_wide(
@@ -2731,19 +3061,13 @@ impl Vm {
         caller_arg_abs_start: usize,
         pslots: usize,
         host: &mut dyn HostHandler,
-    ) -> Result<RawRet, VmTrapError> {
+    ) -> Result<RawRet, Box<VmTrapError>> {
         if self.call_depth >= self.config.max_call_depth {
-            return Err(VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            });
+            return Err(Self::trap_boxed(VmTrap::StackOverflow));
         }
         let f_idx = callee_id as usize;
         let Some(fm) = self.fast_fns.get(f_idx) else {
-            return Err(VmTrapError {
-                trap: VmTrap::Unreachable,
-                backtrace: Vec::new(),
-            });
+            return Err(Self::trap_boxed(VmTrap::Unreachable));
         };
         let num_regs = fm.num_regs;
         let frame_bytes = fm.frame_bytes;
@@ -2753,35 +3077,21 @@ impl Vm {
         let reg_alloc = num_regs.max(1);
         let new_reg_top = saved_reg_top
             .checked_add(reg_alloc)
-            .ok_or_else(|| VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            })?;
+            .ok_or_else(|| Self::trap_boxed(VmTrap::StackOverflow))?;
         if new_reg_top > self.config.max_regs_total
             || saved_reg_top.saturating_add(256) > self.reg_stack.len()
         {
-            return Err(VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            });
+            return Err(Self::trap_boxed(VmTrap::StackOverflow));
         }
 
         let frame_base = if frame_bytes > 0 {
-            let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
-                trap: VmTrap::StackOverflow,
-                backtrace: Vec::new(),
-            })?;
+            let aligned = align_up_usize(saved_stack_top, 16)
+                .ok_or_else(|| Self::trap_boxed(VmTrap::StackOverflow))?;
             let new_stack_top = aligned
                 .checked_add(frame_bytes)
-                .ok_or_else(|| VmTrapError {
-                    trap: VmTrap::StackOverflow,
-                    backtrace: Vec::new(),
-                })?;
+                .ok_or_else(|| Self::trap_boxed(VmTrap::StackOverflow))?;
             if new_stack_top > self.stack_mem.len() {
-                return Err(VmTrapError {
-                    trap: VmTrap::StackOverflow,
-                    backtrace: Vec::new(),
-                });
+                return Err(Self::trap_boxed(VmTrap::StackOverflow));
             }
             self.stack_mem[aligned..new_stack_top].fill(0);
             self.stack_top = new_stack_top;
@@ -2794,15 +3104,9 @@ impl Vm {
         if pslots > 0 {
             let src_end = caller_arg_abs_start
                 .checked_add(pslots)
-                .ok_or_else(|| VmTrapError {
-                    trap: VmTrap::Unreachable,
-                    backtrace: Vec::new(),
-                })?;
+                .ok_or_else(|| Self::trap_boxed(VmTrap::Unreachable))?;
             if src_end > self.reg_stack.len() {
-                return Err(VmTrapError {
-                    trap: VmTrap::Unreachable,
-                    backtrace: Vec::new(),
-                });
+                return Err(Self::trap_boxed(VmTrap::Unreachable));
             }
             self.reg_stack
                 .copy_within(caller_arg_abs_start..src_end, saved_reg_top);
@@ -2832,6 +3136,7 @@ impl Vm {
                 false,
                 host,
             )
+            .map_err(Box::new)
         };
 
         self.call_depth -= 1;
@@ -3403,15 +3708,21 @@ struct FrameCtx<'a> {
 impl FrameCtx<'_> {
     fn wrap_trap(&self, trap: VmTrap, pc: usize) -> VmTrapError {
         let f = &self.vm.module.module().functions[self.f_idx];
-        VmTrapError {
+        VmTrapError::new(
             trap,
-            backtrace: vec![TrapFrame {
+            vec![TrapFrame {
                 fn_name: f.name.clone(),
                 file: f.file.clone(),
                 line: f.lookup_line(pc),
                 pc,
             }],
-        }
+        )
+    }
+
+    fn wrap_oob(&self, idx: u64, len: u64, pc: usize) -> VmTrapError {
+        let mut e = self.wrap_trap(VmTrap::IndexOutOfBounds, pc);
+        e.index_oob = Some((idx, len));
+        e
     }
 
     fn append_frame(&self, mut err: VmTrapError, pc: usize) -> VmTrapError {
@@ -3674,46 +3985,61 @@ impl FrameCtx<'_> {
         *since_safepoint = 0;
         if self.vm.fuel_remaining < cost {
             self.vm.fuel_remaining = 0;
-            return Err(self.wrap_trap(VmTrap::OutOfFuel, pc));
+            let mut e = self.wrap_trap(VmTrap::OutOfFuel, pc);
+            e.fuel_limit = self.vm.config.fuel_limit;
+            return Err(e);
         }
         self.vm.fuel_remaining -= cost;
         Ok(())
     }
 
     #[inline(always)]
-    fn eval_elem_ptr(&self, at: RegTy, base_val: u64, idx: u64) -> Result<u64, VmTrap> {
+    fn eval_elem_ptr(
+        &self,
+        at: RegTy,
+        base_val: u64,
+        idx: u64,
+        pc: usize,
+    ) -> Result<u64, VmTrapError> {
         let m = self.vm.module.module();
         match at {
             RegTy::Slice(elid) => {
-                let (region, len, off) = decode_slice(base_val)?;
+                let (region, len, off) =
+                    decode_slice(base_val).map_err(|t| self.wrap_trap(t, pc))?;
                 if idx >= len as u64 {
-                    return Err(VmTrap::IndexOutOfBounds);
+                    return Err(self.wrap_oob(idx, len as u64, pc));
                 }
-                let el = m.layouts.get(elid as usize).ok_or(VmTrap::Unreachable)?;
+                let el = m
+                    .layouts
+                    .get(elid as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
                 let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
-                    .ok_or(VmTrap::Unreachable)?;
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
                 let elem_off = (idx as usize)
                     .checked_mul(stride)
                     .and_then(|d| off.checked_add(d))
-                    .ok_or(VmTrap::Unreachable)?;
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
                 Ok(encode_ptr(region, elem_off))
             }
             RegTy::MutPtr(lid) | RegTy::ConstPtr(lid) | RegTy::StateView(lid) => {
-                let (region, off) = decode_ptr(base_val)?;
-                let lay = m.layouts.get(lid as usize).ok_or(VmTrap::Unreachable)?;
+                let (region, off) = decode_ptr(base_val).map_err(|t| self.wrap_trap(t, pc))?;
+                let lay = m
+                    .layouts
+                    .get(lid as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
                 let LayoutKind::Array { cap, stride, .. } = lay.kind else {
-                    return Err(VmTrap::Unreachable);
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
                 };
                 if idx >= cap as u64 {
-                    return Err(VmTrap::IndexOutOfBounds);
+                    return Err(self.wrap_oob(idx, cap as u64, pc));
                 }
                 let elem_off = (idx as usize)
                     .checked_mul(stride as usize)
                     .and_then(|d| off.checked_add(d))
-                    .ok_or(VmTrap::Unreachable)?;
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
                 Ok(encode_ptr(region, elem_off))
             }
-            _ => Err(VmTrap::Unreachable),
+            _ => Err(self.wrap_trap(VmTrap::Unreachable, pc)),
         }
     }
 
@@ -4577,9 +4903,7 @@ impl FrameCtx<'_> {
                 let idx = self.get_reg_wide(b, num_regs, pc)?;
                 let base_val = self.get_reg_wide(a, num_regs, pc)?;
                 let at = self.vm.module.module().functions[self.f_idx].reg_types[a as usize];
-                let ptr_bits = self
-                    .eval_elem_ptr(at, base_val, idx)
-                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let ptr_bits = self.eval_elem_ptr(at, base_val, idx, pc)?;
                 self.set_reg_wide(dst, ptr_bits, num_regs, pc)
             }
             Opcode::SliceLen => {
@@ -4695,7 +5019,7 @@ impl FrameCtx<'_> {
                     .read_ringbuf_header(a, region, off)
                     .map_err(|t| self.wrap_trap(t, pc))?;
                 if idx >= len as u64 {
-                    return Err(self.wrap_trap(VmTrap::IndexOutOfBounds, pc));
+                    return Err(self.wrap_oob(idx, len as u64, pc));
                 }
                 let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
                     .ptr_layout()
@@ -5437,21 +5761,14 @@ impl FrameCtx<'_> {
             let HostVal::Bytes(buf) = host_res else {
                 return Err(self.wrap_trap(
                     VmTrap::HostError(format!(
-                        "效应方法 '{eff_id_str}.{method_name}' 要求返回 HostVal::Bytes"
+                        "{eff_id_str}.{method_name}: expected HostVal::Bytes"
                     )),
                     pc,
                 ));
             };
-            let exp_sz = self.vm.module.module().layouts[sret_lid as usize].size as usize;
-            if buf.len() != exp_sz {
-                return Err(self.wrap_trap(
-                    VmTrap::HostError(format!(
-                        "效应方法 '{eff_id_str}.{method_name}' 返回字节长 {} 与 sret 尺寸 {exp_sz} 不符",
-                        buf.len()
-                    )),
-                    pc,
-                ));
-            }
+            self.vm
+                .validate_external_bytes(sret_lid, &buf)
+                .map_err(|t| self.wrap_trap(t, pc))?;
             let (dr, doff) = decode_ptr(sret_ptr).map_err(|t| self.wrap_trap(t, pc))?;
             self.vm
                 .mem_write_copy(dr, doff, &buf)

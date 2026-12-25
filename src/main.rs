@@ -92,8 +92,13 @@ fn main() {
         return;
     }
 
-    // 预编译 `.jbc` 零冗余冷启动快路径（成功退出时跳过多语言词典构建与冷态区预分配）
-    if cmd == "run" && args.len() == 2 && !args[1].starts_with('-') && args[1].ends_with(".jbc") {
+    // 预编译 `.jbc` 零冗余冷启动快路径（与默认 run 保持完全一致的栈与寄存器配额，仅免冷态区预分配与词典解析）
+    if cmd == "run"
+        && args.len() == 2
+        && !args[1].starts_with('-')
+        && args[1].ends_with(".jbc")
+        && !Path::new(&args[1]).is_dir()
+    {
         let file = &args[1];
         let bytes = match fs::read(file) {
             Ok(b) => b,
@@ -103,9 +108,7 @@ fn main() {
             }
         };
         let vm_cfg = VmConfig {
-            max_stack_bytes: 2 * 1024 * 1024,
             max_cold_bytes: 0,
-            max_regs_total: 64 * 1024,
             ..VmConfig::default()
         };
         let mut host = StdConsoleHost;
@@ -137,46 +140,47 @@ fn main() {
     let mut frozen = false;
     let mut duplicates = false;
 
+    let missing_opt = |opt: &str, loc: Locale| -> ! {
+        let cat = MessageCatalog::builtin(loc);
+        eprintln!("{}", cat.render("ui.err_missing_opt_value", &[("opt", opt)]));
+        process::exit(2);
+    };
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--format" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for --format");
-                    process::exit(2);
+                    missing_opt("--format", locale);
                 }
                 format = args[i].clone();
             }
             "--backend" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for --backend");
-                    process::exit(2);
+                    missing_opt("--backend", locale);
                 }
                 backend_raw = Some(args[i].clone());
             }
             "--emit" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for --emit");
-                    process::exit(2);
+                    missing_opt("--emit", locale);
                 }
                 emit_raw = Some(args[i].clone());
             }
             "--fuel" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for --fuel");
-                    process::exit(2);
+                    missing_opt("--fuel", locale);
                 }
                 fuel_raw = Some(args[i].clone());
             }
             "--lang" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for --lang");
-                    process::exit(2);
+                    missing_opt("--lang", locale);
                 }
                 match Locale::parse(&args[i]) {
                     Some(l) => locale = l,
@@ -189,24 +193,21 @@ fn main() {
             "--locale-file" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for --locale-file");
-                    process::exit(2);
+                    missing_opt("--locale-file", locale);
                 }
                 locale_file = Some(args[i].clone());
             }
             "-o" | "--out" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for -o");
-                    process::exit(2);
+                    missing_opt("-o", locale);
                 }
                 output = Some(args[i].clone());
             }
             "-p" | "--package" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("missing value for -p/--package");
-                    process::exit(2);
+                    missing_opt("-p", locale);
                 }
                 target_package = Some(args[i].clone());
             }

@@ -56,6 +56,61 @@ fn t5_02_run_cold_hot_desk_default_vm() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("cold_hot_desk v0.2.0 approved"), "stdout: {stdout}");
+
+    // 显式通过 -p desk_app 运行（覆盖 T5-02 工作区成员选择路径）
+    let out_p = Command::new(jian_bin())
+        .args(["run", "-p", "desk_app"])
+        .arg(&dir)
+        .output()
+        .expect("run -p desk_app");
+    assert!(
+        out_p.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_p.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_p.stdout).contains("cold_hot_desk v0.2.0 approved"));
+
+    // 虚拟工作区成员通过 -p 指定运行
+    let ws = fresh_dir("t5_02_ws");
+    fs::write(
+        ws.join("Jian.toml"),
+        "[workspace]\nmembers = [\"lib_a\", \"desk_app\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("lib_a/src")).unwrap();
+    fs::write(
+        ws.join("lib_a/Jian.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a/src/lib.jian"),
+        "pub fn val() -> I64 uses [] { return 77; }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("desk_app/src")).unwrap();
+    fs::write(
+        ws.join("desk_app/Jian.toml"),
+        "[package]\nname = \"desk_app\"\nversion = \"0.1.0\"\nkind = \"app\"\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("desk_app/src/main.jian"),
+        "import lib_a::val;\nfn main() -> I64 uses [Console] {\n    if val() == 77 { let _: I64 = Console.println(\"ws_desk_ok\"); }\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let ws_out = Command::new(jian_bin())
+        .args(["run", "-p", "desk_app"])
+        .arg(&ws)
+        .output()
+        .expect("run virtual workspace -p desk_app");
+    assert!(
+        ws_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ws_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ws_out.stdout).contains("ws_desk_ok"));
+    let _ = fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -294,6 +349,69 @@ fn t5_09_cli_edge_cases_and_localized_option_errors() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(expected_sub), "args={args:?}, stderr={err}");
         assert!(!err.contains("<missing-i18n-key"), "stderr={err}");
+    }
+
+    // 5. M-01 回归：以 .jbc 结尾的目录在 2 参快速路径与带 --lang 常规路径下均干净拒绝
+    let fake_jbc_dir = dir.join("dir_named.jbc");
+    fs::create_dir_all(&fake_jbc_dir).unwrap();
+    let dir_run_fast = Command::new(jian_bin())
+        .arg("run")
+        .arg(&fake_jbc_dir)
+        .output()
+        .unwrap();
+    assert!(!dir_run_fast.status.success());
+    let dir_run = Command::new(jian_bin())
+        .args(["run", "--lang", "en"])
+        .arg(&fake_jbc_dir)
+        .output()
+        .unwrap();
+    assert!(!dir_run.status.success());
+
+    // 6. M-01 回归：大栈需求 .jbc 在裸快速路径 `jian run foo.jbc` 下享完整默认 4 MiB 栈限（不早崩）
+    let big_stack_src = dir.join("big_stack.jian");
+    fs::write(
+        &big_stack_src,
+        "fn use_big() -> I64 uses [] {\n    let a: Array<I64, 10000> = [1; 10000];\n    return a[9999];\n}\nfn main() -> I64 uses [] { return use_big() - 1; }\n",
+    )
+    .unwrap();
+    let big_stack_jbc = dir.join("big_stack.jbc");
+    let comp_big = Command::new(jian_bin())
+        .args(["compile", "--emit", "jbc", "-o"])
+        .arg(&big_stack_jbc)
+        .arg(&big_stack_src)
+        .output()
+        .unwrap();
+    assert!(
+        comp_big.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&comp_big.stderr)
+    );
+    let run_big_fast = Command::new(jian_bin())
+        .arg("run")
+        .arg(&big_stack_jbc)
+        .output()
+        .unwrap();
+    assert!(
+        run_big_fast.status.success(),
+        "fast path .jbc failed on >64KiB stack: stderr={}",
+        String::from_utf8_lossy(&run_big_fast.stderr)
+    );
+
+    // 7. M-04 回归：缺失选项参数走双语配置表，且 --lang en 零中文泄露
+    for args in [
+        vec!["run", "--lang", "en", "--backend"],
+        vec!["run", "--lang", "en", "--fuel"],
+        vec!["compile", "--lang", "en", "-o"],
+        vec!["verify", "--lang", "en", "--format"],
+    ] {
+        let out = Command::new(jian_bin()).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("<missing-i18n-key"), "stderr={err}");
+        assert!(
+            !err.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "en stderr leaked CJK: {err}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);

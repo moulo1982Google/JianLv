@@ -16,6 +16,7 @@ ui.vm_trap_frame =   at function `{func}` ({file}:{line})
 ui.err_invalid_backend = unsupported `--backend` value '{val}' (expected: vm | rust)
 ui.err_invalid_emit = unsupported `--emit` value '{val}' (expected: rust | jbc)
 ui.err_invalid_fuel = invalid `--fuel` budget '{val}' (expected positive u64 integer)
+ui.err_missing_opt_value = missing value for option '{opt}'
 ui.err_jbc_output_required = emitting binary `.jbc` requires `-o <out.jbc>` (refusing to dump raw binary to stdout)
 ui.usage = Jian (简律) v0.2.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian compile [--emit rust|jbc] [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml> [-o <out.rs|.jbc>]\n  jian run [--backend vm|rust] [--fuel <budget>] [--format text|json] [--lang zh|en] [--locale-file <catalog>] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml|file.jbc>\n  jian verify [--format json|text] [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian disasm [--lang zh|en] [--locale-file <catalog>] <file.jbc>\n  jian lock [--offline] [project_dir|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [project_dir|Jian.toml]\n  jian audit [--offline] [--frozen] [project_dir|Jian.toml]\n  jian vendor [--offline] [--frozen] [project_dir|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
 

@@ -1090,7 +1090,7 @@ fn write_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 fn write_section(payload: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), String> {
-    let len = u32::try_from(body.len()).map_err(|_| "段字节数超出 u32".to_string())?;
+    let len = u32::try_from(body.len()).map_err(|_| "section length exceeds u32".to_string())?;
     payload.push(tag);
     write_u32(payload, len);
     payload.extend_from_slice(body);
@@ -1207,11 +1207,11 @@ impl<'a> Reader<'a> {
         let end = self
             .pos
             .checked_add(n)
-            .ok_or_else(|| self.err_trunc("偏移溢出"))?;
+            .ok_or_else(|| self.err_trunc("offset overflow"))?;
         let slice = self
             .bytes
             .get(self.pos..end)
-            .ok_or_else(|| self.err_trunc(format!("需要 {n} 字节但仅剩 {} 字节", self.remaining())))?;
+            .ok_or_else(|| self.err_trunc(format!("need {n} bytes, remaining {}", self.remaining())))?;
         self.pos = end;
         Ok(slice)
     }
@@ -1228,7 +1228,7 @@ impl<'a> Reader<'a> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            v => Err(self.err_trunc(format!("布尔字段 '{field}' 值为 {v}（仅允许 0/1）"))),
+            v => Err(self.err_trunc(format!("bool field '{field}' = {v} (expected 0/1)"))),
         }
     }
 
@@ -1266,7 +1266,7 @@ impl<'a> Reader<'a> {
     fn read_section_slice(&mut self, expected_tag: u8) -> Result<&'a [u8], Box<Diagnostic>> {
         let tag = self.read_u8()?;
         if tag != expected_tag {
-            return Err(self.err_trunc(format!("期望段标签 {expected_tag}，实际 {tag}")));
+            return Err(self.err_trunc(format!("expected section tag {expected_tag}, got {tag}")));
         }
         let len = self.read_u32()? as usize;
         self.read_bytes(len)
@@ -1275,7 +1275,7 @@ impl<'a> Reader<'a> {
     fn ensure_eof(&self, sec_name: &str) -> Result<(), Box<Diagnostic>> {
         if self.remaining() != 0 {
             return Err(self.err_trunc(format!(
-                "段 {sec_name} 末尾存在 {} 字节未消费冗余数据",
+                "section {sec_name} has {} trailing unconsumed bytes",
                 self.remaining()
             )));
         }
@@ -1293,7 +1293,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                 file,
                 Span::new(1, 1, 1),
             )
-            .with_arg("detail", format!("文件仅 {} 字节，不足 120 字节头", bytes.len())),
+            .with_arg("detail", format!("file size {} < 120-byte header", bytes.len())),
         ));
     }
     if bytes[..4] != JBC_MAGIC {
@@ -1312,7 +1312,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                 file,
                 Span::new(1, 1, 1),
             )
-            .with_arg("detail", format!("文件仅 {} 字节，不足 120 字节头", bytes.len())),
+            .with_arg("detail", format!("file size {} < 120-byte header", bytes.len())),
         ));
     }
 
@@ -1334,7 +1334,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     }
     let flags = hdr.read_u32()?;
     if (flags & !jbc_flags::ALL_KNOWN) != 0 {
-        return Err(hdr.err_trunc(format!("文件头包含非零保留标志位 0x{flags:08x}")));
+        return Err(hdr.err_trunc(format!("header has non-zero reserved flags 0x{flags:08x}")));
     }
     let entry_fn_id = hdr.read_u32()?;
     let cold_schema_hash = hdr.read_hash32()?;
@@ -1345,7 +1345,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let actual_payload = &bytes[JBC_HEADER_LEN..];
     if (actual_payload.len() as u64) != payload_len {
         return Err(hdr.err_trunc(format!(
-            "声明 payload_len={payload_len} 与实际 {} 字节不符",
+            "declared payload_len={payload_len} != actual {} bytes",
             actual_payload.len()
         )));
     }
@@ -1364,7 +1364,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let s1_bytes = pr.read_section_slice(SEC_STRINGS)?;
     if s1_bytes.len() > jbc_limits::MAX_STRING_POOL_BYTES {
         return Err(pr.err_limit(format!(
-            "StringPool 字节数 {} 超出上限 {}",
+            "StringPool bytes {} exceeds limit {}",
             s1_bytes.len(),
             jbc_limits::MAX_STRING_POOL_BYTES
         )));
@@ -1379,11 +1379,11 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                 file,
                 Span::new(1, 1, 1),
             )
-            .with_arg("detail", "StringPool 不可为空（首项必须为 \"\"）"),
+            .with_arg("detail", "StringPool must not be empty (index 0 must be \"\")"),
         ));
     }
     if str_count > jbc_limits::MAX_CONST_COUNT * 4 {
-        return Err(r1.err_limit(format!("StringPool 条目数 {str_count} 超出安全上限")));
+        return Err(r1.err_limit(format!("StringPool count {str_count} exceeds limit")));
     }
     let mut string_pool = Vec::with_capacity(str_count.min(1024));
     let mut total_str_bytes = 0usize;
@@ -1391,10 +1391,10 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let blen = r1.read_u32()? as usize;
         total_str_bytes = total_str_bytes
             .checked_add(blen)
-            .ok_or_else(|| r1.err_limit("StringPool 累计字节溢出"))?;
+            .ok_or_else(|| r1.err_limit("StringPool total bytes overflow"))?;
         if total_str_bytes > jbc_limits::MAX_STRING_POOL_BYTES {
             return Err(r1.err_limit(format!(
-                "StringPool 累计字节数超出上限 {}",
+                "StringPool total bytes exceeds limit {}",
                 jbc_limits::MAX_STRING_POOL_BYTES
             )));
         }
@@ -1407,7 +1407,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                     file,
                     Span::new(1, 1, 1),
                 )
-                .with_arg("detail", format!("字符串池索引 {idx} 含非法 UTF-8")),
+                .with_arg("detail", format!("StringPool[{idx}] invalid UTF-8")),
             )
         })?;
         string_pool.push(s.to_string());
@@ -1421,7 +1421,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                 file,
                 Span::new(1, 1, 1),
             )
-            .with_arg("detail", "StringPool[0] 必须为空串 \"\""),
+            .with_arg("detail", "StringPool[0] must be \"\""),
         ));
     }
 
@@ -1436,7 +1436,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                 )
                 .with_arg("func", "<module>")
                 .with_arg("pc", "0")
-                .with_arg("detail", format!("字符串池索引 {id} 越界")),
+                .with_arg("detail", format!("StringPool index {id} out of bounds")),
             )
         })
     };
@@ -1446,7 +1446,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let mut r2 = Reader::new(file, s2_bytes);
     let c64_count = r2.read_u32()? as usize;
     if c64_count > jbc_limits::MAX_CONST_COUNT {
-        return Err(r2.err_limit(format!("const64 数量 {c64_count} 超限")));
+        return Err(r2.err_limit(format!("const64 count {c64_count} exceeds limit")));
     }
     let mut const64 = Vec::with_capacity(c64_count.min(1024));
     for _ in 0..c64_count {
@@ -1454,7 +1454,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     }
     let c128_count = r2.read_u32()? as usize;
     if c128_count > jbc_limits::MAX_CONST_COUNT {
-        return Err(r2.err_limit(format!("const128 数量 {c128_count} 超限")));
+        return Err(r2.err_limit(format!("const128 count {c128_count} exceeds limit")));
     }
     let mut const128 = Vec::with_capacity(c128_count.min(256));
     for _ in 0..c128_count {
@@ -1462,7 +1462,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     }
     let jt_count = r2.read_u32()? as usize;
     if jt_count > jbc_limits::MAX_JUMP_TABLES {
-        return Err(r2.err_limit(format!("jump_tables 数量 {jt_count} 超限")));
+        return Err(r2.err_limit(format!("jump_tables count {jt_count} exceeds limit")));
     }
     let mut jump_tables = Vec::with_capacity(jt_count.min(256));
     let mut total_jt_entries = 0usize;
@@ -1470,9 +1470,9 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let len = r2.read_u32()? as usize;
         total_jt_entries = total_jt_entries
             .checked_add(len)
-            .ok_or_else(|| r2.err_limit("跳转表总项数溢出"))?;
+            .ok_or_else(|| r2.err_limit("jump_tables total entries overflow"))?;
         if total_jt_entries > jbc_limits::MAX_JUMP_TABLE_ENTRIES {
-            return Err(r2.err_limit("跳转表总项数超限"));
+            return Err(r2.err_limit("jump_tables total entries exceeds limit"));
         }
         let mut tbl = Vec::with_capacity(len.min(256));
         for _ in 0..len {
@@ -1487,7 +1487,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let mut r3 = Reader::new(file, s3_bytes);
     let layout_count = r3.read_u32()? as usize;
     if layout_count > jbc_limits::MAX_LAYOUT_COUNT {
-        return Err(r3.err_limit(format!("LayoutTable 数量 {layout_count} 超限")));
+        return Err(r3.err_limit(format!("LayoutTable count {layout_count} exceeds limit")));
     }
     let mut layouts = Vec::with_capacity(layout_count.min(256));
     for _ in 0..layout_count {
@@ -1509,7 +1509,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                             file,
                             Span::new(1, 1, 1),
                         )
-                        .with_arg("detail", format!("非法整数位宽编码 {wc}")),
+                        .with_arg("detail", format!("invalid integer width code {wc}")),
                     )
                 })?;
                 LayoutKind::Int(w)
@@ -1591,7 +1591,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                         file,
                         Span::new(1, 1, 1),
                     )
-                    .with_arg("detail", format!("未知布局类型标签 {other}")),
+                    .with_arg("detail", format!("unknown LayoutKind tag {other}")),
                 ));
             }
         };
@@ -1610,7 +1610,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let mut r4 = Reader::new(file, s4_bytes);
     let cs_count = r4.read_u32()? as usize;
     if cs_count > jbc_limits::MAX_COLD_SCHEMA_COUNT {
-        return Err(r4.err_limit(format!("ColdSchemaTable 数量 {cs_count} 超限")));
+        return Err(r4.err_limit(format!("ColdSchemaTable count {cs_count} exceeds limit")));
     }
     let mut cold_schemas = Vec::with_capacity(cs_count.min(128));
     for _ in 0..cs_count {
@@ -1624,7 +1624,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                     file,
                     Span::new(1, 1, 1),
                 )
-                .with_arg("detail", format!("非法冷态角色编码 {role_raw}")),
+                .with_arg("detail", format!("invalid ColdRole code {role_raw}")),
             )
         })?;
         let layout_id = r4.read_u32()?;
@@ -1647,7 +1647,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let mut r5 = Reader::new(file, s5_bytes);
     let eff_count = r5.read_u32()? as usize;
     if eff_count > jbc_limits::MAX_EFFECT_COUNT {
-        return Err(r5.err_limit(format!("EffectTable 数量 {eff_count} 超限")));
+        return Err(r5.err_limit(format!("EffectTable count {eff_count} exceeds limit")));
     }
     let mut effects = Vec::with_capacity(eff_count.min(64));
     for _ in 0..eff_count {
@@ -1655,7 +1655,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let is_forbidden_hotfix = r5.read_bool_u8("is_forbidden_hotfix")?;
         let m_count = r5.read_u32()? as usize;
         if m_count > MAX_FIELDS_PER_RECORD {
-            return Err(r5.err_limit(format!("效应方法数 {m_count} 超限")));
+            return Err(r5.err_limit(format!("effect method count {m_count} exceeds limit")));
         }
         let mut methods = Vec::with_capacity(m_count.min(32));
         for _ in 0..m_count {
@@ -1664,7 +1664,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
             let sret_layout_id = r5.read_u32()?;
             let p_count = r5.read_u32()? as usize;
             if p_count > 1024 {
-                return Err(r5.err_limit(format!("效应方法参数数 {p_count} 超限")));
+                return Err(r5.err_limit(format!("effect method param count {p_count} exceeds limit")));
             }
             let mut param_reg_tys = Vec::with_capacity(p_count);
             for _ in 0..p_count {
@@ -1687,7 +1687,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     }
     let site_count = r5.read_u32()? as usize;
     if site_count > jbc_limits::MAX_EFFECT_CALL_SITES {
-        return Err(r5.err_limit(format!("EffectCallSite 数量 {site_count} 超限")));
+        return Err(r5.err_limit(format!("EffectCallSite count {site_count} exceeds limit")));
     }
     let mut effect_call_sites = Vec::with_capacity(site_count.min(128));
     for _ in 0..site_count {
@@ -1703,7 +1703,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let mut r6 = Reader::new(file, s6_bytes);
     let fn_count = r6.read_u32()? as usize;
     if fn_count > jbc_limits::MAX_FN_COUNT {
-        return Err(r6.err_limit(format!("FunctionTable 数量 {fn_count} 超限")));
+        return Err(r6.err_limit(format!("FunctionTable count {fn_count} exceeds limit")));
     }
     let mut functions = Vec::with_capacity(fn_count.min(256));
     for _ in 0..fn_count {
@@ -1722,7 +1722,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
                         file,
                         Span::new(1, 1, 1),
                     )
-                    .with_arg("detail", format!("函数 '{name}' 非法 module_kind={mk_raw}")),
+                    .with_arg("detail", format!("fn '{name}' invalid module_kind={mk_raw}")),
                 ));
             }
         };
@@ -1734,13 +1734,13 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let frame_mem_bytes = r6.read_u32()?;
         if (frame_mem_bytes as usize) > jbc_limits::MAX_FRAME_MEM_BYTES {
             return Err(r6.err_limit(format!(
-                "函数 '{name}' 栈帧字节 {frame_mem_bytes} 超出上限 {}",
+                "fn '{name}' frame_mem_bytes={frame_mem_bytes} exceeds limit {}",
                 jbc_limits::MAX_FRAME_MEM_BYTES
             )));
         }
         let slot_count = r6.read_u32()? as usize;
         if slot_count > jbc_limits::MAX_FRAME_SLOTS_PER_FN {
-            return Err(r6.err_limit(format!("函数 '{name}' frame_slots 数量 {slot_count} 超限")));
+            return Err(r6.err_limit(format!("fn '{name}' frame_slots count {slot_count} exceeds limit")));
         }
         let mut frame_slots = Vec::with_capacity(slot_count.min(128));
         for _ in 0..slot_count {
@@ -1752,7 +1752,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let reg_count = r6.read_u32()? as usize;
         if reg_count > jbc_limits::MAX_REGS_PER_FN {
             return Err(r6.err_limit(format!(
-                "函数 '{name}' 寄存器数 {reg_count} 超出上限 {}",
+                "fn '{name}' reg_count={reg_count} exceeds limit {}",
                 jbc_limits::MAX_REGS_PER_FN
             )));
         }
@@ -1762,7 +1762,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         }
         let req_eff_count = r6.read_u32()? as usize;
         if req_eff_count > jbc_limits::MAX_EFFECT_COUNT {
-            return Err(r6.err_limit(format!("函数 '{name}' required_effects 数量超限")));
+            return Err(r6.err_limit(format!("fn '{name}' required_effects count exceeds limit")));
         }
         let mut required_effects = Vec::with_capacity(req_eff_count.min(32));
         for _ in 0..req_eff_count {
@@ -1770,7 +1770,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         }
         let reads_count = r6.read_u32()? as usize;
         if reads_count > jbc_limits::MAX_COLD_SCHEMA_COUNT {
-            return Err(r6.err_limit(format!("函数 '{name}' reads_states 数量超限")));
+            return Err(r6.err_limit(format!("fn '{name}' reads_states count exceeds limit")));
         }
         let mut reads_states = Vec::with_capacity(reads_count.min(32));
         for _ in 0..reads_count {
@@ -1779,7 +1779,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let code_len = r6.read_u32()? as usize;
         if code_len > jbc_limits::MAX_CODE_LEN_PER_FN {
             return Err(r6.err_limit(format!(
-                "函数 '{name}' 指令数 {code_len} 超出上限 {}",
+                "fn '{name}' code_len={code_len} exceeds limit {}",
                 jbc_limits::MAX_CODE_LEN_PER_FN
             )));
         }
@@ -1789,7 +1789,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         }
         let line_count = r6.read_u32()? as usize;
         if line_count > jbc_limits::MAX_CODE_LEN_PER_FN {
-            return Err(r6.err_limit(format!("函数 '{name}' 行号表超限")));
+            return Err(r6.err_limit(format!("fn '{name}' line_table exceeds limit")));
         }
         let mut line_table = Vec::with_capacity(line_count.min(256));
         for _ in 0..line_count {
@@ -1841,7 +1841,7 @@ fn decode_fields(
 ) -> Result<Vec<FieldDesc>, Box<Diagnostic>> {
     let count = r.read_u32()? as usize;
     if count > MAX_FIELDS_PER_RECORD {
-        return Err(r.err_limit(format!("字段数量 {count} 超出上限 {MAX_FIELDS_PER_RECORD}")));
+        return Err(r.err_limit(format!("field count {count} exceeds limit {MAX_FIELDS_PER_RECORD}")));
     }
     let mut fields = Vec::with_capacity(count.min(64));
     for _ in 0..count {
@@ -1872,7 +1872,7 @@ fn decode_variants(
 ) -> Result<Vec<VariantDesc>, Box<Diagnostic>> {
     let count = r.read_u32()? as usize;
     if count > MAX_ENUM_VARIANTS {
-        return Err(r.err_limit(format!("变体数量 {count} 超出上限 {MAX_ENUM_VARIANTS}")));
+        return Err(r.err_limit(format!("variant count {count} exceeds limit {MAX_ENUM_VARIANTS}")));
     }
     let mut variants = Vec::with_capacity(count.min(64));
     for _ in 0..count {
@@ -1911,7 +1911,7 @@ fn decode_reg_ty(r: &mut Reader<'_>) -> Result<RegTy, Box<Diagnostic>> {
         15 => Ok(RegTy::StateView(r.read_u32()?)),
         16 => Ok(RegTy::Slice(r.read_u32()?)),
         17 => Ok(RegTy::OptSlice(r.read_u32()?)),
-        other => Err(r.err_trunc(format!("非法 RegTy 标签 {other}"))),
+        other => Err(r.err_trunc(format!("invalid RegTy tag {other}"))),
     }
 }
 

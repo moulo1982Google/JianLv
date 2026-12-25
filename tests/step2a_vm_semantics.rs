@@ -1161,3 +1161,435 @@ fn main() -> I64 uses [] { return f(10); }
 "#;
     assert_eq!(run_trap(bad_ens).trap, VmTrap::EnsuresViolation);
 }
+
+#[test]
+fn t3_30_m02_strict_console_effect_identity_and_signature() {
+    use jian::ast::ModuleKind;
+    use jian::jbc::{
+        enc_call, enc_ri, enc_rrr, jbc_flags, EffectCallSite, EffectDesc, EffectMethodDesc,
+        JbcFunc, JbcModule, Opcode, RegTy, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
+    };
+    use jian::jbc_verify::verify_module;
+    use jian::layout::{compute_cold_table_hash, layout_flags, LayoutKind, TypeLayout};
+    use jian::types::IntWidth;
+    use jian::validate_jbc_runnable_main;
+    use jian::vm::StdConsoleHost;
+
+    let make_mod = |eff_id: &str, method: EffectMethodDesc| {
+        let layouts = vec![
+            TypeLayout {
+                canonical_name: "I64".to_string(),
+                kind: LayoutKind::Int(IntWidth::I64),
+                size: 8,
+                align: 8,
+                flags: layout_flags::POD_BITWISE_EQ,
+            },
+            TypeLayout {
+                canonical_name: "Str".to_string(),
+                kind: LayoutKind::Str,
+                size: 8,
+                align: 8,
+                flags: layout_flags::CONTAINS_STR,
+            },
+        ];
+        let is_str_arg = method.param_reg_tys == [RegTy::Str];
+        let (reg_types, code) = if is_str_arg {
+            (
+                vec![RegTy::I64, RegTy::Str],
+                vec![
+                    enc_ri(Opcode::ConstStr, 0, 1, 1),
+                    enc_call(Opcode::EffectCall, 0, 1, 0),
+                    enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+                ],
+            )
+        } else {
+            (
+                vec![RegTy::I64, RegTy::I64],
+                vec![
+                    enc_ri(Opcode::ConstI32Sign, 0, 1, 9),
+                    enc_call(Opcode::EffectCall, 0, 1, 0),
+                    enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+                ],
+            )
+        };
+        JbcModule {
+            format_major: JBC_FORMAT_MAJOR,
+            format_minor: JBC_FORMAT_MINOR,
+            flags: jbc_flags::HAS_MAIN,
+            entry_fn_id: 0,
+            cold_schema_hash: compute_cold_table_hash(&[]),
+            export_abi_hash: [0u8; 32],
+            string_pool: vec![String::new(), "hi".to_string()],
+            const64: Vec::new(),
+            const128: Vec::new(),
+            jump_tables: Vec::new(),
+            layouts,
+            cold_schemas: Vec::new(),
+            effects: vec![EffectDesc {
+                canonical_id: eff_id.to_string(),
+                is_forbidden_hotfix: false,
+                methods: vec![method],
+            }],
+            effect_call_sites: vec![EffectCallSite {
+                eff_id: 0,
+                method_idx: 0,
+            }],
+            functions: vec![JbcFunc {
+                name: "main".to_string(),
+                file: "m.jian".to_string(),
+                module_kind: ModuleKind::Normal,
+                fn_flags: 0,
+                param_reg_slots: 0,
+                has_sret: false,
+                ret_reg_ty: RegTy::I64,
+                sret_layout_id: 0,
+                frame_mem_bytes: 0,
+                frame_slots: Vec::new(),
+                reg_types,
+                required_effects: vec![0],
+                reads_states: Vec::new(),
+                code,
+                line_table: Vec::new(),
+            }],
+        }
+    };
+
+    // 1. 同名后缀 dep@0.1::Console 必须被 validate_jbc_runnable_main 与 StdConsoleHost 双重拒绝
+    let dep_console = make_mod(
+        "dep@0.1::Console",
+        EffectMethodDesc {
+            name: "println".to_string(),
+            param_reg_tys: vec![RegTy::Str],
+            has_sret: false,
+            sret_layout_id: 0,
+            ret_reg_ty: RegTy::I64,
+        },
+    );
+    let verified_dep = verify_module("dep_console.jbc", dep_console).unwrap();
+    let diags = validate_jbc_runnable_main("dep_console.jbc", &verified_dep, true).unwrap_err();
+    assert!(diags.iter().any(|d| d.code == "E_UNSUPPORTED_MAIN_EFFECT"));
+    let mut vm_dep = Vm::new(verified_dep, VmConfig::default()).unwrap();
+    let mut std_host = StdConsoleHost;
+    let trap = vm_dep.run_main(&mut std_host).unwrap_err();
+    assert!(matches!(trap.trap, VmTrap::HostError(_)));
+
+    // 2. 伪造签名 Console.exec(I64) -> I64 必须被 validate_jbc_runnable_main 拒绝
+    let bad_sig = make_mod(
+        "Console",
+        EffectMethodDesc {
+            name: "exec".to_string(),
+            param_reg_tys: vec![RegTy::I64],
+            has_sret: false,
+            sret_layout_id: 0,
+            ret_reg_ty: RegTy::I64,
+        },
+    );
+    let verified_sig = verify_module("bad_console_sig.jbc", bad_sig).unwrap();
+    let diags2 = validate_jbc_runnable_main("bad_console_sig.jbc", &verified_sig, true).unwrap_err();
+    assert!(diags2.iter().any(|d| d.code == "E_UNSUPPORTED_MAIN_EFFECT"));
+}
+
+#[test]
+fn t3_31_m03_frontend_rejects_excessive_struct_fields_and_enum_variants() {
+    // 1. 超过 4096 字段的结构体必须在前端类型检查即报 E_TYPE_TOO_LARGE
+    let mut struct_src = String::from("struct HugeStruct {\n");
+    for i in 0..4097 {
+        struct_src.push_str(&format!("    f{i}: U8,\n"));
+    }
+    struct_src.push_str("}\nfn main() -> I64 uses [] { return 0; }\n");
+    let out_s = jian::check_source("huge_struct.jian", &struct_src);
+    assert!(
+        out_s.diagnostics.iter().any(|d| d.code == "E_TYPE_TOO_LARGE"),
+        "expected E_TYPE_TOO_LARGE for 4097 fields, got: {:?}",
+        out_s.diagnostics
+    );
+
+    // 2. 超过 4096 变体的枚举必须在前端类型检查即报 E_TYPE_TOO_LARGE
+    let mut enum_src = String::from("enum HugeEnum {\n");
+    for i in 0..4097 {
+        enum_src.push_str(&format!("    V{i},\n"));
+    }
+    enum_src.push_str("}\nfn main() -> I64 uses [] { return 0; }\n");
+    let out_e = jian::check_source("huge_enum.jian", &enum_src);
+    assert!(
+        out_e.diagnostics.iter().any(|d| d.code == "E_TYPE_TOO_LARGE"),
+        "expected E_TYPE_TOO_LARGE for 4097 variants, got: {:?}",
+        out_e.diagnostics
+    );
+}
+
+#[test]
+fn t3_32_m04_trap_diagnostics_numeric_fields_and_en_zero_cjk() {
+    use jian::i18n::{Locale, MessageCatalog};
+    use jian::jbc::decode_jbc;
+
+    let has_cjk = |s: &str| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let en = MessageCatalog::builtin(Locale::En);
+    let zh = MessageCatalog::builtin(Locale::Zh);
+
+    // 1. 越界诊断必须携带真实数字 index 与 len，而非占位文本
+    let oob_src = r#"
+fn main() -> I64 uses [] {
+    let a: Array<I64, 3> = [10, 20, 30];
+    let i: U64 = 5_u64;
+    return a[i];
+}
+"#;
+    let err_oob = run_trap(oob_src);
+    assert_eq!(err_oob.trap, VmTrap::IndexOutOfBounds);
+    assert_eq!(err_oob.index_oob, Some((5, 3)));
+    let oob_en = err_oob.to_diagnostic().format_text(&en);
+    let oob_zh = err_oob.to_diagnostic().format_text(&zh);
+    assert!(oob_en.contains("5") && oob_en.contains("3"), "oob_en={oob_en}");
+    assert!(!oob_en.contains("out_of_range"), "oob_en={oob_en}");
+    assert!(!has_cjk(&oob_en), "en OOB diagnostic leaked CJK: {oob_en}");
+    assert!(oob_zh.contains("5") && oob_zh.contains("3"), "oob_zh={oob_zh}");
+
+    // 2. Fuel 耗尽诊断必须携带真实 limit 数值，且英文零 CJK
+    let loop_src = r#"
+fn main() -> I64 uses [] {
+    let mut s: I64 = 0;
+    for i in 0..10000 { s = s + i; }
+    return s;
+}
+"#;
+    let (bytes, _) = compile_to_jbc("fuel.jian", loop_src).unwrap();
+    let verified = verify_jbc_bytes("fuel.jbc", &bytes).unwrap();
+    let mut vm = Vm::new(
+        verified,
+        VmConfig {
+            fuel_limit: Some(77),
+            ..VmConfig::default()
+        },
+    )
+    .unwrap();
+    let mut host = CaptureHost::new();
+    let err_fuel = vm.run_main(&mut host).unwrap_err();
+    assert_eq!(err_fuel.trap, VmTrap::OutOfFuel);
+    assert_eq!(err_fuel.fuel_limit, Some(77));
+    let fuel_en = err_fuel.to_diagnostic().format_text(&en);
+    assert!(fuel_en.contains("77"), "fuel_en={fuel_en}");
+    assert!(!has_cjk(&fuel_en), "en fuel diagnostic leaked CJK: {fuel_en}");
+
+    // 3. 损坏 .jbc 经 decode_jbc / verify_jbc_bytes 在英文目录下零中文泄露
+    for bad in [
+        b"NOPE".as_slice(),
+        &[0u8; 40],
+        &{
+            let mut b = bytes.clone();
+            b[10] ^= 0xFF;
+            b
+        },
+    ] {
+        let diags = decode_jbc("bad.jbc", bad)
+            .map_err(|d| vec![*d])
+            .and_then(|m| jian::jbc_verify::verify_module("bad.jbc", m).map(|_| ()))
+            .unwrap_err();
+        for d in diags {
+            let txt = d.format_text(&en);
+            assert!(!has_cjk(&txt), "en verifier diag leaked CJK: {txt}");
+        }
+    }
+}
+
+#[test]
+fn t3_33_m05_external_bytes_validation_and_effect_nested_refinement() {
+    use jian::layout::LayoutKind;
+
+    // Part A: 冷态外部字节边界深度校验（Bool / FixedStr / RingBuf / Option / FieldDesc.refinement）
+    let cold_src = r#"
+state Vault {
+    flag: Bool,
+    sym: FixedStr<4>,
+    rb: RingBuf<I64, 4>,
+    opt: Option<I64>,
+    bps: Bps<0..=100>,
+}
+fn read_bps(v: StateView<Vault>) -> I64 reads [Vault] uses [] {
+    let n: Notional = 100.0_px * 100.0_qty;
+    let fee: Notional = n * v.bps;
+    return fee.raw();
+}
+fn main() -> I64 uses [] { return 0; }
+"#;
+    let (bytes, _) = compile_to_jbc("vault.jian", cold_src).unwrap();
+    let verified = verify_jbc_bytes("vault.jbc", &bytes).unwrap();
+    let m = verified.module();
+    let vault_cs = m
+        .cold_schemas
+        .iter()
+        .find(|c| c.canonical_name.ends_with("Vault"))
+        .expect("Vault cold schema");
+    let vault_lid = vault_cs.layout_id;
+    let vault_lay = &m.layouts[vault_lid as usize];
+    let fields = match &vault_lay.kind {
+        LayoutKind::StateBlock { fields } => fields,
+        other => panic!("expected StateBlock, got {other:?}"),
+    };
+    let f_off = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing field {name}"))
+            .offset as usize
+    };
+
+    let mut valid = vec![0u8; vault_lay.size as usize];
+    valid[f_off("flag")] = 1;
+    let sym_off = f_off("sym");
+    valid[sym_off..sym_off + 8].copy_from_slice(&2_u64.to_le_bytes());
+    valid[sym_off + 8..sym_off + 10].copy_from_slice(b"AB");
+    let bps_off = f_off("bps");
+    valid[bps_off..bps_off + 8].copy_from_slice(&50_i64.to_le_bytes());
+
+    let mut vm = Vm::new(verified.clone(), VmConfig::default()).unwrap();
+    let mut host = CaptureHost::new();
+    let handle = vm.alloc_cold_state(vault_lid, Some(&valid)).unwrap();
+    assert_eq!(
+        vm.call_by_name("read_bps", &[VmArg::ColdView(&handle)], &mut host)
+            .unwrap(),
+        HostVal::I64(5_000_000_000)
+    );
+
+    // 1. 非法 Bool = 2
+    let mut bad_bool = valid.clone();
+    bad_bool[f_off("flag")] = 2;
+    assert!(vm.alloc_cold_state(vault_lid, Some(&bad_bool)).is_err());
+    assert!(vm.write_cold_bytes(&handle, &bad_bool).is_err());
+
+    // 2. FixedStr 脏尾字节
+    let mut bad_fstr_tail = valid.clone();
+    bad_fstr_tail[sym_off + 10] = b'X';
+    assert!(vm.write_cold_bytes(&handle, &bad_fstr_tail).is_err());
+
+    // 3. FixedStr 非法 UTF-8
+    let mut bad_fstr_utf8 = valid.clone();
+    bad_fstr_utf8[sym_off + 8] = 0xFF;
+    bad_fstr_utf8[sym_off + 9] = 0xFE;
+    assert!(vm.write_cold_bytes(&handle, &bad_fstr_utf8).is_err());
+
+    // 4. RingBuf 非法 head / len
+    let rb_off = f_off("rb");
+    let mut bad_rb_head = valid.clone();
+    bad_rb_head[rb_off..rb_off + 8].copy_from_slice(&9_u64.to_le_bytes());
+    assert!(vm.write_cold_bytes(&handle, &bad_rb_head).is_err());
+    let mut bad_rb_len = valid.clone();
+    bad_rb_len[rb_off + 8..rb_off + 16].copy_from_slice(&5_u64.to_le_bytes());
+    assert!(vm.write_cold_bytes(&handle, &bad_rb_len).is_err());
+
+    // 5. Option 非法 tag
+    let mut bad_opt = valid.clone();
+    bad_opt[f_off("opt")] = 7;
+    assert!(vm.write_cold_bytes(&handle, &bad_opt).is_err());
+
+    // 6. 嵌套 FieldDesc.refinement 越界（Bps<0..=100> 写入 150）
+    let mut bad_bps = valid.clone();
+    bad_bps[bps_off..bps_off + 8].copy_from_slice(&150_i64.to_le_bytes());
+    let alloc_err = vm.alloc_cold_state(vault_lid, Some(&bad_bps)).unwrap_err();
+    assert_eq!(alloc_err.code, "E_VM_REFINEMENT_VIOLATION");
+    let write_err = vm.write_cold_bytes(&handle, &bad_bps).unwrap_err();
+    assert!(write_err.contains("RefinementViolation"), "write_err={write_err}");
+
+    // Part B: EffectCall sret 返回 Option<Bps<0..=100>> 与 Result<Bps<0..=100>, Bps<0..=50>> 精化与标签校验
+    let eff_src = r#"
+effect Oracle {
+    fn maybe_bps() -> Option<Bps<0..=100>>;
+    fn res_bps() -> Result<Bps<0..=100>, Bps<0..=50>>;
+}
+fn call_opt() -> I64 uses [Oracle] {
+    let n: Notional = 100.0_px * 100.0_qty;
+    return match Oracle.maybe_bps() {
+        Option::Some(b) => (n * b).raw(),
+        Option::None => -1,
+    };
+}
+fn call_res() -> I64 uses [Oracle] {
+    let n: Notional = 100.0_px * 100.0_qty;
+    return match Oracle.res_bps() {
+        Result::Ok(b) => (n * b).raw(),
+        Result::Err(e) => 1000 + (n * e).raw(),
+    };
+}
+fn main() -> I64 uses [] { return 0; }
+"#;
+    let (eb, _) = compile_to_jbc("oracle_nested.jian", eff_src).unwrap();
+    let ev = verify_jbc_bytes("oracle_nested.jbc", &eb).unwrap();
+    let oracle = ev
+        .module()
+        .effects
+        .iter()
+        .find(|e| e.canonical_id == "Oracle")
+        .unwrap();
+    let opt_lid = oracle.methods[0].sret_layout_id;
+    let res_lid = oracle.methods[1].sret_layout_id;
+    let opt_lay = &ev.module().layouts[opt_lid as usize];
+    let res_lay = &ev.module().layouts[res_lid as usize];
+    let opt_poff = match opt_lay.kind {
+        LayoutKind::Option { payload_off, .. } => payload_off as usize,
+        _ => panic!("expected Option"),
+    };
+    let res_poff = match res_lay.kind {
+        LayoutKind::Result { payload_off, .. } => payload_off as usize,
+        _ => panic!("expected Result"),
+    };
+
+    let make_sum = |sz: usize, tag: u8, poff: usize, val: i64| -> Vec<u8> {
+        let mut b = vec![0u8; sz];
+        b[0] = tag;
+        b[poff..poff + 8].copy_from_slice(&val.to_le_bytes());
+        b
+    };
+
+    // 正常 Option::Some(42) / None 与 Result::Ok(42) / Err(25)
+    let mut vm_e = Vm::new(ev.clone(), VmConfig::default()).unwrap();
+    let mut h_ok = CaptureHost::new();
+    let opt_some_ok = make_sum(opt_lay.size as usize, 1, opt_poff, 42);
+    let res_err_ok = make_sum(res_lay.size as usize, 1, res_poff, 25);
+    h_ok.register("Oracle", move |m, _| match m {
+        "maybe_bps" => Ok(HostVal::Bytes(opt_some_ok.clone())),
+        "res_bps" => Ok(HostVal::Bytes(res_err_ok.clone())),
+        _ => Err("unknown".to_string()),
+    });
+    assert_eq!(
+        vm_e.call_by_name("call_opt", &[], &mut h_ok).unwrap(),
+        HostVal::I64(4_200_000_000)
+    );
+    assert_eq!(
+        vm_e.call_by_name("call_res", &[], &mut h_ok).unwrap(),
+        HostVal::I64(1000 + 2_500_000_000)
+    );
+
+    // Option::Some(101) 越界 -> VmTrap::RefinementViolation
+    let mut h_bad_opt = CaptureHost::new();
+    let opt_oob = make_sum(opt_lay.size as usize, 1, opt_poff, 101);
+    h_bad_opt.register("Oracle", move |_, _| Ok(HostVal::Bytes(opt_oob.clone())));
+    assert_eq!(
+        vm_e.call_by_name("call_opt", &[], &mut h_bad_opt).unwrap_err().trap,
+        VmTrap::RefinementViolation
+    );
+
+    // Option 非法 tag = 5 -> VmTrap::HostError
+    let mut h_bad_tag = CaptureHost::new();
+    let opt_bad_tag = make_sum(opt_lay.size as usize, 5, opt_poff, 0);
+    h_bad_tag.register("Oracle", move |_, _| Ok(HostVal::Bytes(opt_bad_tag.clone())));
+    assert!(matches!(
+        vm_e.call_by_name("call_opt", &[], &mut h_bad_tag).unwrap_err().trap,
+        VmTrap::HostError(_)
+    ));
+
+    // Result::Ok(101) 与 Result::Err(51) 均触发 VmTrap::RefinementViolation
+    let mut h_bad_res_ok = CaptureHost::new();
+    let res_ok_oob = make_sum(res_lay.size as usize, 0, res_poff, 101);
+    h_bad_res_ok.register("Oracle", move |_, _| Ok(HostVal::Bytes(res_ok_oob.clone())));
+    assert_eq!(
+        vm_e.call_by_name("call_res", &[], &mut h_bad_res_ok).unwrap_err().trap,
+        VmTrap::RefinementViolation
+    );
+    let mut h_bad_res_err = CaptureHost::new();
+    let res_err_oob = make_sum(res_lay.size as usize, 1, res_poff, 51);
+    h_bad_res_err.register("Oracle", move |_, _| Ok(HostVal::Bytes(res_err_oob.clone())));
+    assert_eq!(
+        vm_e.call_by_name("call_res", &[], &mut h_bad_res_err).unwrap_err().trap,
+        VmTrap::RefinementViolation
+    );
+}

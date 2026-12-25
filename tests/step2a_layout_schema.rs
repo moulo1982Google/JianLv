@@ -519,3 +519,133 @@ fn main() -> I64 reads [Vault] uses [] {
     assert_eq!(encode_jbc(&pm).unwrap(), pb1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn t1_08_and_t1_09_vm_cold_schema_gate_and_hotfix_pack_flag() {
+    use jian::ast::ModuleKind;
+    use jian::jbc::{
+        enc_ptr_off, enc_ri, enc_rrr, fn_flags, jbc_flags, JbcFunc, JbcModule, Opcode, RegTy,
+        JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
+    };
+    use jian::jbc_verify::verify_module;
+    use jian::layout::{compute_cold_table_hash, ColdSchemaEntry, FieldDesc, LayoutKind, TypeLayout};
+    use jian::vm::verify_cold_schema_compatibility;
+
+    let i64_layout = TypeLayout {
+        canonical_name: "I64".to_string(),
+        kind: LayoutKind::Int(IntWidth::I64),
+        size: 8,
+        align: 8,
+        flags: layout_flags::POD_BITWISE_EQ,
+    };
+    let book_layout = TypeLayout {
+        canonical_name: "core_state@1::Book".to_string(),
+        kind: LayoutKind::StateBlock {
+            fields: vec![FieldDesc {
+                name: "x".to_string(),
+                offset: 0,
+                layout_id: 0,
+                refinement: None,
+            }],
+        },
+        size: 8,
+        align: 8,
+        flags: layout_flags::POD_BITWISE_EQ | layout_flags::CONTAINS_STATE_OR_SM,
+    };
+    let layouts = vec![i64_layout, book_layout];
+    let book_hash = compute_cold_schema_hash(&layouts, 1).unwrap();
+
+    let host_schemas = vec![ColdSchemaEntry {
+        canonical_name: "core_state@1::Book".to_string(),
+        role: ColdSchemaRole::DefinedColdState,
+        layout_id: 1,
+        size: 8,
+        align: 8,
+        schema_hash: book_hash,
+    }];
+    let hotfix_schemas = vec![ColdSchemaEntry {
+        canonical_name: "core_state@1::Book".to_string(),
+        role: ColdSchemaRole::RequiredByHotfix,
+        layout_id: 1,
+        size: 8,
+        align: 8,
+        schema_hash: book_hash,
+    }];
+    let hotfix_mod = JbcModule {
+        format_major: JBC_FORMAT_MAJOR,
+        format_minor: JBC_FORMAT_MINOR,
+        flags: jbc_flags::HOTFIX_PACK,
+        entry_fn_id: u32::MAX,
+        cold_schema_hash: compute_cold_table_hash(&hotfix_schemas),
+        export_abi_hash: [0u8; 32],
+        string_pool: vec![String::new()],
+        const64: Vec::new(),
+        const128: Vec::new(),
+        jump_tables: Vec::new(),
+        layouts: layouts.clone(),
+        cold_schemas: hotfix_schemas,
+        effects: Vec::new(),
+        effect_call_sites: Vec::new(),
+        functions: vec![JbcFunc {
+            name: "read_book".to_string(),
+            file: "hf.jian".to_string(),
+            module_kind: ModuleKind::Hotfix,
+            fn_flags: fn_flags::IS_HOTFIX,
+            param_reg_slots: 1,
+            has_sret: false,
+            ret_reg_ty: RegTy::I64,
+            sret_layout_id: 0,
+            frame_mem_bytes: 0,
+            frame_slots: Vec::new(),
+            reg_types: vec![RegTy::StateView(1), RegTy::I64],
+            required_effects: Vec::new(),
+            reads_states: vec![1],
+            code: vec![
+                enc_ptr_off(Opcode::LoadI64Off, 1, 0, 0),
+                enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+            ],
+            line_table: Vec::new(),
+        }],
+    };
+
+    // 1. 合法热更包通过 verify_module 与 vm::verify_cold_schema_compatibility
+    let verified_hf = verify_module("hf_ok.jbc", hotfix_mod.clone()).unwrap();
+    assert!(verify_cold_schema_compatibility(&host_schemas, &verified_hf).is_ok());
+
+    // 2. 宿主冷态 schema_hash 变更后必须返回 E_VM_COLD_SCHEMA_MISMATCH
+    let mut changed_host = host_schemas.clone();
+    changed_host[0].schema_hash[0] ^= 0x5A;
+    let diags = verify_cold_schema_compatibility(&changed_host, &verified_hf).unwrap_err();
+    assert!(
+        diags.iter().any(|d| d.code == "E_VM_COLD_SCHEMA_MISMATCH"),
+        "expected E_VM_COLD_SCHEMA_MISMATCH, got: {diags:?}"
+    );
+
+    // 3. HOTFIX_PACK 夹带非热更函数必须在 Verifier 阶段报 E_JBC_HOTFIX_VIOLATION
+    let mut bad_hf = hotfix_mod;
+    bad_hf.functions.push(JbcFunc {
+        name: "smuggled_normal".to_string(),
+        file: "n.jian".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::ConstI32Sign, 0, 0, 1),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    let err = verify_module("hf_smuggled.jbc", bad_hf).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == "E_JBC_HOTFIX_VIOLATION"),
+        "expected E_JBC_HOTFIX_VIOLATION, got: {err:?}"
+    );
+}

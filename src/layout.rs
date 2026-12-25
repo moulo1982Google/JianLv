@@ -386,7 +386,7 @@ pub fn compute_fields_layout(
     layouts: &[TypeLayout],
 ) -> Result<(Vec<FieldDesc>, u32, u32, bool), String> {
     if fields.len() > MAX_FIELDS_PER_RECORD {
-        return Err(format!("字段数量 {} 超出上限 {MAX_FIELDS_PER_RECORD}", fields.len()));
+        return Err(format!("field count {} exceeds limit {MAX_FIELDS_PER_RECORD}", fields.len()));
     }
     let mut off: u64 = 0;
     let mut max_align: u64 = 1;
@@ -395,17 +395,17 @@ pub fn compute_fields_layout(
     for (name, lid, refinement) in fields {
         let fl = layouts
             .get(*lid as usize)
-            .ok_or_else(|| format!("字段 '{name}' 引用无效布局 {lid}"))?;
+            .ok_or_else(|| format!("field '{name}' references invalid layout L{lid}"))?;
         let fal = (fl.align as u64).max(1);
         max_align = max_align.max(fal);
-        off = align_up_u64(off, fal).ok_or_else(|| "字段偏移溢出".to_string())?;
-        let field_off = u32::try_from(off).map_err(|_| "字段偏移超出 u32".to_string())?;
+        off = align_up_u64(off, fal).ok_or_else(|| "field offset overflow".to_string())?;
+        let field_off = u32::try_from(off).map_err(|_| "field offset exceeds u32".to_string())?;
         off = off
             .checked_add(fl.size as u64)
-            .ok_or_else(|| "字段尺寸累加溢出".to_string())?;
+            .ok_or_else(|| "field size sum overflow".to_string())?;
         sum_sizes = sum_sizes
             .checked_add(fl.size as u64)
-            .ok_or_else(|| "字段裸尺寸累加溢出".to_string())?;
+            .ok_or_else(|| "field raw size sum overflow".to_string())?;
         out.push(FieldDesc {
             name: name.clone(),
             offset: field_off,
@@ -413,9 +413,9 @@ pub fn compute_fields_layout(
             refinement: *refinement,
         });
     }
-    let total = align_up_u64(off, max_align).ok_or_else(|| "结构体总尺寸溢出".to_string())?;
-    let total_u32 = u32::try_from(total).map_err(|_| "结构体总尺寸超出 u32".to_string())?;
-    let align_u32 = u32::try_from(max_align).map_err(|_| "结构体对齐超出 u32".to_string())?;
+    let total = align_up_u64(off, max_align).ok_or_else(|| "struct total size overflow".to_string())?;
+    let total_u32 = u32::try_from(total).map_err(|_| "struct total size exceeds u32".to_string())?;
+    let align_u32 = u32::try_from(max_align).map_err(|_| "struct align exceeds u32".to_string())?;
     let has_padding = total != sum_sizes;
     Ok((out, total_u32, align_u32, has_padding))
 }
@@ -435,7 +435,7 @@ pub fn recompute_layout_metrics(
         }
         LayoutKind::Fixed { scale, .. } => {
             if *scale > MAX_FIXED_SCALE {
-                return Err(format!("非法定点精度 scale={scale}"));
+                return Err(format!("invalid Fixed scale={scale}"));
             }
             (8, 8, POD_BITWISE_EQ)
         }
@@ -443,17 +443,17 @@ pub fn recompute_layout_metrics(
         LayoutKind::Str => (8, 8, CONTAINS_STR),
         LayoutKind::FixedStr { cap } => {
             if *cap == 0 || (*cap as usize) > MAX_FIXED_STR_CAP {
-                return Err(format!("非法 FixedStr 容量 {cap}"));
+                return Err(format!("invalid FixedStr cap={cap}"));
             }
             let total = align_up_u64(8u64 + (*cap as u64), 8)
-                .ok_or_else(|| "FixedStr 尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "FixedStr 尺寸超出 u32".to_string())?;
+                .ok_or_else(|| "FixedStr size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "FixedStr size exceeds u32".to_string())?;
             // 硬不变量：[8 + len .. size) 全区间恒为 0u8，故可安全整块比对
             (sz, 8, POD_BITWISE_EQ)
         }
         LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
             if fields.len() > MAX_FIELDS_PER_RECORD {
-                return Err("字段数量超限".to_string());
+                return Err("field count exceeds limit".to_string());
             }
             let is_state_block = matches!(kind, LayoutKind::StateBlock { .. });
             let mut off: u64 = 0;
@@ -468,28 +468,28 @@ pub fn recompute_layout_metrics(
             for f in fields {
                 let fl = layouts
                     .get(f.layout_id as usize)
-                    .ok_or_else(|| format!("无效字段布局 {}", f.layout_id))?;
+                    .ok_or_else(|| format!("invalid field layout L{}", f.layout_id))?;
                 let fal = (fl.align as u64).max(1);
                 max_align = max_align.max(fal);
-                off = align_up_u64(off, fal).ok_or_else(|| "偏移溢出".to_string())?;
+                off = align_up_u64(off, fal).ok_or_else(|| "offset overflow".to_string())?;
                 if (f.offset as u64) != off {
                     return Err(format!(
-                        "字段 '{}' 声明偏移 {} 与期望 {} 不符",
+                        "field '{}' offset {} != expected {}",
                         f.name, f.offset, off
                     ));
                 }
                 off = off
                     .checked_add(fl.size as u64)
-                    .ok_or_else(|| "尺寸溢出".to_string())?;
+                    .ok_or_else(|| "size overflow".to_string())?;
                 sum_sizes = sum_sizes
                     .checked_add(fl.size as u64)
-                    .ok_or_else(|| "裸尺寸累加溢出".to_string())?;
+                    .ok_or_else(|| "raw size sum overflow".to_string())?;
                 all_pod &= fl.is_pod_bitwise_eq();
                 trans_flags |= fl.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
             }
-            let total = align_up_u64(off, max_align).ok_or_else(|| "总尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "总尺寸超出 u32".to_string())?;
-            let al = u32::try_from(max_align).map_err(|_| "对齐超出 u32".to_string())?;
+            let total = align_up_u64(off, max_align).ok_or_else(|| "total size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "total size exceeds u32".to_string())?;
+            let al = u32::try_from(max_align).map_err(|_| "align exceeds u32".to_string())?;
             let pod = if all_pod && total == sum_sizes {
                 POD_BITWISE_EQ
             } else {
@@ -503,22 +503,22 @@ pub fn recompute_layout_metrics(
             stride,
         } => {
             if *cap == 0 || (*cap as usize) > MAX_CONTAINER_CAP {
-                return Err(format!("非法 Array 容量 {cap}"));
+                return Err(format!("invalid Array cap={cap}"));
             }
             let el = layouts
                 .get(*elem_layout as usize)
-                .ok_or_else(|| format!("无效数组元素布局 {elem_layout}"))?;
+                .ok_or_else(|| format!("invalid Array elem layout L{elem_layout}"))?;
             let exp_stride = align_up_u64(el.size as u64, (el.align as u64).max(1))
-                .ok_or_else(|| "数组步长溢出".to_string())?;
+                .ok_or_else(|| "Array stride overflow".to_string())?;
             if (*stride as u64) != exp_stride {
                 return Err(format!(
-                    "Array stride 声明 {stride} 与期望 {exp_stride} 不符"
+                    "Array stride {stride} != expected {exp_stride}"
                 ));
             }
             let total = exp_stride
                 .checked_mul(*cap as u64)
-                .ok_or_else(|| "Array 总尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "Array 尺寸超出 u32".to_string())?;
+                .ok_or_else(|| "Array total size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "Array size exceeds u32".to_string())?;
             let pod = if el.is_pod_bitwise_eq() && exp_stride == (el.size as u64) {
                 POD_BITWISE_EQ
             } else {
@@ -534,31 +534,31 @@ pub fn recompute_layout_metrics(
             slots_off,
         } => {
             if *cap == 0 || (*cap as usize) > MAX_CONTAINER_CAP {
-                return Err(format!("非法 RingBuf 容量 {cap}"));
+                return Err(format!("invalid RingBuf cap={cap}"));
             }
             let el = layouts
                 .get(*elem_layout as usize)
-                .ok_or_else(|| format!("无效 RingBuf 元素布局 {elem_layout}"))?;
+                .ok_or_else(|| format!("invalid RingBuf elem layout L{elem_layout}"))?;
             let exp_stride = align_up_u64(el.size as u64, (el.align as u64).max(1))
-                .ok_or_else(|| "RingBuf 步长溢出".to_string())?;
+                .ok_or_else(|| "RingBuf stride overflow".to_string())?;
             if (*stride as u64) != exp_stride {
-                return Err("RingBuf stride 不符".to_string());
+                return Err("RingBuf stride mismatch".to_string());
             }
             let exp_slots_off = align_up_u64(16, (el.align as u64).max(1))
-                .ok_or_else(|| "RingBuf slots_off 溢出".to_string())?;
+                .ok_or_else(|| "RingBuf slots_off overflow".to_string())?;
             if (*slots_off as u64) != exp_slots_off {
-                return Err("RingBuf slots_off 不符".to_string());
+                return Err("RingBuf slots_off mismatch".to_string());
             }
             let buf_bytes = exp_stride
                 .checked_mul(*cap as u64)
-                .ok_or_else(|| "RingBuf 缓冲区溢出".to_string())?;
+                .ok_or_else(|| "RingBuf buffer size overflow".to_string())?;
             let align = (el.align as u64).max(8);
             let total = exp_slots_off
                 .checked_add(buf_bytes)
                 .and_then(|v| align_up_u64(v, align))
-                .ok_or_else(|| "RingBuf 总尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "RingBuf 总尺寸超出 u32".to_string())?;
-            let al = u32::try_from(align).map_err(|_| "RingBuf 对齐超出 u32".to_string())?;
+                .ok_or_else(|| "RingBuf total size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "RingBuf total size exceeds u32".to_string())?;
+            let al = u32::try_from(align).map_err(|_| "RingBuf align exceeds u32".to_string())?;
             let trans =
                 CONTAINS_RINGBUF | (el.flags & (CONTAINS_STR | CONTAINS_STATE_OR_SM));
             (sz, al, trans)
@@ -569,18 +569,18 @@ pub fn recompute_layout_metrics(
         } => {
             let sl = layouts
                 .get(*some_layout as usize)
-                .ok_or_else(|| format!("无效 Option 载荷布局 {some_layout}"))?;
+                .ok_or_else(|| format!("invalid Option payload layout L{some_layout}"))?;
             let align = (sl.align as u64).max(1);
-            let exp_off = align_up_u64(1, align).ok_or_else(|| "Option 偏移溢出".to_string())?;
+            let exp_off = align_up_u64(1, align).ok_or_else(|| "Option payload_off overflow".to_string())?;
             if (*payload_off as u64) != exp_off {
-                return Err("Option payload_off 不符".to_string());
+                return Err("Option payload_off mismatch".to_string());
             }
             let total = exp_off
                 .checked_add(sl.size as u64)
                 .and_then(|v| align_up_u64(v, align))
-                .ok_or_else(|| "Option 总尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "Option 总尺寸超出 u32".to_string())?;
-            let al = u32::try_from(align).map_err(|_| "Option 对齐超出 u32".to_string())?;
+                .ok_or_else(|| "Option total size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "Option total size exceeds u32".to_string())?;
+            let al = u32::try_from(align).map_err(|_| "Option align exceeds u32".to_string())?;
             let trans = sl.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
             (sz, al, trans)
         }
@@ -591,22 +591,22 @@ pub fn recompute_layout_metrics(
         } => {
             let ol = layouts
                 .get(*ok_layout as usize)
-                .ok_or_else(|| format!("无效 Result Ok 布局 {ok_layout}"))?;
+                .ok_or_else(|| format!("invalid Result Ok layout L{ok_layout}"))?;
             let el = layouts
                 .get(*err_layout as usize)
-                .ok_or_else(|| format!("无效 Result Err 布局 {err_layout}"))?;
+                .ok_or_else(|| format!("invalid Result Err layout L{err_layout}"))?;
             let align = (ol.align as u64).max(el.align as u64).max(1);
-            let exp_off = align_up_u64(1, align).ok_or_else(|| "Result 偏移溢出".to_string())?;
+            let exp_off = align_up_u64(1, align).ok_or_else(|| "Result payload_off overflow".to_string())?;
             if (*payload_off as u64) != exp_off {
-                return Err("Result payload_off 不符".to_string());
+                return Err("Result payload_off mismatch".to_string());
             }
             let max_p = (ol.size as u64).max(el.size as u64);
             let total = exp_off
                 .checked_add(max_p)
                 .and_then(|v| align_up_u64(v, align))
-                .ok_or_else(|| "Result 总尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "Result 总尺寸超出 u32".to_string())?;
-            let al = u32::try_from(align).map_err(|_| "Result 对齐超出 u32".to_string())?;
+                .ok_or_else(|| "Result total size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "Result total size exceeds u32".to_string())?;
+            let al = u32::try_from(align).map_err(|_| "Result align exceeds u32".to_string())?;
             let trans = (ol.flags | el.flags)
                 & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
             (sz, al, trans)
@@ -628,7 +628,7 @@ pub fn recompute_layout_metrics(
             variants,
         } => {
             if variants.len() > MAX_ENUM_VARIANTS {
-                return Err(format!("变体数量 {} 超出上限 {MAX_ENUM_VARIANTS}", variants.len()));
+                return Err(format!("variant count {} exceeds limit {MAX_ENUM_VARIANTS}", variants.len()));
             }
             let is_sm = matches!(kind, LayoutKind::StateMachine { .. });
             if is_sm
@@ -636,65 +636,65 @@ pub fn recompute_layout_metrics(
                     || !variants[0].is_initial
                     || variants[1..].iter().any(|v| v.is_initial))
             {
-                return Err("StateMachine 布局必须满足唯一初态位于 variants[0]".to_string());
+                return Err("StateMachine layout requires unique initial state at variants[0]".to_string());
             }
             let exp_tag = sum_tag_bytes(variants.len()) as u8;
             if *tag_bytes != exp_tag {
-                return Err(format!("和类型 tag_bytes 声明 {tag_bytes} 与期望 {exp_tag} 不符"));
+                return Err(format!("sum tag_bytes {tag_bytes} != expected {exp_tag}"));
             }
             let mut max_payload: u64 = 0;
             let mut max_align: u64 = (exp_tag as u64).max(1);
             let mut trans_flags: u16 = if is_sm { CONTAINS_STATE_OR_SM } else { 0 };
             for v in variants {
                 if v.fields.len() > MAX_FIELDS_PER_RECORD {
-                    return Err("变体字段数量超限".to_string());
+                    return Err("variant field count exceeds limit".to_string());
                 }
                 let mut voff: u64 = 0;
                 let mut valign: u64 = 1;
                 for f in &v.fields {
                     let fl = layouts
                         .get(f.layout_id as usize)
-                        .ok_or_else(|| format!("变体字段引用无效布局 {}", f.layout_id))?;
+                        .ok_or_else(|| format!("variant field references invalid layout L{}", f.layout_id))?;
                     let fal = (fl.align as u64).max(1);
                     valign = valign.max(fal);
-                    voff = align_up_u64(voff, fal).ok_or_else(|| "变体字段偏移溢出".to_string())?;
+                    voff = align_up_u64(voff, fal).ok_or_else(|| "variant field offset overflow".to_string())?;
                     if (f.offset as u64) != voff {
                         return Err(format!(
-                            "变体 '{}' 字段 '{}' 偏移 {} 与期望 {} 不符",
+                            "variant '{}' field '{}' offset {} != expected {}",
                             v.name, f.name, f.offset, voff
                         ));
                     }
                     voff = voff
                         .checked_add(fl.size as u64)
-                        .ok_or_else(|| "变体字段尺寸溢出".to_string())?;
+                        .ok_or_else(|| "variant field size overflow".to_string())?;
                     trans_flags |=
                         fl.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
                 }
-                let vsz = align_up_u64(voff, valign).ok_or_else(|| "变体总尺寸溢出".to_string())?;
+                let vsz = align_up_u64(voff, valign).ok_or_else(|| "variant total size overflow".to_string())?;
                 max_payload = max_payload.max(vsz);
                 max_align = max_align.max(valign);
             }
             let exp_poff = align_up_u64(exp_tag as u64, max_align)
-                .ok_or_else(|| "和类型 payload_off 溢出".to_string())?;
+                .ok_or_else(|| "sum payload_off overflow".to_string())?;
             if (*payload_off as u64) != exp_poff {
                 return Err(format!(
-                    "和类型 payload_off 声明 {payload_off} 与期望 {exp_poff} 不符"
+                    "sum payload_off {payload_off} != expected {exp_poff}"
                 ));
             }
             let total = exp_poff
                 .checked_add(max_payload)
                 .and_then(|v| align_up_u64(v, max_align))
-                .ok_or_else(|| "和类型总尺寸溢出".to_string())?;
-            let sz = u32::try_from(total).map_err(|_| "和类型总尺寸超出 u32".to_string())?;
-            let al = u32::try_from(max_align).map_err(|_| "和类型对齐超出 u32".to_string())?;
+                .ok_or_else(|| "sum total size overflow".to_string())?;
+            let sz = u32::try_from(total).map_err(|_| "sum total size exceeds u32".to_string())?;
+            let al = u32::try_from(max_align).map_err(|_| "sum align exceeds u32".to_string())?;
             (sz, al, trans_flags)
         }
         LayoutKind::StateMachineError { str_layout } => {
             let sl = layouts
                 .get(*str_layout as usize)
-                .ok_or_else(|| format!("无效 StateMachineError Str 布局 {str_layout}"))?;
+                .ok_or_else(|| format!("invalid StateMachineError Str layout L{str_layout}"))?;
             if !matches!(sl.kind, LayoutKind::Str) {
-                return Err("StateMachineError.str_layout 必须指向 Str 布局".to_string());
+                return Err("StateMachineError.str_layout must point to Str layout".to_string());
             }
             (24, 8, CONTAINS_STR)
         }
@@ -702,11 +702,11 @@ pub fn recompute_layout_metrics(
 
     if (size as usize) > MAX_STACK_TYPE_BYTES {
         return Err(format!(
-            "布局尺寸 {size} 字节超出上限 {MAX_STACK_TYPE_BYTES}"
+            "layout size {size} exceeds limit {MAX_STACK_TYPE_BYTES}"
         ));
     }
     if align == 0 || !align.is_power_of_two() || align > 16 {
-        return Err(format!("非法对齐值 {align}（必须为 1..=16 的 2 的幂）"));
+        return Err(format!("invalid align {align} (must be power of two in 1..=16)"));
     }
     Ok((size, align, flags))
 }
@@ -784,11 +784,11 @@ fn hash_layout_structural(
     visiting: &mut HashSet<LayoutId>,
 ) -> Result<(), String> {
     if !visiting.insert(lid) {
-        return Err(format!("布局 {lid} 存在递归环"));
+        return Err(format!("layout L{lid} contains recursive cycle"));
     }
     let l = layouts
         .get(lid as usize)
-        .ok_or_else(|| format!("无效布局索引 {lid}"))?;
+        .ok_or_else(|| format!("invalid layout index L{lid}"))?;
     hash_str(h, &l.canonical_name);
     h.update(&l.size.to_le_bytes());
     h.update(&l.align.to_le_bytes());
@@ -1189,7 +1189,7 @@ impl<'a> LayoutBuilder<'a> {
                 let elem_lid = self.intern_ty(elem)?;
                 let el = &self.layouts[elem_lid as usize];
                 let stride = align_up_u32(el.size, el.align.max(1))
-                    .ok_or_else(|| "Array stride 溢出".to_string())?;
+                    .ok_or_else(|| "Array stride overflow".to_string())?;
                 let cname = format!("Array<{}, {cap}>", el.canonical_name);
                 (
                     cname,
@@ -1204,9 +1204,9 @@ impl<'a> LayoutBuilder<'a> {
                 let elem_lid = self.intern_ty(elem)?;
                 let el = &self.layouts[elem_lid as usize];
                 let stride = align_up_u32(el.size, el.align.max(1))
-                    .ok_or_else(|| "RingBuf stride 溢出".to_string())?;
+                    .ok_or_else(|| "RingBuf stride overflow".to_string())?;
                 let slots_off = align_up_u32(16, el.align.max(1))
-                    .ok_or_else(|| "RingBuf slots_off 溢出".to_string())?;
+                    .ok_or_else(|| "RingBuf slots_off overflow".to_string())?;
                 let cname = format!("RingBuf<{}, {cap}>", el.canonical_name);
                 (
                     cname,
@@ -1222,7 +1222,7 @@ impl<'a> LayoutBuilder<'a> {
                 let some_lid = self.intern_ty(inner)?;
                 let sl = &self.layouts[some_lid as usize];
                 let payload_off = align_up_u32(1, sl.align.max(1))
-                    .ok_or_else(|| "Option payload_off 溢出".to_string())?;
+                    .ok_or_else(|| "Option payload_off overflow".to_string())?;
                 let cname = format!("Option<{}>", sl.canonical_name);
                 (
                     cname,
@@ -1239,7 +1239,7 @@ impl<'a> LayoutBuilder<'a> {
                 let eal = self.layouts[err_lid as usize].align.max(1);
                 let align = oal.max(eal);
                 let payload_off =
-                    align_up_u32(1, align).ok_or_else(|| "Result payload_off 溢出".to_string())?;
+                    align_up_u32(1, align).ok_or_else(|| "Result payload_off overflow".to_string())?;
                 let cname = format!(
                     "Result<{}, {}>",
                     self.layouts[ok_lid as usize].canonical_name,
@@ -1259,7 +1259,7 @@ impl<'a> LayoutBuilder<'a> {
                     .info
                     .structs
                     .get(key)
-                    .ok_or_else(|| format!("未知 Struct '{key}'"))?;
+                    .ok_or_else(|| format!("unknown Struct '{key}'"))?;
                 let mut raw_fields = Vec::with_capacity(sd.fields.len());
                 for (fname, fty) in &sd.fields {
                     let flid = self.intern_ty(fty)?;
@@ -1273,7 +1273,7 @@ impl<'a> LayoutBuilder<'a> {
                     .info
                     .state_blocks
                     .get(key)
-                    .ok_or_else(|| format!("未知 StateBlock '{key}'"))?;
+                    .ok_or_else(|| format!("unknown StateBlock '{key}'"))?;
                 let mut raw_fields = Vec::with_capacity(sb.fields.len());
                 for (fname, fty) in &sb.fields {
                     let flid = self.intern_ty(fty)?;
@@ -1290,7 +1290,7 @@ impl<'a> LayoutBuilder<'a> {
                     .info
                     .enums
                     .get(key)
-                    .ok_or_else(|| format!("未知 Enum '{key}'"))?;
+                    .ok_or_else(|| format!("unknown Enum '{key}'"))?;
                 let mut variants = Vec::with_capacity(ed.variants.len());
                 let mut max_align: u32 = (sum_tag_bytes(ed.variants.len()) as u32).max(1);
                 for v in &ed.variants {
@@ -1325,7 +1325,7 @@ impl<'a> LayoutBuilder<'a> {
                 }
                 let tag_bytes = sum_tag_bytes(variants.len()) as u8;
                 let payload_off = align_up_u32(tag_bytes as u32, max_align)
-                    .ok_or_else(|| "Enum payload_off 溢出".to_string())?;
+                    .ok_or_else(|| "Enum payload_off overflow".to_string())?;
                 (
                     self.canonical_name_for(key),
                     LayoutKind::Enum {
@@ -1340,7 +1340,7 @@ impl<'a> LayoutBuilder<'a> {
                     .info
                     .state_machines
                     .get(key)
-                    .ok_or_else(|| format!("未知 StateMachine '{key}'"))?;
+                    .ok_or_else(|| format!("unknown StateMachine '{key}'"))?;
                 // 硬规则（R2-m01）：唯一初态固定排于 variants[0]，其余状态按声明序紧随
                 let mut ordered_states: Vec<&SmStateEntry> = Vec::with_capacity(sm.states.len());
                 if let Some(init_st) = sm.states.iter().find(|(n, _, _)| n == &sm.initial_state) {
@@ -1370,7 +1370,7 @@ impl<'a> LayoutBuilder<'a> {
                 }
                 let tag_bytes = sum_tag_bytes(variants.len()) as u8;
                 let payload_off = align_up_u32(tag_bytes as u32, max_align)
-                    .ok_or_else(|| "StateMachine payload_off 溢出".to_string())?;
+                    .ok_or_else(|| "StateMachine payload_off overflow".to_string())?;
                 (
                     self.canonical_name_for(key),
                     LayoutKind::StateMachine {
@@ -1386,7 +1386,7 @@ impl<'a> LayoutBuilder<'a> {
                     .info
                     .state_machines
                     .get(key)
-                    .ok_or_else(|| format!("未知 StateMachine '{key}'"))?;
+                    .ok_or_else(|| format!("unknown StateMachine '{key}'"))?;
                 let mut variants = Vec::with_capacity(sm.events.len());
                 let mut max_align: u32 = (sum_tag_bytes(sm.events.len()) as u32).max(1);
                 for (ename, fs) in &sm.events {
@@ -1406,7 +1406,7 @@ impl<'a> LayoutBuilder<'a> {
                 }
                 let tag_bytes = sum_tag_bytes(variants.len()) as u8;
                 let payload_off = align_up_u32(tag_bytes as u32, max_align)
-                    .ok_or_else(|| "StateMachineEvent payload_off 溢出".to_string())?;
+                    .ok_or_else(|| "StateMachineEvent payload_off overflow".to_string())?;
                 (
                     format!("{}::Event", self.canonical_name_for(key)),
                     LayoutKind::StateMachineEvent {
@@ -1426,7 +1426,7 @@ impl<'a> LayoutBuilder<'a> {
                 )
             }
             Ty::Slice(_) | Ty::StateView(_) => {
-                return Err(format!("视图类型 '{base}' 不可落入聚合 LayoutTable"));
+                return Err(format!("view type '{base}' cannot be placed in LayoutTable"));
             }
         };
 

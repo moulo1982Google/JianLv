@@ -144,34 +144,60 @@ impl<'a> Verifier<'a> {
             self.err(
                 "E_JBC_TRUNCATED",
                 "E_JBC_TRUNCATED.msg",
-                &[("detail", format!("保留标志位非零 0x{:08x}", self.m.flags))],
+                &[("detail", format!("flags=0x{:08x}", self.m.flags))],
             );
         }
         if self.m.string_pool.is_empty() || !self.m.string_pool[0].is_empty() {
             self.err(
                 "E_JBC_INVALID_UTF8",
                 "E_JBC_INVALID_UTF8.msg",
-                &[("detail", "StringPool 必须非空且 pool[0] == \"\"".to_string())],
+                &[("detail", "string_pool[0] != \"\"".to_string())],
             );
         }
-        let total_str_bytes: usize = self.m.string_pool.iter().map(String::len).sum();
-        if total_str_bytes > jbc_limits::MAX_STRING_POOL_BYTES {
+        let mut total_str_bytes: usize = 0;
+        let mut str_overflow = false;
+        for s in &self.m.string_pool {
+            match total_str_bytes.checked_add(s.len()) {
+                Some(v) if v <= jbc_limits::MAX_STRING_POOL_BYTES => total_str_bytes = v,
+                _ => {
+                    str_overflow = true;
+                    break;
+                }
+            }
+        }
+        if str_overflow {
             self.err(
                 "E_JBC_LIMIT_EXCEEDED",
                 "E_JBC_LIMIT_EXCEEDED.msg",
-                &[("detail", format!("StringPool 字节 {total_str_bytes} 超限"))],
+                &[("detail", format!("string_pool_bytes > {}", jbc_limits::MAX_STRING_POOL_BYTES))],
             );
         }
-        if self.m.const64.len() > jbc_limits::MAX_CONST_COUNT
+        let mut total_jt_entries: usize = 0;
+        let mut jt_overflow = self.m.jump_tables.len() > jbc_limits::MAX_JUMP_TABLES;
+        if !jt_overflow {
+            for jt in &self.m.jump_tables {
+                match total_jt_entries.checked_add(jt.len()) {
+                    Some(v) if v <= jbc_limits::MAX_JUMP_TABLE_ENTRIES => total_jt_entries = v,
+                    _ => {
+                        jt_overflow = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if jt_overflow
+            || self.m.const64.len() > jbc_limits::MAX_CONST_COUNT
             || self.m.const128.len() > jbc_limits::MAX_CONST_COUNT
             || self.m.layouts.len() > jbc_limits::MAX_LAYOUT_COUNT
-            || self.m.functions.len() > jbc_limits::MAX_FN_COUNT
+            || self.m.cold_schemas.len() > jbc_limits::MAX_COLD_SCHEMA_COUNT
             || self.m.effects.len() > jbc_limits::MAX_EFFECT_COUNT
+            || self.m.effect_call_sites.len() > jbc_limits::MAX_EFFECT_CALL_SITES
+            || self.m.functions.len() > jbc_limits::MAX_FN_COUNT
         {
             self.err(
                 "E_JBC_LIMIT_EXCEEDED",
                 "E_JBC_LIMIT_EXCEEDED.msg",
-                &[("detail", "段表条目数超出安全配额上限".to_string())],
+                &[("detail", "section_count_limit".to_string())],
             );
         }
     }
@@ -199,7 +225,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_INVALID_LAYOUT",
                     "E_JBC_INVALID_LAYOUT.msg",
-                    &[("detail", format!("L{lid} 含未知标志位 0x{:04x}", l.flags))],
+                    &[("detail", format!("L{lid} has unknown flags 0x{:04x}", l.flags))],
                 );
                 continue;
             }
@@ -212,7 +238,7 @@ impl<'a> Verifier<'a> {
                             &[(
                                 "detail",
                                 format!(
-                                    "L{lid}({}) 声明 ({},{},0x{:x}) 与重算 ({exp_sz},{exp_al},0x{exp_fl:x}) 不符",
+                                    "L{lid}({}) declared ({},{},0x{:x}) != recomputed ({exp_sz},{exp_al},0x{exp_fl:x})",
                                     l.canonical_name, l.size, l.align, l.flags
                                 ),
                             )],
@@ -236,7 +262,7 @@ impl<'a> Verifier<'a> {
                             "E_JBC_INVALID_LAYOUT.msg",
                             &[(
                                 "detail",
-                                format!("L{lid} step_fn_id={step_fn_id} 无效或未置位 IS_SM_STEP"),
+                                format!("L{lid} step_fn_id={step_fn_id} invalid or missing IS_SM_STEP"),
                             )],
                         ),
                     }
@@ -256,7 +282,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
-                    &[("detail", format!("冷态表重复条目 '{}' ({:?})", cs.canonical_name, cs.role))],
+                    &[("detail", format!("duplicate ColdSchemaTable entry '{}' ({:?})", cs.canonical_name, cs.role))],
                 );
                 continue;
             }
@@ -264,14 +290,14 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_HOTFIX_VIOLATION",
                     "E_JBC_HOTFIX_VIOLATION.msg",
-                    &[("detail", format!("HOTFIX_PACK 不得声明 DefinedColdState '{}'", cs.canonical_name))],
+                    &[("detail", format!("HOTFIX_PACK forbids DefinedColdState '{}'", cs.canonical_name))],
                 );
             }
             let Some(l) = self.m.layouts.get(cs.layout_id as usize) else {
                 self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
-                    &[("detail", format!("冷态条目 '{}' 引用越界布局 L{}", cs.canonical_name, cs.layout_id))],
+                    &[("detail", format!("cold entry '{}' references out-of-bounds layout L{}", cs.canonical_name, cs.layout_id))],
                 );
                 continue;
             };
@@ -279,7 +305,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
-                    &[("detail", format!("冷态条目 '{}' 指向非 StateBlock 布局 L{}", cs.canonical_name, cs.layout_id))],
+                    &[("detail", format!("cold entry '{}' targets non-StateBlock layout L{}", cs.canonical_name, cs.layout_id))],
                 );
                 continue;
             }
@@ -287,7 +313,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
-                    &[("detail", format!("冷态块 '{}' 含非零堆类型 Str", cs.canonical_name))],
+                    &[("detail", format!("cold state '{}' contains non-zero-heap Str", cs.canonical_name))],
                 );
                 continue;
             }
@@ -295,7 +321,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
-                    &[("detail", format!("冷态条目 '{}' 尺寸/对齐/名称与布局表不符", cs.canonical_name))],
+                    &[("detail", format!("cold entry '{}' size/align/name mismatch with LayoutTable", cs.canonical_name))],
                 );
                 continue;
             }
@@ -306,7 +332,7 @@ impl<'a> Verifier<'a> {
                 Ok(_) => self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
-                    &[("detail", format!("冷态条目 '{}' 的 schema_hash 与重算值不符", cs.canonical_name))],
+                    &[("detail", format!("cold entry '{}' schema_hash mismatch", cs.canonical_name))],
                 ),
                 Err(e) => self.err(
                     "E_JBC_COLD_SCHEMA_INVALID",
@@ -323,14 +349,14 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_COLD_SCHEMA_INVALID",
                         "E_JBC_COLD_SCHEMA_INVALID.msg",
-                        &[("detail", format!("冷态布局 L{idx}('{}') 包含 Str", l.canonical_name))],
+                        &[("detail", format!("cold layout L{idx}('{}') contains Str", l.canonical_name))],
                     );
                 }
                 if !covered_state_lids.contains(&(idx as LayoutId)) {
                     self.err(
                         "E_JBC_COLD_SCHEMA_INVALID",
                         "E_JBC_COLD_SCHEMA_INVALID.msg",
-                        &[("detail", format!("StateBlock L{idx}('{}') 未登记至 ColdSchemaTable", l.canonical_name))],
+                        &[("detail", format!("StateBlock L{idx}('{}') not registered in ColdSchemaTable", l.canonical_name))],
                     );
                 }
             }
@@ -341,7 +367,7 @@ impl<'a> Verifier<'a> {
             self.err(
                 "E_JBC_COLD_SCHEMA_INVALID",
                 "E_JBC_COLD_SCHEMA_INVALID.msg",
-                &[("detail", "文件头 cold_schema_hash 与 ColdSchemaTable 重算摘要不符".to_string())],
+                &[("detail", "header cold_schema_hash mismatch with ColdSchemaTable".to_string())],
             );
         }
         self.cold_state_layout_ids = covered_state_lids;
@@ -356,7 +382,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_INVALID_LAYOUT",
                     "E_JBC_INVALID_LAYOUT.msg",
-                    &[("detail", format!("L{cur} 引用越界子布局 L{child}"))],
+                    &[("detail", format!("L{cur} references out-of-bounds child layout L{child}"))],
                 );
                 continue;
             }
@@ -392,18 +418,18 @@ impl<'a> Verifier<'a> {
                     &[(
                         "detail",
                         format!(
-                            "效应 E{ei}('{}') 的 is_forbidden_hotfix 标志被篡改（应为 {expected_forbidden}）",
+                            "effect E{ei}('{}') is_forbidden_hotfix mismatch (expected {expected_forbidden})",
                             eff.canonical_id
                         ),
                     )],
                 );
             }
             for m in &eff.methods {
-                if !self.is_valid_reg_ty(m.ret_reg_ty) || m.ret_reg_ty == RegTy::I128Hi {
+                if !self.is_valid_reg_ty(m.ret_reg_ty) || !Self::is_valid_return_reg_ty(m.ret_reg_ty) {
                     self.err(
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
-                        &[("detail", format!("效应方法 '{}.{}' 返回类型非法", eff.canonical_id, m.name))],
+                        &[("detail", format!("{}.{}: ret_reg_ty={:?}", eff.canonical_id, m.name, m.ret_reg_ty))],
                     );
                 }
                 if m.has_sret
@@ -414,7 +440,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
-                        &[("detail", format!("效应方法 '{}.{}' sret 签名非法", eff.canonical_id, m.name))],
+                        &[("detail", format!("effect method '{}.{}' invalid sret signature", eff.canonical_id, m.name))],
                     );
                 }
                 self.check_param_reg_ty_list(
@@ -433,7 +459,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_INVALID_FN",
                     "E_JBC_INVALID_FN.msg",
-                    &[("detail", format!("EffectCallSite[{si}] 引用无效效应/方法"))],
+                    &[("detail", format!("EffectCallSite[{si}] references invalid effect/method"))],
                 );
             }
         }
@@ -451,7 +477,7 @@ impl<'a> Verifier<'a> {
                     "E_JBC_INVALID_FN.msg",
                     &[(
                         "detail",
-                        format!("entry_fn_id={} 无效或签名非 () -> I64", self.m.entry_fn_id),
+                        format!("entry_fn_id={} invalid or signature != () -> I64", self.m.entry_fn_id),
                     )],
                 ),
             }
@@ -459,7 +485,7 @@ impl<'a> Verifier<'a> {
             self.err(
                 "E_JBC_INVALID_FN",
                 "E_JBC_INVALID_FN.msg",
-                &[("detail", "未置位 HAS_MAIN 时 entry_fn_id 必须为 u32::MAX".to_string())],
+                &[("detail", "entry_fn_id must be u32::MAX when HAS_MAIN is unset".to_string())],
             );
         }
 
@@ -470,14 +496,30 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_INVALID_FN",
                     "E_JBC_INVALID_FN.msg",
-                    &[("detail", format!("F{fi}('{}') 含未知 fn_flags", f.name))],
+                    &[("detail", format!("F{fi}('{}') has unknown fn_flags", f.name))],
                 );
+            }
+            if f.code.len() > jbc_limits::MAX_CODE_LEN_PER_FN {
+                self.err(
+                    "E_JBC_LIMIT_EXCEEDED",
+                    "E_JBC_LIMIT_EXCEEDED.msg",
+                    &[("detail", format!("F{fi}({}).code={} > {}", f.name, f.code.len(), jbc_limits::MAX_CODE_LEN_PER_FN))],
+                );
+                continue;
+            }
+            if f.frame_slots.len() > jbc_limits::MAX_FRAME_SLOTS_PER_FN {
+                self.err(
+                    "E_JBC_LIMIT_EXCEEDED",
+                    "E_JBC_LIMIT_EXCEEDED.msg",
+                    &[("detail", format!("F{fi}({}).frame_slots={} > {}", f.name, f.frame_slots.len(), jbc_limits::MAX_FRAME_SLOTS_PER_FN))],
+                );
+                continue;
             }
             if f.reg_types.len() > jbc_limits::MAX_REGS_PER_FN {
                 self.err(
                     "E_JBC_LIMIT_EXCEEDED",
                     "E_JBC_LIMIT_EXCEEDED.msg",
-                    &[("detail", format!("F{fi}('{}') 寄存器数超限", f.name))],
+                    &[("detail", format!("F{fi}({}).regs={} > {}", f.name, f.reg_types.len(), jbc_limits::MAX_REGS_PER_FN))],
                 );
                 continue;
             }
@@ -485,7 +527,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_LIMIT_EXCEEDED",
                     "E_JBC_LIMIT_EXCEEDED.msg",
-                    &[("detail", format!("F{fi}('{}') 帧内存超限", f.name))],
+                    &[("detail", format!("F{fi}({}).frame_mem={} > {}", f.name, f.frame_mem_bytes, jbc_limits::MAX_FRAME_MEM_BYTES))],
                 );
                 continue;
             }
@@ -493,15 +535,15 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_INVALID_FN",
                     "E_JBC_INVALID_FN.msg",
-                    &[("detail", format!("F{fi}('{}') param_reg_slots 超出 reg_types", f.name))],
+                    &[("detail", format!("F{fi}({}).param_reg_slots={} > {}", f.name, f.param_reg_slots, f.reg_types.len()))],
                 );
                 continue;
             }
-            if !self.is_valid_reg_ty(f.ret_reg_ty) || f.ret_reg_ty == RegTy::I128Hi {
+            if !self.is_valid_reg_ty(f.ret_reg_ty) || !Self::is_valid_return_reg_ty(f.ret_reg_ty) {
                 self.err(
                     "E_JBC_INVALID_FN",
                     "E_JBC_INVALID_FN.msg",
-                    &[("detail", format!("F{fi}('{}') 返回寄存器类型非法", f.name))],
+                    &[("detail", format!("F{fi}({}).ret_reg_ty={:?}", f.name, f.ret_reg_ty))],
                 );
             }
             for (ri, &rt) in f.reg_types.iter().enumerate() {
@@ -509,7 +551,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
-                        &[("detail", format!("F{fi}('{}') r{ri} 类型非法", f.name))],
+                        &[("detail", format!("F{fi}('{}') r{ri} invalid RegTy", f.name))],
                     );
                 }
             }
@@ -524,7 +566,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_INVALID_FN",
                     "E_JBC_INVALID_FN.msg",
-                    &[("detail", format!("F{fi}('{}') sret 签名不一致", f.name))],
+                    &[("detail", format!("F{fi}('{}') sret signature mismatch", f.name))],
                 );
             }
 
@@ -536,7 +578,7 @@ impl<'a> Verifier<'a> {
                         "E_JBC_OFFSET_OOB",
                         &f.name,
                         0,
-                        format!("frame_slots[{si}] 引用无效布局 L{}", sl.layout_id),
+                        format!("frame_slots[{si}] references invalid layout L{}", sl.layout_id),
                     );
                     continue;
                 };
@@ -547,12 +589,12 @@ impl<'a> Verifier<'a> {
                         "E_JBC_OFFSET_OOB",
                         &f.name,
                         0,
-                        format!("frame_slots[{si}] 偏移 {off} 与前槽重叠加叠或未按 {align} 对齐"),
+                        format!("frame_slots[{si}] offset {off} overlaps previous slot or misaligned to {align}"),
                     );
                     continue;
                 }
                 let Some(end) = off.checked_add(l.size as u64) else {
-                    self.err_inst("E_JBC_OFFSET_OOB", &f.name, 0, "frame_slot 偏移加法溢出");
+                    self.err_inst("E_JBC_OFFSET_OOB", &f.name, 0, "frame_slot offset addition overflow");
                     continue;
                 };
                 if end > f.frame_mem_bytes as u64 {
@@ -560,7 +602,7 @@ impl<'a> Verifier<'a> {
                         "E_JBC_OFFSET_OOB",
                         &f.name,
                         0,
-                        format!("frame_slots[{si}] 末尾 {end} 越出 frame_mem_bytes={}", f.frame_mem_bytes),
+                        format!("frame_slots[{si}] end {end} exceeds frame_mem_bytes={}", f.frame_mem_bytes),
                     );
                     continue;
                 }
@@ -573,7 +615,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
-                        &[("detail", format!("F{fi}('{}') 引用无效效应 E{eid}", f.name))],
+                        &[("detail", format!("F{fi}('{}') references invalid effect E{eid}", f.name))],
                     );
                 }
             }
@@ -583,7 +625,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
-                        &[("detail", format!("F{fi}('{}') reads_states 含非冷态表布局 L{rid}", f.name))],
+                        &[("detail", format!("F{fi}('{}') reads_states contains non-cold layout L{rid}", f.name))],
                     );
                 }
             }
@@ -595,7 +637,7 @@ impl<'a> Verifier<'a> {
                             "E_JBC_INVALID_FN.msg",
                             &[(
                                 "detail",
-                                format!("F{fi}('{}') 形参 StateView(L{lid}) 未登记在 reads_states 中", f.name),
+                                format!("F{fi}('{}') param StateView(L{lid}) not declared in reads_states", f.name),
                             )],
                         );
                     }
@@ -607,7 +649,7 @@ impl<'a> Verifier<'a> {
                 self.err(
                     "E_JBC_HOTFIX_VIOLATION",
                     "E_JBC_HOTFIX_VIOLATION.msg",
-                    &[("detail", format!("HOTFIX_PACK 含非热更函数 '{}'", f.name))],
+                    &[("detail", format!("HOTFIX_PACK contains non-hotfix fn '{}'", f.name))],
                 );
             }
             if f.module_kind == ModuleKind::Hotfix {
@@ -615,7 +657,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_HOTFIX_VIOLATION",
                         "E_JBC_HOTFIX_VIOLATION.msg",
-                        &[("detail", format!("Hotfix 函数 '{}' 不可为状态机 step", f.name))],
+                        &[("detail", format!("hotfix fn '{}' cannot be state machine step", f.name))],
                     );
                 }
                 for &eid in &f.required_effects {
@@ -630,7 +672,7 @@ impl<'a> Verifier<'a> {
                             "E_JBC_HOTFIX_VIOLATION.msg",
                             &[(
                                 "detail",
-                                format!("Hotfix 函数 '{}' 声明了高危效应 '{}'", f.name, self.m.effects[eid as usize].canonical_id),
+                                format!("hotfix fn '{}' declares forbidden effect '{}'", f.name, self.m.effects[eid as usize].canonical_id),
                             )],
                         );
                     }
@@ -645,7 +687,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_HOTFIX_VIOLATION",
                         "E_JBC_HOTFIX_VIOLATION.msg",
-                        &[("detail", format!("Hotfix 函数 '{}' sret 含冷态或状态机", f.name))],
+                        &[("detail", format!("hotfix fn '{}' sret contains cold state or state machine", f.name))],
                     );
                 }
                 for (si, sl) in f.frame_slots.iter().enumerate() {
@@ -660,7 +702,7 @@ impl<'a> Verifier<'a> {
                             "E_JBC_HOTFIX_VIOLATION.msg",
                             &[(
                                 "detail",
-                                format!("Hotfix 函数 '{}' frame_slots[{si}] 禁止声明含冷态/状态机槽", f.name),
+                                format!("hotfix fn '{}' frame_slots[{si}] forbids cold state/state machine", f.name),
                             )],
                         );
                     }
@@ -678,7 +720,7 @@ impl<'a> Verifier<'a> {
                                 "E_JBC_HOTFIX_VIOLATION.msg",
                                 &[(
                                     "detail",
-                                    format!("Hotfix 函数 '{}' r{ri} 禁止持有冷态/状态机 MutPtr(L{lid})", f.name),
+                                    format!("hotfix fn '{}' r{ri} forbids MutPtr(L{lid}) to cold state/state machine", f.name),
                                 )],
                             );
                         }
@@ -686,6 +728,25 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+    }
+
+    /// 严禁任何指针、冷态视图、切片或孤立 `I128Hi` 作为函数或效应方法的直接返回寄存器类型（闭环 C-01 防退帧悬垂指针与异类型混叠）。
+    const fn is_valid_return_reg_ty(rt: RegTy) -> bool {
+        matches!(
+            rt,
+            RegTy::Void
+                | RegTy::Bool
+                | RegTy::I8
+                | RegTy::I16
+                | RegTy::I32
+                | RegTy::I64
+                | RegTy::U8
+                | RegTy::U16
+                | RegTy::U32
+                | RegTy::U64
+                | RegTy::I128Lo
+                | RegTy::Str
+        )
     }
 
     fn is_valid_reg_ty(&self, rt: RegTy) -> bool {
@@ -711,7 +772,7 @@ impl<'a> Verifier<'a> {
                         self.err(
                             "E_JBC_INVALID_FN",
                             "E_JBC_INVALID_FN.msg",
-                            &[("detail", format!("'{owner}' 形参位置 {i} 的 I128Lo 缺少相邻 I128Hi"))],
+                            &[("detail", format!("'{owner}' param[{i}] I128Lo missing adjacent I128Hi"))],
                         );
                     }
                     i += 2;
@@ -720,7 +781,7 @@ impl<'a> Verifier<'a> {
                     self.err(
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
-                        &[("detail", format!("'{owner}' 形参位置 {i} 出现孤立 I128Hi"))],
+                        &[("detail", format!("'{owner}' param[{i}] orphan I128Hi"))],
                     );
                     i += 1;
                 }
@@ -770,7 +831,7 @@ impl<'a> Verifier<'a> {
                     "E_JBC_INVALID_OPCODE",
                     &fname,
                     pc,
-                    format!("未知操作码 0x{:02x}", dec_op_raw(ins)),
+                    format!("unknown opcode 0x{:02x}", dec_op_raw(ins)),
                 );
                 flows.push(InstFlow {
                     read_handles,
@@ -791,7 +852,7 @@ impl<'a> Verifier<'a> {
                 Opcode::Nop => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || dst != 0 || imm != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Nop 未用位必须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Nop unused fields must be 0");
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -800,7 +861,7 @@ impl<'a> Verifier<'a> {
                 Opcode::Mov => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Mov 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Mov unused fields non-zero");
                     } else if let (Some(dt), Some(at)) = (
                         self.reg_ty(f, dst, pc),
                         self.reg_ty(f, a, pc),
@@ -810,7 +871,7 @@ impl<'a> Verifier<'a> {
                                 "E_JBC_TYPE_MISMATCH",
                                 &fname,
                                 pc,
-                                format!("Mov 仅支持同类型标量/Str/Slice/OptSlice（实际 {at:?} -> {dt:?}）"),
+                                format!("Mov requires matching scalar/Str/Slice/OptSlice ({at:?} -> {dt:?})"),
                             );
                         } else if dt.is_handle() {
                             read_handles.push(a);
@@ -824,7 +885,7 @@ impl<'a> Verifier<'a> {
                 Opcode::MovI128 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "MovI128 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "MovI128 unused fields non-zero");
                     } else {
                         self.check_i128_pair(f, dst, pc);
                         self.check_i128_pair(f, a, pc);
@@ -836,7 +897,7 @@ impl<'a> Verifier<'a> {
                 Opcode::ConstBool => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || imm > 1 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("ConstBool 立即数 {imm} 超出 0/1"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("ConstBool imm={imm} not in 0..=1"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                     }
@@ -847,7 +908,7 @@ impl<'a> Verifier<'a> {
                 Opcode::ConstI32Sign => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstI32Sign aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstI32Sign aux must be 0");
                     } else if let Some(dt) = self.reg_ty(f, dst, pc) {
                         let v = (imm as i32) as i128;
                         let ok = match dt {
@@ -855,12 +916,12 @@ impl<'a> Verifier<'a> {
                             RegTy::I16 => (i16::MIN as i128..=i16::MAX as i128).contains(&v),
                             RegTy::I32 | RegTy::I64 => true,
                             _ => {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ConstI32Sign 目标非有符号整数 {dt:?}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ConstI32Sign dst not signed int: {dt:?}"));
                                 true
                             }
                         };
                         if !ok {
-                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("ConstI32Sign 值 {v} 超出 {dt:?} 值域"));
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("ConstI32Sign value {v} out of range for {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -870,19 +931,19 @@ impl<'a> Verifier<'a> {
                 Opcode::ConstU32Zero => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstU32Zero aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstU32Zero aux must be 0");
                     } else if let Some(dt) = self.reg_ty(f, dst, pc) {
                         let ok = match dt {
                             RegTy::U8 => imm <= u8::MAX as u32,
                             RegTy::U16 => imm <= u16::MAX as u32,
                             RegTy::U32 | RegTy::U64 => true,
                             _ => {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ConstU32Zero 目标非无符号整数 {dt:?}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ConstU32Zero dst not unsigned int: {dt:?}"));
                                 true
                             }
                         };
                         if !ok {
-                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("ConstU32Zero 值 {imm} 超出 {dt:?} 值域"));
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("ConstU32Zero value {imm} out of range for {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -892,14 +953,14 @@ impl<'a> Verifier<'a> {
                 Opcode::Const64 => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Const64 aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Const64 aux must be 0");
                     } else {
                         if (imm as usize) >= self.m.const64.len() {
-                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("const64 索引 {imm} 越界"));
+                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("const64 index {imm} out of bounds"));
                         }
                         if let Some(dt) = self.reg_ty(f, dst, pc) {
                             if !matches!(dt, RegTy::I64 | RegTy::U64) {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("Const64 仅允许写 I64/U64，实际 {dt:?}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("Const64 requires I64/U64 dst, got {dt:?}"));
                             }
                         }
                     }
@@ -910,10 +971,10 @@ impl<'a> Verifier<'a> {
                 Opcode::ConstI128 => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstI128 aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstI128 aux must be 0");
                     } else {
                         if (imm as usize) >= self.m.const128.len() {
-                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("const128 索引 {imm} 越界"));
+                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("const128 index {imm} out of bounds"));
                         }
                         self.check_i128_pair(f, dst, pc);
                     }
@@ -924,10 +985,10 @@ impl<'a> Verifier<'a> {
                 Opcode::ConstStr => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstStr aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ConstStr aux must be 0");
                     } else {
                         if (imm as usize) >= self.m.string_pool.len() {
-                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("string_pool 索引 {imm} 越界"));
+                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("string_pool index {imm} out of bounds"));
                         }
                         if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
                             def_handles.push(dst);
@@ -940,14 +1001,14 @@ impl<'a> Verifier<'a> {
                 Opcode::AsConstPtr => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "AsConstPtr 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "AsConstPtr unused fields non-zero");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         match (dt, at.ptr_layout()) {
                             (RegTy::ConstPtr(dl), Some(al)) if dl == al => {
                                 read_handles.push(a);
                                 def_handles.push(dst);
                             }
-                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("AsConstPtr 类型不匹配 {at:?} -> {dt:?}")),
+                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("AsConstPtr type mismatch {at:?} -> {dt:?}")),
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -957,7 +1018,7 @@ impl<'a> Verifier<'a> {
                 Opcode::AsStateView => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "AsStateView 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "AsStateView unused fields non-zero");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         match (dt, at.ptr_layout()) {
                             (RegTy::StateView(dl), Some(al))
@@ -966,7 +1027,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(a);
                                 def_handles.push(dst);
                             }
-                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("AsStateView 目标须为已登记 StateBlock 视图 {at:?} -> {dt:?}")),
+                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("AsStateView requires registered StateBlock view {at:?} -> {dt:?}")),
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -982,7 +1043,7 @@ impl<'a> Verifier<'a> {
                 | Opcode::RemI64 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > 1 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux={aux} 仅允许 0/1"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux={aux} must be 0/1"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::I64, pc);
                         self.expect_reg_ty(f, a, RegTy::I64, pc);
@@ -995,7 +1056,7 @@ impl<'a> Verifier<'a> {
                 Opcode::NegI64 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > 1 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "NegI64 aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "NegI64 invalid aux/b");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::I64, pc);
                         self.expect_reg_ty(f, a, RegTy::I64, pc);
@@ -1011,7 +1072,7 @@ impl<'a> Verifier<'a> {
                 | Opcode::RemU64 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux 须为 0"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux must be 0"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::U64, pc);
                         self.expect_reg_ty(f, a, RegTy::U64, pc);
@@ -1024,7 +1085,7 @@ impl<'a> Verifier<'a> {
                 Opcode::MulPriceQty | Opcode::MulFixedBps => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux 须为 0"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux must be 0"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::I64, pc);
                         self.expect_reg_ty(f, a, RegTy::I64, pc);
@@ -1037,7 +1098,7 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedFromInt => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > crate::types::MAX_FIXED_SCALE || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("FixedFromInt scale={aux} 或 b 非法"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("FixedFromInt invalid scale={aux} or b"));
                     } else {
                         self.expect_reg_ty(f, a, RegTy::I64, pc);
                         if self.expect_mut_opt_fixed(f, dst, aux, pc) {
@@ -1071,7 +1132,7 @@ impl<'a> Verifier<'a> {
                             self.expect_reg_ty(f, a, rt, pc);
                             self.expect_reg_ty(f, b, rt, pc);
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntBinNarrow aux=0x{aux:02x} 非法")),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntBinNarrow invalid aux=0x{aux:02x}")),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1086,7 +1147,7 @@ impl<'a> Verifier<'a> {
                             self.expect_reg_ty(f, dst, rt, pc);
                             self.expect_reg_ty(f, a, rt, pc);
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "IntNegNarrow aux/b 非法"),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "IntNegNarrow invalid aux/b"),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1108,7 +1169,7 @@ impl<'a> Verifier<'a> {
                             self.expect_reg_ty(f, a, rt, pc);
                             self.expect_reg_ty(f, b, rt, pc);
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntMethod aux=0x{aux:02x} 非法")),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntMethod invalid aux=0x{aux:02x}")),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1127,7 +1188,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(dst);
                             }
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntCheckedBin aux=0x{aux:02x} 非法")),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntCheckedBin invalid aux=0x{aux:02x}")),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1143,7 +1204,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(dst);
                             }
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "IntCheckedAbs aux/b 非法"),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "IntCheckedAbs invalid aux/b"),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1152,7 +1213,7 @@ impl<'a> Verifier<'a> {
                 Opcode::I128Bin => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if ArithOp::from_u8(aux).is_none() {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("I128Bin aux={aux} 非法"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("I128Bin invalid aux={aux}"));
                     } else {
                         self.check_i128_pair(f, dst, pc);
                         self.check_i128_pair(f, a, pc);
@@ -1165,7 +1226,7 @@ impl<'a> Verifier<'a> {
                 Opcode::I128Neg => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128Neg aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128Neg invalid aux/b");
                     } else {
                         self.check_i128_pair(f, dst, pc);
                         self.check_i128_pair(f, a, pc);
@@ -1177,7 +1238,7 @@ impl<'a> Verifier<'a> {
                 Opcode::I128Cmp => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if CmpCond::from_u8(aux).is_none() {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("I128Cmp aux={aux} 非法"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("I128Cmp invalid aux={aux}"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         self.check_i128_pair(f, a, pc);
@@ -1199,7 +1260,7 @@ impl<'a> Verifier<'a> {
                             self.check_i128_pair(f, a, pc);
                             self.check_i128_pair(f, b, pc);
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128Method aux/b 非法"),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128Method invalid aux/b"),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1208,7 +1269,7 @@ impl<'a> Verifier<'a> {
                 Opcode::I128CheckedBin => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if !matches!(ArithOp::from_u8(aux), Some(op) if op != ArithOp::Rem) {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128CheckedBin aux 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128CheckedBin invalid aux");
                     } else {
                         self.check_i128_pair(f, a, pc);
                         self.check_i128_pair(f, b, pc);
@@ -1223,7 +1284,7 @@ impl<'a> Verifier<'a> {
                 Opcode::I128CheckedAbs => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128CheckedAbs aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "I128CheckedAbs invalid aux/b");
                     } else {
                         self.check_i128_pair(f, a, pc);
                         if self.expect_mut_opt_int_or_fixed(f, dst, IntWidth::I128, pc) {
@@ -1249,7 +1310,7 @@ impl<'a> Verifier<'a> {
                                 self.expect_reg_ty(f, dst, RegTy::from_int_width(dw), pc);
                             }
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntWiden aux=0x{aux:02x} 非无损或 b!=0")),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("IntWiden aux=0x{aux:02x} not lossless or b!=0")),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1268,7 +1329,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(dst);
                             }
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "IntTryNarrow aux/b 非法"),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "IntTryNarrow invalid aux/b"),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1279,7 +1340,7 @@ impl<'a> Verifier<'a> {
                 Opcode::NotBool => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "NotBool aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "NotBool invalid aux/b");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         self.expect_reg_ty(f, a, RegTy::Bool, pc);
@@ -1291,7 +1352,7 @@ impl<'a> Verifier<'a> {
                 Opcode::CmpBool => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > 1 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "CmpBool aux 须为 0/1");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "CmpBool aux must be 0/1");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         self.expect_reg_ty(f, a, RegTy::Bool, pc);
@@ -1304,7 +1365,7 @@ impl<'a> Verifier<'a> {
                 Opcode::CmpI64 | Opcode::CmpU64 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if CmpCond::from_u8(aux).is_none() {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux={aux} 非法"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} invalid aux={aux}"));
                     } else {
                         let rt = if op == Opcode::CmpI64 { RegTy::I64 } else { RegTy::U64 };
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
@@ -1334,7 +1395,7 @@ impl<'a> Verifier<'a> {
                             self.expect_reg_ty(f, a, rt, pc);
                             self.expect_reg_ty(f, b, rt, pc);
                         }
-                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "CmpNarrow aux 非法"),
+                        _ => self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "CmpNarrow invalid aux"),
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -1343,7 +1404,7 @@ impl<'a> Verifier<'a> {
                 Opcode::StrEq => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > 1 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrEq aux 须为 0/1");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrEq aux must be 0/1");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         if self.expect_reg_ty(f, a, RegTy::Str, pc) {
@@ -1360,7 +1421,7 @@ impl<'a> Verifier<'a> {
                 Opcode::SliceEq | Opcode::OptSliceEq => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > 1 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux 须为 0/1"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux must be 0/1"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         if let (Some(at), Some(bt)) = (self.reg_ty(f, a, pc), self.reg_ty(f, b, pc)) {
@@ -1375,7 +1436,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(a);
                                 read_handles.push(b);
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 操作数类型不匹配 {at:?}, {bt:?}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} operand type mismatch: {at:?}, {bt:?}"));
                             }
                         }
                     }
@@ -1386,7 +1447,7 @@ impl<'a> Verifier<'a> {
                 Opcode::AggEq => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux > 1 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "AggEq aux 须为 0/1");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "AggEq aux must be 0/1");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         if let (Some(at), Some(bt)) = (self.reg_ty(f, a, pc), self.reg_ty(f, b, pc)) {
@@ -1395,7 +1456,7 @@ impl<'a> Verifier<'a> {
                                     read_handles.push(a);
                                     read_handles.push(b);
                                 }
-                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("AggEq 需同布局指针 {at:?}, {bt:?}")),
+                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("AggEq requires matching layout ptrs: {at:?}, {bt:?}")),
                             }
                         }
                     }
@@ -1408,7 +1469,7 @@ impl<'a> Verifier<'a> {
                 Opcode::Jmp => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || dst != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Jmp aux/dst 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Jmp aux/dst must be 0");
                     } else if let Some(tgt) = self.resolve_jump(pc, imm as i32, code_len, &fname) {
                         succs.push(tgt);
                     }
@@ -1416,7 +1477,7 @@ impl<'a> Verifier<'a> {
                 Opcode::BrIfTrue | Opcode::BrIfFalse => {
                     let (rel24, a, b) = dec_br(ins);
                     if b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} b 须为 0"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} b must be 0"));
                     } else {
                         self.expect_reg_ty(f, a, RegTy::Bool, pc);
                         if let Some(tgt) = self.resolve_jump(pc, rel24, code_len, &fname) {
@@ -1464,7 +1525,7 @@ impl<'a> Verifier<'a> {
                 Opcode::JumpTable => {
                     let (aux, dst, jt_idx) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "JumpTable aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "JumpTable aux must be 0");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::U64, pc);
                         match self.m.jump_tables.get(jt_idx as usize) {
@@ -1475,14 +1536,14 @@ impl<'a> Verifier<'a> {
                                             "E_JBC_BAD_JUMP",
                                             &fname,
                                             pc,
-                                            format!("JumpTable[{jt_idx}][{ti}] 目标 {tpc} 越界"),
+                                            format!("JumpTable[{jt_idx}][{ti}] target {tpc} out of bounds"),
                                         );
                                     } else {
                                         succs.push(tpc as usize);
                                     }
                                 }
                             }
-                            None => self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("JumpTable 索引 {jt_idx} 越界")),
+                            None => self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("JumpTable index {jt_idx} out of bounds")),
                         }
                     }
                 }
@@ -1491,18 +1552,18 @@ impl<'a> Verifier<'a> {
                 Opcode::FrameSlotPtr => {
                     let (aux, dst, slot_idx) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FrameSlotPtr aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FrameSlotPtr aux must be 0");
                     } else if let Some(dt) = self.reg_ty(f, dst, pc) {
                         match (dt, f.frame_slots.get(slot_idx as usize)) {
                             (RegTy::MutPtr(dl), Some(sl)) if dl == sl.layout_id => {
                                 def_handles.push(dst);
                             }
-                            (_, None) => self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("frame_slots 索引 {slot_idx} 越界")),
+                            (_, None) => self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("frame_slots index {slot_idx} out of bounds")),
                             (dt, Some(sl)) => self.err_inst(
                                 "E_JBC_TYPE_MISMATCH",
                                 &fname,
                                 pc,
-                                format!("FrameSlotPtr 目标 {dt:?} 与槽布局 L{} 不符", sl.layout_id),
+                                format!("FrameSlotPtr dst {dt:?} != slot layout L{}", sl.layout_id),
                             ),
                         }
                     }
@@ -1514,7 +1575,7 @@ impl<'a> Verifier<'a> {
                     let (dst, base, off24) = dec_ptr_off(ins);
                     if let (Some(dt), Some(bt)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, base, pc)) {
                         if op == Opcode::FieldMutPtr && bt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "FieldMutPtr 禁止以只读指针或 StateView 为基址");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "FieldMutPtr forbids ConstPtr/StateView base");
                         } else {
                             let (base_lid_opt, dst_lid_opt) = match (op, bt, dt) {
                                 (Opcode::FieldMutPtr, RegTy::MutPtr(bl), RegTy::MutPtr(dl)) => {
@@ -1534,15 +1595,15 @@ impl<'a> Verifier<'a> {
                                             read_handles.push(base);
                                             def_handles.push(dst);
                                         } else if fields.iter().any(|x| x.offset == off24) {
-                                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 偏移 {off24} 字段布局与 L{dl} 不符"));
+                                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} offset {off24} field layout != L{dl}"));
                                         } else {
-                                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("{op:?} 偏移 {off24} 未命中 '{}' 任何声明字段", lay.canonical_name));
+                                            self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("{op:?} offset {off24} matches no field in '{}'", lay.canonical_name));
                                         }
                                     } else {
-                                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 仅限积类型 Struct/StateBlock（实际 '{}'）", lay.canonical_name));
+                                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} requires Struct/StateBlock, got '{}'", lay.canonical_name));
                                     }
                                 }
-                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 指针类型不匹配 {bt:?} -> {dt:?}")),
+                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} ptr type mismatch {bt:?} -> {dt:?}")),
                             }
                         }
                     }
@@ -1553,7 +1614,7 @@ impl<'a> Verifier<'a> {
                 Opcode::LoadVal => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LoadVal aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LoadVal invalid aux/b");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         match at.ptr_layout().and_then(|lid| RegTy::from_leaf_layout_kind(&self.m.layouts[lid as usize].kind)) {
                             Some(RegTy::I128Lo) => {
@@ -1566,7 +1627,7 @@ impl<'a> Verifier<'a> {
                                     def_handles.push(dst);
                                 }
                             }
-                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LoadVal 需指向匹配叶类型 {at:?} -> {dt:?}")),
+                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LoadVal leaf type mismatch {at:?} -> {dt:?}")),
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1576,10 +1637,10 @@ impl<'a> Verifier<'a> {
                 Opcode::StoreVal => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StoreVal aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StoreVal invalid aux/b");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         if dt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "StoreVal 禁止写入只读指针或 StateView");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "StoreVal forbids ConstPtr/StateView dst");
                         } else if let RegTy::MutPtr(lid) = dt {
                             match RegTy::from_leaf_layout_kind(&self.m.layouts[lid as usize].kind) {
                                 Some(RegTy::I128Lo) => {
@@ -1592,10 +1653,10 @@ impl<'a> Verifier<'a> {
                                         read_handles.push(a);
                                     }
                                 }
-                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("StoreVal 叶类型不匹配 {at:?} -> {dt:?}")),
+                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("StoreVal leaf type mismatch {at:?} -> {dt:?}")),
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("StoreVal 目标须为 MutPtr，实际 {dt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("StoreVal dst must be MutPtr, got {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1605,21 +1666,21 @@ impl<'a> Verifier<'a> {
                 Opcode::ZeroMem => {
                     let (aux, dst, size) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ZeroMem aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ZeroMem aux must be 0");
                     } else if let Some(dt) = self.reg_ty(f, dst, pc) {
                         if dt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "ZeroMem 禁止写入只读指针或 StateView");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "ZeroMem forbids ConstPtr/StateView dst");
                         } else if let RegTy::MutPtr(lid) = dt {
                             let lay = &self.m.layouts[lid as usize];
                             if matches!(lay.kind, LayoutKind::StateMachine { .. }) {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "ZeroMem 禁止直接清零 StateMachine");
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "ZeroMem forbids zeroing StateMachine");
                             } else if size != lay.size {
-                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("ZeroMem size={size} 与布局 L{lid} 尺寸 {} 不符", lay.size));
+                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("ZeroMem size={size} != layout L{lid} size {}", lay.size));
                             } else {
                                 read_handles.push(dst);
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ZeroMem 目标须为 MutPtr，实际 {dt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ZeroMem dst must be MutPtr, got {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1630,18 +1691,18 @@ impl<'a> Verifier<'a> {
                     let (dst, src, len24) = dec_ptr_off(ins);
                     if let (Some(dt), Some(st)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, src, pc)) {
                         if dt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "CopyBytes 目标禁止为只读指针或 StateView");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "CopyBytes forbids ConstPtr/StateView dst");
                         } else if let (RegTy::MutPtr(dl), Some(sl)) = (dt, st.ptr_layout()) {
                             if dl != sl {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("CopyBytes 布局不匹配 L{sl} -> L{dl}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("CopyBytes layout mismatch L{sl} -> L{dl}"));
                             } else if len24 != self.m.layouts[dl as usize].size {
-                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("CopyBytes 长度 {len24} 与布局尺寸 {} 不符", self.m.layouts[dl as usize].size));
+                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("CopyBytes len={len24} != layout size {}", self.m.layouts[dl as usize].size));
                             } else {
                                 read_handles.push(dst);
                                 read_handles.push(src);
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("CopyBytes 操作数非指针 {st:?} -> {dt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("CopyBytes operands not ptrs: {st:?} -> {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1676,7 +1737,7 @@ impl<'a> Verifier<'a> {
                                 def_handles.push(dst);
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 基址非指针 {bt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} base not ptr: {bt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1698,7 +1759,7 @@ impl<'a> Verifier<'a> {
                     let exp_rt = store_off_reg_ty(op);
                     if let Some(bt) = self.reg_ty(f, base, pc) {
                         if bt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, format!("{op:?} 禁止写入只读指针或 StateView"));
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, format!("{op:?} forbids ConstPtr/StateView dst"));
                         } else if let RegTy::MutPtr(bl) = bt {
                             self.check_product_field_leaf(f, bl, off24, exp_rt, pc, op);
                             if exp_rt == RegTy::I128Lo {
@@ -1711,7 +1772,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(val_reg);
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 基址须为 MutPtr，实际 {bt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} base must be MutPtr, got {bt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1723,14 +1784,14 @@ impl<'a> Verifier<'a> {
                 Opcode::ReadTag => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ReadTag aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "ReadTag invalid aux/b");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::U64, pc);
                         if let Some(at) = self.reg_ty(f, a, pc) {
                             if at.ptr_layout().is_some_and(|l| self.m.layouts[l as usize].is_sum()) {
                                 read_handles.push(a);
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ReadTag 需指向和类型，实际 {at:?}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ReadTag requires sum ptr, got {at:?}"));
                             }
                         }
                     }
@@ -1741,17 +1802,17 @@ impl<'a> Verifier<'a> {
                 Opcode::InitVariant => {
                     let (aux, dst, var_idx) = dec_ri(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "InitVariant aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "InitVariant aux must be 0");
                     } else if let Some(dt) = self.reg_ty(f, dst, pc) {
                         if dt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "InitVariant 禁止写入只读指针或 StateView");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "InitVariant forbids ConstPtr/StateView dst");
                         } else if let RegTy::MutPtr(lid) = dt {
                             let lay = &self.m.layouts[lid as usize];
                             if is_hotfix && lay.contains_state_or_sm() {
-                                self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, "Hotfix 禁止 InitVariant 冷态/状态机");
+                                self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, "hotfix forbids InitVariant on cold state/state machine");
                             } else if let Some(vcount) = lay.sum_variant_count() {
                                 if (var_idx as usize) >= vcount {
-                                    self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("InitVariant var_idx={var_idx} 越界（共 {vcount} 变体）"));
+                                    self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("InitVariant var_idx={var_idx} out of bounds (variants={vcount})"));
                                 } else {
                                     // StateMachine 除专属 step_fn_id 外仅允许构造 variants[0] 初态（闭环 R2-m01）
                                     if let LayoutKind::StateMachine { step_fn_id, .. } = lay.kind {
@@ -1760,17 +1821,17 @@ impl<'a> Verifier<'a> {
                                                 "E_JBC_TYPE_MISMATCH",
                                                 &fname,
                                                 pc,
-                                                format!("非 step 函数禁止构造状态机非初态 var_idx={var_idx}"),
+                                                format!("non-step fn forbids constructing non-initial state var_idx={var_idx}"),
                                             );
                                         }
                                     }
                                     read_handles.push(dst);
                                 }
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("InitVariant 目标 L{lid} 非和类型"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("InitVariant target L{lid} is not sum type"));
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("InitVariant 目标须为 MutPtr，实际 {dt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("InitVariant dst must be MutPtr, got {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1781,11 +1842,11 @@ impl<'a> Verifier<'a> {
                     let (src_reg, base, var12, fld12) = dec_ptr_var(ins);
                     if let (Some(st), Some(bt)) = (self.reg_ty(f, src_reg, pc), self.reg_ty(f, base, pc)) {
                         if bt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "VariantStoreField 禁止写入只读指针或 StateView");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "VariantStoreField forbids ConstPtr/StateView base");
                         } else if let RegTy::MutPtr(sum_lid) = bt {
                             let sum_lay = &self.m.layouts[sum_lid as usize];
                             if is_hotfix && sum_lay.contains_state_or_sm() {
-                                self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, "Hotfix 禁止 VariantStoreField 冷态/状态机");
+                                self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, "hotfix forbids VariantStoreField on cold state/state machine");
                             } else if let Some((_, fld_lid)) = sum_lay.sum_variant_field(var12 as usize, fld12 as usize) {
                                 let fld_lay = &self.m.layouts[fld_lid as usize];
                                 if let Some(leaf_rt) = RegTy::from_leaf_layout_kind(&fld_lay.kind) {
@@ -1802,13 +1863,13 @@ impl<'a> Verifier<'a> {
                                     read_handles.push(base);
                                     read_handles.push(src_reg);
                                 } else {
-                                    self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("VariantStoreField 聚合源须为 Ptr(L{fld_lid})，实际 {st:?}"));
+                                    self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("VariantStoreField agg src must be Ptr(L{fld_lid}), got {st:?}"));
                                 }
                             } else {
-                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("VariantStoreField (var={var12}, fld={fld12}) 越界"));
+                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("VariantStoreField (var={var12}, fld={fld12}) out of bounds"));
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("VariantStoreField 基址须为 MutPtr，实际 {bt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("VariantStoreField base must be MutPtr, got {bt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1849,14 +1910,14 @@ impl<'a> Verifier<'a> {
                                         "E_JBC_TYPE_MISMATCH",
                                         &fname,
                                         pc,
-                                        format!("VariantLoadField 目标不合法 {dt:?}（字段 L{fld_lid}）"),
+                                        format!("VariantLoadField invalid dst {dt:?} (field L{fld_lid})"),
                                     );
                                 }
                             } else {
-                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("VariantLoadField (var={var12}, fld={fld12}) 越界"));
+                                self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("VariantLoadField (var={var12}, fld={fld12}) out of bounds"));
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("VariantLoadField 基址非指针 {bt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("VariantLoadField base not ptr: {bt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1878,7 +1939,7 @@ impl<'a> Verifier<'a> {
                                 read_handles.push(base);
                                 def_handles.push(dst);
                             }
-                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ArrayAsSlice 类型或长度不匹配 {bt:?} -> {dt:?} (len={len24})")),
+                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("ArrayAsSlice type/len mismatch {bt:?} -> {dt:?} (len={len24})")),
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1888,12 +1949,12 @@ impl<'a> Verifier<'a> {
                 Opcode::ElemMutPtr | Opcode::ElemConstPtr => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux 须为 0"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} aux must be 0"));
                     } else {
                         self.expect_reg_ty(f, b, RegTy::U64, pc);
                         if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                             if op == Opcode::ElemMutPtr && (at.is_readonly_ptr() || matches!(at, RegTy::Slice(_))) {
-                                self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "ElemMutPtr 禁止从只读指针/Slice 派生可变元素指针");
+                                self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "ElemMutPtr forbids ConstPtr/StateView/Slice base");
                             } else {
                                 let elem_opt = match at {
                                     RegTy::MutPtr(l) | RegTy::ConstPtr(l) | RegTy::StateView(l) => {
@@ -1914,7 +1975,7 @@ impl<'a> Verifier<'a> {
                                     read_handles.push(a);
                                     def_handles.push(dst);
                                 } else {
-                                    self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} 类型不匹配 {at:?} -> {dt:?}"));
+                                    self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("{op:?} type mismatch {at:?} -> {dt:?}"));
                                 }
                             }
                         }
@@ -1926,14 +1987,14 @@ impl<'a> Verifier<'a> {
                 Opcode::SliceLen => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "SliceLen aux/b 非法");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "SliceLen invalid aux/b");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::U64, pc);
                         if let Some(at) = self.reg_ty(f, a, pc) {
                             if matches!(at, RegTy::Slice(_)) {
                                 read_handles.push(a);
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("SliceLen 需 Slice，实际 {at:?}"));
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("SliceLen requires Slice, got {at:?}"));
                             }
                         }
                     }
@@ -1944,11 +2005,11 @@ impl<'a> Verifier<'a> {
                 Opcode::SliceSub => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "SliceSub aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "SliceSub aux must be 0");
                     } else {
                         // 验证相邻 (b, b+1) == (U64, U64)
                         if (b as usize) + 1 >= num_regs {
-                            self.err_inst("E_JBC_REG_OOB", &fname, pc, format!("SliceSub 范围对 (r{b}, r{}) 越界", (b as usize) + 1));
+                            self.err_inst("E_JBC_REG_OOB", &fname, pc, format!("SliceSub range pair (r{b}, r{}) out of bounds", (b as usize) + 1));
                         } else {
                             self.expect_reg_ty(f, b, RegTy::U64, pc);
                             self.expect_reg_ty(f, b + 1, RegTy::U64, pc);
@@ -1959,7 +2020,7 @@ impl<'a> Verifier<'a> {
                                     read_handles.push(a);
                                     def_handles.push(dst);
                                 }
-                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("SliceSub 类型不匹配 {at:?} -> {dt:?}")),
+                                _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("SliceSub type mismatch {at:?} -> {dt:?}")),
                             }
                         }
                     }
@@ -1970,12 +2031,12 @@ impl<'a> Verifier<'a> {
                 Opcode::OptSliceNone => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || imm != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceNone 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceNone unused fields non-zero");
                     } else if let Some(dt) = self.reg_ty(f, dst, pc) {
                         if matches!(dt, RegTy::OptSlice(_)) {
                             def_handles.push(dst);
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("OptSliceNone 目标非 OptSlice {dt:?}"));
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("OptSliceNone dst not OptSlice: {dt:?}"));
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -1985,14 +2046,14 @@ impl<'a> Verifier<'a> {
                 Opcode::OptSliceSome => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceSome 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceSome unused fields non-zero");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         match (dt, at) {
                             (RegTy::OptSlice(dl), RegTy::Slice(al)) if dl == al => {
                                 read_handles.push(a);
                                 def_handles.push(dst);
                             }
-                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "OptSliceSome 类型不匹配"),
+                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "OptSliceSome type mismatch"),
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -2002,14 +2063,14 @@ impl<'a> Verifier<'a> {
                 Opcode::OptSliceIsSome => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceIsSome 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceIsSome unused fields non-zero");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         if let Some(at) = self.reg_ty(f, a, pc) {
                             if matches!(at, RegTy::OptSlice(_)) {
                                 read_handles.push(a);
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "OptSliceIsSome 需 OptSlice");
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "OptSliceIsSome requires OptSlice");
                             }
                         }
                     }
@@ -2020,14 +2081,14 @@ impl<'a> Verifier<'a> {
                 Opcode::OptSliceUnwrap => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceUnwrap 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "OptSliceUnwrap unused fields non-zero");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         match (dt, at) {
                             (RegTy::Slice(dl), RegTy::OptSlice(al)) if dl == al => {
                                 read_handles.push(a);
                                 def_handles.push(dst);
                             }
-                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "OptSliceUnwrap 类型不匹配"),
+                            _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "OptSliceUnwrap type mismatch"),
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -2039,7 +2100,7 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedStrFromStr => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrFromStr 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrFromStr unused fields non-zero");
                     } else {
                         if self.expect_reg_ty(f, a, RegTy::Str, pc) {
                             read_handles.push(a);
@@ -2055,14 +2116,14 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedStrFromAscii => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrFromAscii 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrFromAscii unused fields non-zero");
                     } else {
                         if let Some(at) = self.reg_ty(f, a, pc) {
                             let ok = matches!(at, RegTy::Slice(el) if matches!(self.m.layouts[el as usize].kind, LayoutKind::Int(IntWidth::U8)));
                             if ok {
                                 read_handles.push(a);
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "FixedStrFromAscii 需 Slice<U8>");
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "FixedStrFromAscii requires Slice<U8>");
                             }
                         }
                         if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::FixedStr { .. })) {
@@ -2076,7 +2137,7 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedStrLen => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrLen 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrLen unused fields non-zero");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::U64, pc);
                         if self.expect_ptr_matching(f, a, pc, |k| matches!(k, LayoutKind::FixedStr { .. })) {
@@ -2090,7 +2151,7 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedStrByteAt => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrByteAt aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrByteAt aux must be 0");
                     } else {
                         self.expect_reg_ty(f, b, RegTy::U64, pc);
                         if self.expect_ptr_matching(f, a, pc, |k| matches!(k, LayoutKind::FixedStr { .. })) {
@@ -2107,19 +2168,19 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedStrToUpper => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrToUpper 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrToUpper unused fields non-zero");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
                         if dt.is_readonly_ptr() {
-                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "FixedStrToUpper 目标不可只读");
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "FixedStrToUpper forbids readonly dst");
                         } else if let (RegTy::MutPtr(dl), Some(al)) = (dt, at.ptr_layout()) {
                             if dl == al && matches!(self.m.layouts[dl as usize].kind, LayoutKind::FixedStr { .. }) {
                                 read_handles.push(dst);
                                 read_handles.push(a);
                             } else {
-                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "FixedStrToUpper 需同容量 FixedStr");
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "FixedStrToUpper requires equal-cap FixedStr");
                             }
                         } else {
-                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "FixedStrToUpper 指针类型错误");
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "FixedStrToUpper invalid ptr types");
                         }
                     }
                     if let Some(n) = fallthrough {
@@ -2129,7 +2190,7 @@ impl<'a> Verifier<'a> {
                 Opcode::FixedStrEqStr => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrEqStr aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "FixedStrEqStr aux must be 0");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         if self.expect_ptr_matching(f, a, pc, |k| matches!(k, LayoutKind::FixedStr { .. })) {
@@ -2146,7 +2207,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufLen => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufLen 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufLen unused fields non-zero");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::U64, pc);
                         if self.expect_ptr_matching(f, a, pc, |k| matches!(k, LayoutKind::RingBuf { .. })) {
@@ -2160,7 +2221,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufGet => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufGet aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufGet aux must be 0");
                     } else {
                         self.expect_reg_ty(f, b, RegTy::U64, pc);
                         if let Some(el) = self.ringbuf_elem_layout(f, a, false, pc) {
@@ -2177,7 +2238,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufLast => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufLast 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufLast unused fields non-zero");
                     } else if let Some(el) = self.ringbuf_elem_layout(f, a, false, pc) {
                         read_handles.push(a);
                         if self.expect_mut_opt_of(f, dst, el, pc) {
@@ -2191,7 +2252,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufPushOverwrite => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufPushOverwrite aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufPushOverwrite aux must be 0");
                     } else if let Some(el) = self.ringbuf_elem_layout(f, a, true, pc) {
                         read_handles.push(a);
                         if self.expect_mut_opt_of(f, dst, el, pc) {
@@ -2208,7 +2269,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufTryPush => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufTryPush aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufTryPush aux must be 0");
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                         if let Some(el) = self.ringbuf_elem_layout(f, a, true, pc) {
@@ -2225,7 +2286,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufPopFront => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufPopFront 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufPopFront unused fields non-zero");
                     } else if let Some(el) = self.ringbuf_elem_layout(f, a, true, pc) {
                         read_handles.push(a);
                         if self.expect_mut_opt_of(f, dst, el, pc) {
@@ -2239,7 +2300,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufClear => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || dst != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufClear 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufClear unused fields non-zero");
                     } else if self.ringbuf_elem_layout(f, a, true, pc).is_some() {
                         read_handles.push(a);
                     }
@@ -2250,7 +2311,7 @@ impl<'a> Verifier<'a> {
                 Opcode::RingBufElemConstPtr => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufElemConstPtr aux 须为 0");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RingBufElemConstPtr aux must be 0");
                     } else {
                         self.expect_reg_ty(f, b, RegTy::U64, pc);
                         if let Some(el) = self.ringbuf_elem_layout(f, a, false, pc) {
@@ -2269,7 +2330,7 @@ impl<'a> Verifier<'a> {
                 Opcode::Call => {
                     let (dst, arg_base, fn_id) = dec_call(ins);
                     let Some(callee) = self.m.functions.get(fn_id as usize) else {
-                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, format!("Call 目标 F{fn_id} 越界"));
+                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, format!("Call target F{fn_id} out of bounds"));
                         flows.push(InstFlow {
                             read_handles,
                             def_handles,
@@ -2279,7 +2340,7 @@ impl<'a> Verifier<'a> {
                     };
                     let pslots = callee.param_reg_slots as usize;
                     if (arg_base as usize) + pslots > num_regs {
-                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "Call 实参窗口越界");
+                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "Call arg window out of bounds");
                     } else {
                         for k in 0..pslots {
                             let caller_r = arg_base + k as u16;
@@ -2290,7 +2351,7 @@ impl<'a> Verifier<'a> {
                                     "E_JBC_CALL_MISMATCH",
                                     &fname,
                                     pc,
-                                    format!("Call 实参 #{k} 类型不符（期望 {pt:?}，实际 {ct:?}）"),
+                                    format!("Call arg #{k} type mismatch (expected {pt:?}, got {ct:?})"),
                                 );
                             } else if ct.is_handle() {
                                 read_handles.push(caller_r);
@@ -2306,7 +2367,7 @@ impl<'a> Verifier<'a> {
                                 "E_JBC_EFFECT_VIOLATION",
                                 &fname,
                                 pc,
-                                format!("调用 '{}' 需要效应 E{req_eff} 但当前函数未声明", callee.name),
+                                format!("call to '{}' requires undeclared effect E{req_eff}", callee.name),
                             );
                         }
                     }
@@ -2317,7 +2378,7 @@ impl<'a> Verifier<'a> {
                                 "E_JBC_CALL_MISMATCH",
                                 &fname,
                                 pc,
-                                format!("调用 '{}' 需要 reads L{req_st} 但当前函数未声明", callee.name),
+                                format!("call to '{}' requires undeclared reads L{req_st}", callee.name),
                             );
                         }
                     }
@@ -2329,12 +2390,15 @@ impl<'a> Verifier<'a> {
                                 .layouts
                                 .get(callee.sret_layout_id as usize)
                                 .is_some_and(|l| l.contains_state_or_sm());
-                        if (callee.fn_flags & fn_flags::IS_SM_STEP) != 0 || returns_state {
+                        if (callee.fn_flags & fn_flags::IS_SM_STEP) != 0
+                            || returns_state
+                            || !Self::is_valid_return_reg_ty(callee.ret_reg_ty)
+                        {
                             self.err_inst(
                                 "E_JBC_HOTFIX_VIOLATION",
                                 &fname,
                                 pc,
-                                format!("Hotfix 函数禁止调用有状态或 step 函数 '{}'", callee.name),
+                                format!("hotfix fn forbids calling stateful/step fn '{}'", callee.name),
                             );
                         }
                     }
@@ -2345,7 +2409,7 @@ impl<'a> Verifier<'a> {
                 Opcode::EffectCall => {
                     let (dst, arg_base, site_id) = dec_call(ins);
                     let Some(cs) = self.m.effect_call_sites.get(site_id as usize) else {
-                        self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("EffectCall 点 {site_id} 越界"));
+                        self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("EffectCall site {site_id} out of bounds"));
                         flows.push(InstFlow {
                             read_handles,
                             def_handles,
@@ -2358,13 +2422,13 @@ impl<'a> Verifier<'a> {
                             "E_JBC_EFFECT_VIOLATION",
                             &fname,
                             pc,
-                            format!("函数未声明效应 E{}", cs.eff_id),
+                            format!("fn missing required effect E{}", cs.eff_id),
                         );
                     }
                     let method = &self.m.effects[cs.eff_id as usize].methods[cs.method_idx as usize];
                     let pslots = method.param_reg_tys.len();
                     if (arg_base as usize) + pslots > num_regs {
-                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "EffectCall 实参窗口越界");
+                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "EffectCall arg window out of bounds");
                     } else {
                         for (k, &pt) in method.param_reg_tys.iter().enumerate() {
                             let caller_r = arg_base + k as u16;
@@ -2374,7 +2438,7 @@ impl<'a> Verifier<'a> {
                                     "E_JBC_CALL_MISMATCH",
                                     &fname,
                                     pc,
-                                    format!("EffectCall 实参 #{k} 类型不符（期望 {pt:?}，实际 {ct:?}）"),
+                                    format!("EffectCall arg #{k} type mismatch (expected {pt:?}, got {ct:?})"),
                                 );
                             } else if ct.is_handle() {
                                 read_handles.push(caller_r);
@@ -2389,9 +2453,9 @@ impl<'a> Verifier<'a> {
                 Opcode::Ret => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || dst != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Ret 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "Ret unused fields non-zero");
                     } else if matches!(f.ret_reg_ty, RegTy::Void | RegTy::I128Lo | RegTy::I128Hi) {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("Ret 与函数返回类型 {:?} 不匹配", f.ret_reg_ty));
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("Ret mismatches fn ret_reg_ty {:?}", f.ret_reg_ty));
                     } else if self.expect_reg_ty(f, a, f.ret_reg_ty, pc) && f.ret_reg_ty.is_handle() {
                         read_handles.push(a);
                     }
@@ -2399,9 +2463,9 @@ impl<'a> Verifier<'a> {
                 Opcode::RetI128 => {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     if aux != 0 || dst != 0 || b != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RetI128 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RetI128 unused fields non-zero");
                     } else if f.ret_reg_ty != RegTy::I128Lo {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "RetI128 与非 I128 返回函数不匹配");
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "RetI128 on non-I128 returning fn");
                     } else {
                         self.check_i128_pair(f, a, pc);
                     }
@@ -2409,21 +2473,21 @@ impl<'a> Verifier<'a> {
                 Opcode::RetVoid => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || dst != 0 || imm != 0 {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RetVoid 未用位非零");
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "RetVoid unused fields non-zero");
                     } else if f.ret_reg_ty != RegTy::Void {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("RetVoid 与非 Void 返回 {:?} 不匹配", f.ret_reg_ty));
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("RetVoid mismatches non-Void ret_reg_ty {:?}", f.ret_reg_ty));
                     }
                 }
                 Opcode::Trap => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || dst != 0 || TrapKind::from_u32(imm).is_none() {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("Trap 非法参数 aux={aux} dst={dst} kind={imm}"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("Trap invalid args aux={aux} dst={dst} kind={imm}"));
                     }
                 }
                 Opcode::AssertTrue => {
                     let (aux, dst, imm) = dec_ri(ins);
                     if aux != 0 || TrapKind::from_u32(imm).is_none() {
-                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("AssertTrue 非法 aux={aux} kind={imm}"));
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("AssertTrue invalid aux={aux} kind={imm}"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
                     }
@@ -2634,7 +2698,7 @@ impl<'a> Verifier<'a> {
         match f.reg_types.get(r as usize) {
             Some(&rt) => Some(rt),
             None => {
-                self.err_inst("E_JBC_REG_OOB", &f.name, pc, format!("寄存器 r{r} 越界（共 {} 个）", f.reg_types.len()));
+                self.err_inst("E_JBC_REG_OOB", &f.name, pc, format!("reg r{r} out of bounds (count={})", f.reg_types.len()));
                 None
             }
         }
@@ -2648,7 +2712,7 @@ impl<'a> Verifier<'a> {
                     "E_JBC_TYPE_MISMATCH",
                     &f.name,
                     pc,
-                    format!("r{r} 期望 {expected:?}，实际 {actual:?}"),
+                    format!("r{r} expected {expected:?}, got {actual:?}"),
                 );
                 false
             }
@@ -2659,7 +2723,7 @@ impl<'a> Verifier<'a> {
     fn check_i128_pair(&mut self, f: &JbcFunc, lo: u16, pc: usize) -> bool {
         let hi = (lo as usize) + 1;
         if hi >= f.reg_types.len() {
-            self.err_inst("E_JBC_REG_OOB", &f.name, pc, format!("I128 寄存器对 (r{lo}, r{hi}) 越界"));
+            self.err_inst("E_JBC_REG_OOB", &f.name, pc, format!("I128 reg pair (r{lo}, r{hi}) out of bounds"));
             return false;
         }
         if f.reg_types[lo as usize] != RegTy::I128Lo || f.reg_types[hi] != RegTy::I128Hi {
@@ -2668,7 +2732,7 @@ impl<'a> Verifier<'a> {
                 &f.name,
                 pc,
                 format!(
-                    "I128 寄存器对 (r{lo}, r{hi}) 实际为 ({:?}, {:?})",
+                    "I128 reg pair (r{lo}, r{hi}) has types ({:?}, {:?})",
                     f.reg_types[lo as usize], f.reg_types[hi]
                 ),
             );
@@ -2680,7 +2744,7 @@ impl<'a> Verifier<'a> {
     fn resolve_jump(&mut self, pc: usize, rel: i32, code_len: usize, fname: &str) -> Option<usize> {
         let tgt = (pc as i64) + 1 + (rel as i64);
         if tgt < 0 || tgt >= code_len as i64 {
-            self.err_inst("E_JBC_BAD_JUMP", fname, pc, format!("跳转目标 {tgt} 超出 0..{code_len}"));
+            self.err_inst("E_JBC_BAD_JUMP", fname, pc, format!("branch target {tgt} outside 0..{code_len}"));
             None
         } else {
             Some(tgt as usize)
@@ -2702,7 +2766,7 @@ impl<'a> Verifier<'a> {
                 "E_JBC_TYPE_MISMATCH",
                 &f.name,
                 pc,
-                format!("{op:?} 仅限积类型 Struct/StateBlock（实际 '{}'）", lay.canonical_name),
+                format!("{op:?} requires Struct/StateBlock, got '{}'", lay.canonical_name),
             );
             return;
         };
@@ -2711,7 +2775,7 @@ impl<'a> Verifier<'a> {
                 "E_JBC_OFFSET_OOB",
                 &f.name,
                 pc,
-                format!("{op:?} 偏移 {off24} 未命中 '{}' 任何字段", lay.canonical_name),
+                format!("{op:?} offset {off24} matches no field in '{}'", lay.canonical_name),
             );
             return;
         };
@@ -2721,7 +2785,7 @@ impl<'a> Verifier<'a> {
                 "E_JBC_TYPE_MISMATCH",
                 &f.name,
                 pc,
-                format!("{op:?} 字段 '{}' 类型为 {fl_rt:?}，与指令期望 {exp_rt:?} 不符", fd.name),
+                format!("{op:?} field '{}' type {fl_rt:?} != expected {exp_rt:?}", fd.name),
             );
         }
     }
@@ -2737,7 +2801,7 @@ impl<'a> Verifier<'a> {
             return false;
         };
         if dt.is_readonly_ptr() {
-            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, "Option 输出槽禁止为只读指针");
+            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, "Option output slot forbids readonly ptr");
             return false;
         }
         if let RegTy::MutPtr(lid) = dt {
@@ -2747,7 +2811,7 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{dst} 须为匹配的 MutPtr(Option<T>)，实际 {dt:?}"));
+        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{dst} must be matching MutPtr(Option<T>), got {dt:?}"));
         false
     }
 
@@ -2779,7 +2843,7 @@ impl<'a> Verifier<'a> {
             return false;
         };
         if dt.is_readonly_ptr() {
-            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, "Option 输出槽禁止为只读指针");
+            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, "Option output slot forbids readonly ptr");
             return false;
         }
         if let RegTy::MutPtr(lid) = dt {
@@ -2789,7 +2853,7 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{dst} 须为 MutPtr(Option<L{elem_lid}>)，实际 {dt:?}"));
+        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{dst} must be MutPtr(Option<L{elem_lid}>), got {dt:?}"));
         false
     }
 
@@ -2808,7 +2872,7 @@ impl<'a> Verifier<'a> {
                 return true;
             }
         }
-        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{r} 指针布局不匹配，实际 {rt:?}"));
+        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{r} ptr layout mismatch: {rt:?}"));
         false
     }
 
@@ -2821,7 +2885,7 @@ impl<'a> Verifier<'a> {
     ) -> Option<LayoutId> {
         let rt = self.reg_ty(f, r, pc)?;
         if require_mut && rt.is_readonly_ptr() {
-            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, "RingBuf 可变操作禁止作用于只读指针或 StateView");
+            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, "RingBuf mut op forbids ConstPtr/StateView");
             return None;
         }
         let lid = if require_mut {
@@ -2837,7 +2901,7 @@ impl<'a> Verifier<'a> {
                 return Some(elem_layout);
             }
         }
-        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{r} 须指向 RingBuf，实际 {rt:?}"));
+        self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("r{r} must point to RingBuf, got {rt:?}"));
         None
     }
 
@@ -2862,7 +2926,7 @@ impl<'a> Verifier<'a> {
             if vt.ptr_layout() == Some(elem_lid) {
                 true
             } else {
-                self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("{op:?} 聚合元素须为 Ptr(L{elem_lid})，实际 {vt:?}"));
+                self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("{op:?} agg elem must be Ptr(L{elem_lid}), got {vt:?}"));
                 false
             }
         } else {
@@ -2881,7 +2945,7 @@ impl<'a> Verifier<'a> {
         match ret_ty {
             RegTy::Void => {
                 if dst != 0 {
-                    self.err_inst("E_JBC_CALL_MISMATCH", &f.name, pc, format!("Void 返回调用要求 dst==0，实际 dst={dst}"));
+                    self.err_inst("E_JBC_CALL_MISMATCH", &f.name, pc, format!("Void call requires dst==0, got dst={dst}"));
                 }
             }
             RegTy::I128Lo => {
@@ -2890,7 +2954,7 @@ impl<'a> Verifier<'a> {
                     || f.reg_types[dst as usize] != RegTy::I128Lo
                     || f.reg_types[hi] != RegTy::I128Hi
                 {
-                    self.err_inst("E_JBC_CALL_MISMATCH", &f.name, pc, format!("I128 返回调用目标 (r{dst}, r{hi}) 非合法配对"));
+                    self.err_inst("E_JBC_CALL_MISMATCH", &f.name, pc, format!("I128 call dst pair (r{dst}, r{hi}) invalid"));
                 }
             }
             other => {
@@ -2899,7 +2963,7 @@ impl<'a> Verifier<'a> {
                         "E_JBC_CALL_MISMATCH",
                         &f.name,
                         pc,
-                        format!("调用目标 r{dst} 类型与返回 {other:?} 不符"),
+                        format!("call dst r{dst} mismatches return type {other:?}"),
                     );
                 } else if other.is_handle() {
                     def_handles.push(dst);

@@ -461,12 +461,14 @@ pub fn validate_jbc_runnable_main(
     if strict_console_only {
         for &eid in &entry.required_effects {
             let eff = &m.effects[eid as usize];
-            let short = eff
-                .canonical_id
-                .rsplit("::")
-                .next()
-                .unwrap_or(&eff.canonical_id);
-            if short != "Console" {
+            let console_sig_ok = eff.canonical_id == "Console"
+                && eff.methods.iter().all(|meth| {
+                    matches!(meth.name.as_str(), "print" | "println")
+                        && !meth.has_sret
+                        && meth.param_reg_tys == [jbc::RegTy::Str]
+                        && meth.ret_reg_ty == jbc::RegTy::I64
+                });
+            if !console_sig_ok {
                 return Err(vec![Diagnostic::error_key(
                     "E_UNSUPPORTED_MAIN_EFFECT",
                     "E_UNSUPPORTED_MAIN_EFFECT.msg",

@@ -16,6 +16,7 @@ ui.vm_trap_frame =   位于函数 `{func}` ({file}:{line})
 ui.err_invalid_backend = 不支持的 `--backend` 选项 '{val}'（允许值：vm | rust）
 ui.err_invalid_emit = 不支持的 `--emit` 选项 '{val}'（允许值：rust | jbc）
 ui.err_invalid_fuel = 非法的 `--fuel` 配额 '{val}'（需要正整数 u64）
+ui.err_missing_opt_value = 命令行选项 '{opt}' 缺少参数值
 ui.err_jbc_output_required = 输出 `.jbc` 二进制字节码时必须通过 `-o <输出.jbc>` 指定目标文件，禁止直接向标准输出倾倒二进制内容
 ui.usage = 简律 (Jian) v0.2.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml>\n  jian compile [--emit rust|jbc] [--lang zh|en] [--locale-file <配置表>] [--format json|text] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml> [-o <输出.rs|.jbc>]\n  jian run [--backend vm|rust] [--fuel <配额>] [--format text|json] [--lang zh|en] [--locale-file <配置表>] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml|文件.jbc>\n  jian verify [--format json|text] [--lang zh|en] [--locale-file <配置表>] <文件.jbc>\n  jian disasm [--lang zh|en] [--locale-file <配置表>] <文件.jbc>\n  jian lock [--offline] [工程目录|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [工程目录|Jian.toml]\n  jian audit [--offline] [--frozen] [工程目录|Jian.toml]\n  jian vendor [--offline] [--frozen] [工程目录|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <配置表>]
 

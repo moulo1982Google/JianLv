@@ -1388,3 +1388,485 @@ fn main() -> I64 uses [FeeOracle] {
     let err = vm_bad.run_main(&mut host_bad).unwrap_err();
     assert_eq!(err.trap, VmTrap::RefinementViolation);
 }
+
+#[test]
+fn t2_28_c01_return_reg_ty_rejects_pointers_views_slices_and_i128hi() {
+    // 构造含已登记 StateBlock(L2) 的基础模块
+    let make_base = || {
+        let mut m = minimal_valid_module();
+        m.layouts.push(TypeLayout {
+            canonical_name: "Desk".to_string(),
+            kind: LayoutKind::StateBlock {
+                fields: vec![FieldDesc {
+                    name: "x".to_string(),
+                    offset: 0,
+                    layout_id: 0,
+                    refinement: None,
+                }],
+            },
+            size: 8,
+            align: 8,
+            flags: layout_flags::POD_BITWISE_EQ | layout_flags::CONTAINS_STATE_OR_SM,
+        });
+        let h = compute_cold_schema_hash(&m.layouts, 2).unwrap();
+        m.cold_schemas.push(ColdSchemaEntry {
+            canonical_name: "Desk".to_string(),
+            role: ColdSchemaRole::DefinedColdState,
+            layout_id: 2,
+            size: 8,
+            align: 8,
+            schema_hash: h,
+        });
+        m.cold_schema_hash = compute_cold_table_hash(&m.cold_schemas);
+        m
+    };
+
+    let forbidden = [
+        RegTy::MutPtr(0),
+        RegTy::ConstPtr(0),
+        RegTy::StateView(2),
+        RegTy::Slice(0),
+        RegTy::OptSlice(0),
+        RegTy::I128Hi,
+    ];
+
+    // 1. JbcFunc.ret_reg_ty 严禁返回任何指针/视图/切片/孤立 I128Hi（C-01 回归）
+    for &bad_ret in &forbidden {
+        let mut m = make_base();
+        m.functions.push(JbcFunc {
+            name: "leak_fn".to_string(),
+            file: "leak.jian".to_string(),
+            module_kind: ModuleKind::Normal,
+            fn_flags: 0,
+            param_reg_slots: 0,
+            has_sret: false,
+            ret_reg_ty: bad_ret,
+            sret_layout_id: 0,
+            frame_mem_bytes: 8,
+            frame_slots: vec![FrameSlotDesc {
+                offset: 0,
+                layout_id: 0,
+            }],
+            reg_types: vec![RegTy::MutPtr(0)],
+            required_effects: Vec::new(),
+            reads_states: Vec::new(),
+            code: vec![
+                enc_ri(Opcode::FrameSlotPtr, 0, 0, 0),
+                enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+            ],
+            line_table: Vec::new(),
+        });
+        assert_err_code(
+            verify_module("c01_fn_ret_leak.jbc", m),
+            "E_JBC_INVALID_FN",
+        );
+    }
+
+    // 2. EffectMethodDesc.ret_reg_ty 同样严禁返回任何指针/视图/切片/孤立 I128Hi
+    for &bad_ret in &forbidden {
+        let mut m = make_base();
+        m.effects.push(EffectDesc {
+            canonical_id: "BadEff".to_string(),
+            is_forbidden_hotfix: false,
+            methods: vec![EffectMethodDesc {
+                name: "leak".to_string(),
+                param_reg_tys: Vec::new(),
+                has_sret: false,
+                sret_layout_id: 0,
+                ret_reg_ty: bad_ret,
+            }],
+        });
+        assert_err_code(
+            verify_module("c01_eff_ret_leak.jbc", m),
+            "E_JBC_INVALID_FN",
+        );
+    }
+}
+
+#[test]
+fn t2_29_m05_verify_module_direct_resource_quotas() {
+    use jian::jbc::jbc_limits;
+
+    // 1. jump_tables 数量超限
+    let mut m1 = minimal_valid_module();
+    m1.jump_tables = vec![Vec::new(); jbc_limits::MAX_JUMP_TABLES + 1];
+    assert_err_code(verify_module("q_jt.jbc", m1), "E_JBC_LIMIT_EXCEEDED");
+
+    // 2. jump_tables 总条目数超限
+    let mut m2 = minimal_valid_module();
+    m2.jump_tables = vec![vec![0u32; jbc_limits::MAX_JUMP_TABLE_ENTRIES + 1]];
+    assert_err_code(verify_module("q_jt_entries.jbc", m2), "E_JBC_LIMIT_EXCEEDED");
+
+    // 3. cold_schemas 数量超限
+    let mut m3 = minimal_valid_module();
+    m3.cold_schemas = vec![
+        ColdSchemaEntry {
+            canonical_name: "S".to_string(),
+            role: ColdSchemaRole::DefinedColdState,
+            layout_id: 0,
+            size: 8,
+            align: 8,
+            schema_hash: [0u8; 32],
+        };
+        jbc_limits::MAX_COLD_SCHEMA_COUNT + 1
+    ];
+    assert_err_code(verify_module("q_cs.jbc", m3), "E_JBC_LIMIT_EXCEEDED");
+
+    // 4. effect_call_sites 数量超限
+    let mut m4 = minimal_valid_module();
+    m4.effect_call_sites = vec![
+        EffectCallSite {
+            eff_id: 0,
+            method_idx: 0,
+        };
+        jbc_limits::MAX_EFFECT_CALL_SITES + 1
+    ];
+    assert_err_code(verify_module("q_sites.jbc", m4), "E_JBC_LIMIT_EXCEEDED");
+
+    // 5. frame_slots 数量超限
+    let mut m5 = minimal_valid_module();
+    m5.functions[0].frame_slots = vec![
+        FrameSlotDesc {
+            offset: 0,
+            layout_id: 0,
+        };
+        jbc_limits::MAX_FRAME_SLOTS_PER_FN + 1
+    ];
+    assert_err_code(verify_module("q_slots.jbc", m5), "E_JBC_LIMIT_EXCEEDED");
+
+    // 6. 单函数 code.len() 超限
+    let mut m6 = minimal_valid_module();
+    m6.functions[0].code = vec![enc_rrr(Opcode::Nop, 0, 0, 0, 0); jbc_limits::MAX_CODE_LEN_PER_FN + 1];
+    assert_err_code(verify_module("q_code.jbc", m6), "E_JBC_LIMIT_EXCEEDED");
+
+    // 7. string_pool 总字节数超限
+    let mut m7 = minimal_valid_module();
+    m7.string_pool.push("a".repeat(jbc_limits::MAX_STRING_POOL_BYTES + 1));
+    assert_err_code(verify_module("q_str.jbc", m7), "E_JBC_LIMIT_EXCEEDED");
+}
+
+#[test]
+fn t2_30_m03_t2_21_transitive_effect_and_t2_24_missing_caller_reads_states() {
+    // 1. T2-21 传递效应泄露：uses [] 函数调用 uses [Console] 函数 -> E_JBC_EFFECT_VIOLATION
+    let mut m = minimal_valid_module();
+    m.functions.push(JbcFunc {
+        name: "prints".to_string(),
+        file: "t.jian".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64, RegTy::Str],
+        required_effects: vec![0],
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::ConstStr, 0, 1, 1),
+            enc_call(Opcode::EffectCall, 0, 1, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    m.functions[0].reg_types = vec![RegTy::I64];
+    m.functions[0].required_effects = Vec::new();
+    m.functions[0].code = vec![
+        enc_call(Opcode::Call, 0, 0, 1),
+        enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+    ];
+    assert_err_code(
+        verify_module("transitive_eff_leak.jbc", m),
+        "E_JBC_EFFECT_VIOLATION",
+    );
+
+    // 2. T2-24 ③：调用方未声明 reads [Desk] 却调用 reads [Desk] 辅助函数 -> E_JBC_CALL_MISMATCH
+    let mut m2 = minimal_valid_module();
+    m2.layouts.push(TypeLayout {
+        canonical_name: "Desk".to_string(),
+        kind: LayoutKind::StateBlock {
+            fields: vec![FieldDesc {
+                name: "x".to_string(),
+                offset: 0,
+                layout_id: 0,
+                refinement: None,
+            }],
+        },
+        size: 8,
+        align: 8,
+        flags: layout_flags::POD_BITWISE_EQ | layout_flags::CONTAINS_STATE_OR_SM,
+    });
+    let h = compute_cold_schema_hash(&m2.layouts, 2).unwrap();
+    m2.cold_schemas.push(ColdSchemaEntry {
+        canonical_name: "Desk".to_string(),
+        role: ColdSchemaRole::DefinedColdState,
+        layout_id: 2,
+        size: 8,
+        align: 8,
+        schema_hash: h,
+    });
+    m2.cold_schema_hash = compute_cold_table_hash(&m2.cold_schemas);
+    m2.functions.push(JbcFunc {
+        name: "needs_desk".to_string(),
+        file: "t.jian".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: vec![2],
+        code: vec![
+            enc_ri(Opcode::ConstI32Sign, 0, 0, 7),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    m2.functions[0].reads_states = Vec::new();
+    m2.functions[0].code = vec![
+        enc_call(Opcode::Call, 0, 0, 1),
+        enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+    ];
+    assert_err_code(
+        verify_module("missing_caller_reads.jbc", m2),
+        "E_JBC_CALL_MISMATCH",
+    );
+}
+
+#[test]
+fn t2_31_m03_t2_25_hotfix_nested_sm_mutptr_step_call_and_legal_readonly_helper() {
+    let build_base = || {
+        let mut m = minimal_valid_module();
+        // L2: ChildSm (StateMachine)
+        m.layouts.push(TypeLayout {
+            canonical_name: "ChildSm".to_string(),
+            kind: LayoutKind::StateMachine {
+                tag_bytes: 1,
+                payload_off: 8,
+                step_fn_id: u32::MAX,
+                variants: vec![VariantDesc {
+                    name: "Idle".to_string(),
+                    is_initial: true,
+                    is_terminal: false,
+                    fields: vec![FieldDesc {
+                        name: "v".to_string(),
+                        offset: 0,
+                        layout_id: 0,
+                        refinement: None,
+                    }],
+                }],
+            },
+            size: 16,
+            align: 8,
+            flags: layout_flags::CONTAINS_STATE_OR_SM,
+        });
+        // L3: WrapStruct { sm: ChildSm }
+        m.layouts.push(TypeLayout {
+            canonical_name: "WrapStruct".to_string(),
+            kind: LayoutKind::Struct {
+                fields: vec![FieldDesc {
+                    name: "sm".to_string(),
+                    offset: 0,
+                    layout_id: 2,
+                    refinement: None,
+                }],
+            },
+            size: 16,
+            align: 8,
+            flags: layout_flags::CONTAINS_STATE_OR_SM,
+        });
+        // L4: Result<ChildSm, I64>
+        m.layouts.push(TypeLayout {
+            canonical_name: "Result<ChildSm, I64>".to_string(),
+            kind: LayoutKind::Result {
+                ok_layout: 2,
+                err_layout: 0,
+                payload_off: 8,
+            },
+            size: 24,
+            align: 8,
+            flags: layout_flags::CONTAINS_STATE_OR_SM,
+        });
+        // L5: ColdDesk { x: I64 }
+        m.layouts.push(TypeLayout {
+            canonical_name: "ColdDesk".to_string(),
+            kind: LayoutKind::StateBlock {
+                fields: vec![FieldDesc {
+                    name: "x".to_string(),
+                    offset: 0,
+                    layout_id: 0,
+                    refinement: None,
+                }],
+            },
+            size: 8,
+            align: 8,
+            flags: layout_flags::POD_BITWISE_EQ | layout_flags::CONTAINS_STATE_OR_SM,
+        });
+        let h = compute_cold_schema_hash(&m.layouts, 5).unwrap();
+        m.cold_schemas.push(ColdSchemaEntry {
+            canonical_name: "ColdDesk".to_string(),
+            role: ColdSchemaRole::DefinedColdState,
+            layout_id: 5,
+            size: 8,
+            align: 8,
+            schema_hash: h,
+        });
+        m.cold_schema_hash = compute_cold_table_hash(&m.cold_schemas);
+        m
+    };
+
+    // 1. T2-25 ②a：Hotfix 函数局部寄存器声明 MutPtr(WrapStruct) 含嵌套状态机 -> E_JBC_HOTFIX_VIOLATION
+    let mut m_wrap = build_base();
+    m_wrap.functions.push(JbcFunc {
+        name: "hf_bad_struct_mut".to_string(),
+        file: "hf.jian".to_string(),
+        module_kind: ModuleKind::Hotfix,
+        fn_flags: fn_flags::IS_HOTFIX,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64, RegTy::MutPtr(3)],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::ConstI32Sign, 0, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    assert_err_code(
+        verify_module("hf_wrap_mut.jbc", m_wrap),
+        "E_JBC_HOTFIX_VIOLATION",
+    );
+
+    // 2. T2-25 ②b：Hotfix 函数局部寄存器声明 MutPtr(Result<ChildSm, I64>) -> E_JBC_HOTFIX_VIOLATION
+    let mut m_res = build_base();
+    m_res.functions.push(JbcFunc {
+        name: "hf_bad_res_mut".to_string(),
+        file: "hf.jian".to_string(),
+        module_kind: ModuleKind::Hotfix,
+        fn_flags: fn_flags::IS_HOTFIX,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64, RegTy::MutPtr(4)],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::ConstI32Sign, 0, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    assert_err_code(
+        verify_module("hf_res_mut.jbc", m_res),
+        "E_JBC_HOTFIX_VIOLATION",
+    );
+
+    // 3. T2-25 ③：Hotfix 函数企图直接调用 IS_SM_STEP 函数 -> E_JBC_HOTFIX_VIOLATION
+    let mut m_step = build_base();
+    // F1: 合法状态机 step 桩
+    m_step.functions.push(JbcFunc {
+        name: "__sm_step_ChildSm".to_string(),
+        file: "s.jian".to_string(),
+        module_kind: ModuleKind::State,
+        fn_flags: fn_flags::IS_COLD_STATE | fn_flags::IS_SM_STEP,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::ConstI32Sign, 0, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    // F2: Hotfix 企图 Call F1
+    m_step.functions.push(JbcFunc {
+        name: "hf_call_step".to_string(),
+        file: "hf.jian".to_string(),
+        module_kind: ModuleKind::Hotfix,
+        fn_flags: fn_flags::IS_HOTFIX,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_call(Opcode::Call, 0, 0, 1),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    assert_err_code(
+        verify_module("hf_call_step.jbc", m_step),
+        "E_JBC_HOTFIX_VIOLATION",
+    );
+
+    // 4. T2-25 ④：Hotfix 合法调用冷态模块只读 StateView 查询助手 -> 必须通过 Verifier
+    let mut m_ok = build_base();
+    m_ok.functions.push(JbcFunc {
+        name: "cold_query_helper".to_string(),
+        file: "s.jian".to_string(),
+        module_kind: ModuleKind::State,
+        fn_flags: fn_flags::IS_COLD_STATE,
+        param_reg_slots: 1,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::StateView(5), RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: vec![5],
+        code: vec![
+            enc_ptr_off(Opcode::LoadI64Off, 1, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    m_ok.functions.push(JbcFunc {
+        name: "hf_call_readonly_helper".to_string(),
+        file: "hf.jian".to_string(),
+        module_kind: ModuleKind::Hotfix,
+        fn_flags: fn_flags::IS_HOTFIX,
+        param_reg_slots: 1,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::StateView(5), RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: vec![5],
+        code: vec![
+            enc_call(Opcode::Call, 1, 0, 1),
+            enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    assert!(
+        verify_module("hf_call_readonly_ok.jbc", m_ok).is_ok(),
+        "hotfix calling cold readonly StateView helper must pass verifier"
+    );
+}

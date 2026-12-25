@@ -17,7 +17,7 @@ use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumDef, EnumVariantDef, EnumVariantDefKind,
     FixedLitError, FoldedConst, IntWidth, OwnershipKind, ResolvedPathTarget, StateBlockDef,
     StateMachineDef, StructDef, Ty, TypeInfo, UnitDef, MAX_CONTAINER_CAP, MAX_FIXED_SCALE,
-    MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
+    MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD, MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -860,6 +860,19 @@ impl Checker {
                 Item::Struct(s) => {
                     let key = self.scope.canonicalize_local(&s.name);
                     if let Some(sd) = self.info.structs.get(&key).cloned() {
+                        if sd.fields.len() > MAX_FIELDS_PER_RECORD {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_TOO_LARGE",
+                                    "E_TYPE_TOO_LARGE.msg",
+                                    &self.file,
+                                    s.span,
+                                )
+                                .with_arg("ty", &s.name)
+                                .with_arg("size", sd.fields.len().to_string())
+                                .with_arg("limit", MAX_FIELDS_PER_RECORD.to_string()),
+                            );
+                        }
                         for (idx, (_, fty)) in sd.fields.iter().enumerate() {
                             let sp = s.fields.get(idx).map_or(s.span, |f| f.span);
                             self.check_no_view_escape(fty, sp);
@@ -874,6 +887,19 @@ impl Checker {
                 Item::StateBlock(sb) => {
                     let key = self.scope.canonicalize_local(&sb.name);
                     if let Some(def) = self.info.state_blocks.get(&key).cloned() {
+                        if def.fields.len() > MAX_FIELDS_PER_RECORD {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_TOO_LARGE",
+                                    "E_TYPE_TOO_LARGE.msg",
+                                    &self.file,
+                                    sb.span,
+                                )
+                                .with_arg("ty", &sb.name)
+                                .with_arg("size", def.fields.len().to_string())
+                                .with_arg("limit", MAX_FIELDS_PER_RECORD.to_string()),
+                            );
+                        }
                         for (idx, (fname, fty)) in def.fields.iter().enumerate() {
                             let sp = sb.fields.get(idx).map_or(sb.span, |f| f.span);
                             if fty.contains_non_cold_heap_or_view(self.tables()) {
@@ -899,11 +925,37 @@ impl Checker {
                 Item::Enum(e) => {
                     let key = self.scope.canonicalize_local(&e.name);
                     if let Some(ed) = self.info.enums.get(&key).cloned() {
+                        if ed.variants.len() > MAX_ENUM_VARIANTS {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_TOO_LARGE",
+                                    "E_TYPE_TOO_LARGE.msg",
+                                    &self.file,
+                                    e.span,
+                                )
+                                .with_arg("ty", &e.name)
+                                .with_arg("size", ed.variants.len().to_string())
+                                .with_arg("limit", MAX_ENUM_VARIANTS.to_string()),
+                            );
+                        }
                         for (vidx, v) in ed.variants.iter().enumerate() {
                             let vsp = e.variants.get(vidx).map_or(e.span, |vd| vd.span);
                             match &v.kind {
                                 EnumVariantDefKind::Unit => {}
                                 EnumVariantDefKind::Tuple(ts) => {
+                                    if ts.len() > MAX_FIELDS_PER_RECORD {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_TYPE_TOO_LARGE",
+                                                "E_TYPE_TOO_LARGE.msg",
+                                                &self.file,
+                                                vsp,
+                                            )
+                                            .with_arg("ty", format!("{}::{}", e.name, v.name))
+                                            .with_arg("size", ts.len().to_string())
+                                            .with_arg("limit", MAX_FIELDS_PER_RECORD.to_string()),
+                                        );
+                                    }
                                     for t in ts {
                                         self.check_no_view_escape(t, vsp);
                                         self.check_hotfix_no_direct_state_value(t, vsp);
@@ -911,6 +963,19 @@ impl Checker {
                                     }
                                 }
                                 EnumVariantDefKind::Struct(fs) => {
+                                    if fs.len() > MAX_FIELDS_PER_RECORD {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_TYPE_TOO_LARGE",
+                                                "E_TYPE_TOO_LARGE.msg",
+                                                &self.file,
+                                                vsp,
+                                            )
+                                            .with_arg("ty", format!("{}::{}", e.name, v.name))
+                                            .with_arg("size", fs.len().to_string())
+                                            .with_arg("limit", MAX_FIELDS_PER_RECORD.to_string()),
+                                        );
+                                    }
                                     for (_, t) in fs {
                                         self.check_no_view_escape(t, vsp);
                                         self.check_hotfix_no_direct_state_value(t, vsp);
@@ -927,13 +992,65 @@ impl Checker {
                 Item::StateMachine(sm) => {
                     let key = self.scope.canonicalize_local(&sm.name);
                     if let Some(sm_def) = self.info.state_machines.get(&key).cloned() {
-                        for (_, fs, _) in &sm_def.states {
+                        if sm_def.states.len() > MAX_ENUM_VARIANTS {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_TOO_LARGE",
+                                    "E_TYPE_TOO_LARGE.msg",
+                                    &self.file,
+                                    sm.span,
+                                )
+                                .with_arg("ty", &sm.name)
+                                .with_arg("size", sm_def.states.len().to_string())
+                                .with_arg("limit", MAX_ENUM_VARIANTS.to_string()),
+                            );
+                        }
+                        if sm_def.events.len() > MAX_ENUM_VARIANTS {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_TOO_LARGE",
+                                    "E_TYPE_TOO_LARGE.msg",
+                                    &self.file,
+                                    sm.span,
+                                )
+                                .with_arg("ty", format!("{}::Event", sm.name))
+                                .with_arg("size", sm_def.events.len().to_string())
+                                .with_arg("limit", MAX_ENUM_VARIANTS.to_string()),
+                            );
+                        }
+                        for (sn, fs, _) in &sm_def.states {
+                            if fs.len() > MAX_FIELDS_PER_RECORD {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_TYPE_TOO_LARGE",
+                                        "E_TYPE_TOO_LARGE.msg",
+                                        &self.file,
+                                        sm.span,
+                                    )
+                                    .with_arg("ty", format!("{}::{sn}", sm.name))
+                                    .with_arg("size", fs.len().to_string())
+                                    .with_arg("limit", MAX_FIELDS_PER_RECORD.to_string()),
+                                );
+                            }
                             for (_, t) in fs {
                                 self.check_no_view_escape(t, sm.span);
                                 self.check_nested_containers_not_linear(t, sm.span);
                             }
                         }
-                        for (_, fs) in &sm_def.events {
+                        for (en, fs) in &sm_def.events {
+                            if fs.len() > MAX_FIELDS_PER_RECORD {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_TYPE_TOO_LARGE",
+                                        "E_TYPE_TOO_LARGE.msg",
+                                        &self.file,
+                                        sm.span,
+                                    )
+                                    .with_arg("ty", format!("{}::Event::{en}", sm.name))
+                                    .with_arg("size", fs.len().to_string())
+                                    .with_arg("limit", MAX_FIELDS_PER_RECORD.to_string()),
+                                );
+                            }
                             for (_, t) in fs {
                                 self.check_no_view_escape(t, sm.span);
                                 self.check_nested_containers_not_linear(t, sm.span);
