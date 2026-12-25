@@ -83,6 +83,16 @@ impl VmCore {
     }
 
     #[inline]
+    pub fn reg_top(&self) -> usize {
+        self.reg_top
+    }
+
+    #[inline]
+    pub fn set_reg_top(&mut self, v: usize) {
+        self.reg_top = v;
+    }
+
+    #[inline]
     pub fn call_depth(&self) -> u32 {
         self.call_depth
     }

@@ -12,7 +12,7 @@ use crate::abi_ctx::{
     JitSyncEntryFn, JitVmCtx, EXEC_OK, EXEC_SUSPEND_AWAIT, MAX_JIT_CALL_ARGS, TRAP_FIXED_OVERFLOW,
     TRAP_HOST_ERROR, TRAP_INDEX_OUT_OF_BOUNDS, TRAP_OUT_OF_FUEL, TRAP_UNREACHABLE,
 };
-use jian_vm::jbc::RegTy;
+use jian_vm::jbc::{fn_flags, RegTy};
 use jian_vm::jit_hook::{JitCoroSegmentOutcome, Tier1Engine};
 use jian_vm::vm::{HostHandler, JitOpError, RawRet, VmCore, VmTrap, VmTrapError};
 use std::ffi::c_void;
@@ -96,11 +96,41 @@ where
     }
 }
 
-/// 捕获穿过 FFI 边界的宿主 panic（`panic = "unwind"`），安全刷新上下文并落盘为 `VmTrap::HostError`。
+#[derive(Clone, Copy)]
+struct UnwindRollbackMark {
+    reg_top: usize,
+    stack_top: usize,
+    call_depth: u32,
+    handler_mark: Option<u64>,
+}
+
+/// 在可能进入 Tier-0/宿主回调的 FFI 入口前快照 `VmCore` 水位与处理器栈标记，供 panic 展开时精确回滚（闭环 Minor-02）。
+unsafe fn capture_unwind_rollback(ctx: *mut JitVmCtx) -> Option<UnwindRollbackMark> {
+    if ctx.is_null() {
+        return None;
+    }
+    // SAFETY: `ctx` 与 `bridge_ptr` 由顶层活动栈帧构造且当前无 `&mut VmCore` 存活。
+    unsafe {
+        if (*ctx).bridge_ptr.is_null() {
+            return None;
+        }
+        let bridge = &*((*ctx).bridge_ptr as *const JitBridgeState);
+        let vm = &*bridge.vm_ptr;
+        Some(UnwindRollbackMark {
+            reg_top: vm.reg_top(),
+            stack_top: (*ctx).stack_top,
+            call_depth: (*ctx).call_depth,
+            handler_mark: vm.save_handler_mark().ok(),
+        })
+    }
+}
+
+/// 捕获穿过 FFI 边界的宿主 panic（`panic = "unwind"`），回滚中间帧水位并安全落盘为 `VmTrap::HostError`。
 unsafe fn record_ffi_panic(
     ctx: *mut JitVmCtx,
     payload: Box<dyn std::any::Any + Send>,
     pc: u32,
+    rollback: Option<UnwindRollbackMark>,
 ) -> u32 {
     let detail = if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -110,11 +140,22 @@ unsafe fn record_ffi_panic(
         "unknown panic payload".to_string()
     };
     if !ctx.is_null() {
-        // SAFETY: `ctx` 位于顶层活动栈帧，若 `bridge_ptr` 非空则重建 `vm_ptr` 刷新指针并写入 `pending_trap`。
+        // SAFETY: `ctx` 位于顶层活动栈帧，若 `bridge_ptr` 非空则重建 `vm_ptr` 回滚水位、刷新指针并写入 `pending_trap`。
         unsafe {
             if !(*ctx).bridge_ptr.is_null() {
                 let bridge = &mut *((*ctx).bridge_ptr as *mut JitBridgeState);
                 let vm_ptr = bridge.vm_ptr;
+                if let Some(rb) = rollback {
+                    let vm = &mut *vm_ptr;
+                    vm.set_reg_top(rb.reg_top);
+                    vm.set_stack_top(rb.stack_top);
+                    vm.set_call_depth(rb.call_depth);
+                    if let Some(mark) = rb.handler_mark {
+                        vm.restore_handler_mark(mark);
+                    }
+                    (*ctx).stack_top = rb.stack_top;
+                    (*ctx).call_depth = rb.call_depth;
+                }
                 refresh_ctx_from_vm(ctx, vm_ptr);
                 (*ctx).trap_code = TRAP_HOST_ERROR;
                 (*ctx).trap_pc = pc;
@@ -422,6 +463,8 @@ extern "C" fn jit_rt_call_fallback(
     ret_out: *mut u64,
     pc: u32,
 ) -> u32 {
+    // SAFETY: 在进入可能 panic 的 Tier-0/宿主子调用前快照水位，以便展开时零泄漏回滚。
+    let rollback = unsafe { capture_unwind_rollback(ctx) };
     catch_unwind(AssertUnwindSafe(|| {
         if ctx.is_null() || ret_out.is_null() {
             return TRAP_UNREACHABLE;
@@ -467,8 +510,8 @@ extern "C" fn jit_rt_call_fallback(
         }
     }))
     .unwrap_or_else(|payload| {
-        // SAFETY: FFI 展开防火墙捕获宿主回调 panic 并将其安全降级为 `HostError` 陷阱码。
-        unsafe { record_ffi_panic(ctx, payload, pc) }
+        // SAFETY: FFI 展开防火墙捕获宿主回调 panic，回滚中间帧水位并安全降级为 `HostError` 陷阱码。
+        unsafe { record_ffi_panic(ctx, payload, pc, rollback) }
     })
 }
 
@@ -480,6 +523,8 @@ extern "C" fn jit_rt_effect_call(
     ret_out: *mut u64,
     pc: u32,
 ) -> u32 {
+    // SAFETY: 在进入可能 panic 的 `with`/宿主效应回调前快照水位，以便展开时零泄漏回滚。
+    let rollback = unsafe { capture_unwind_rollback(ctx) };
     catch_unwind(AssertUnwindSafe(|| {
         if ctx.is_null() || ret_out.is_null() {
             return TRAP_UNREACHABLE;
@@ -525,8 +570,8 @@ extern "C" fn jit_rt_effect_call(
         }
     }))
     .unwrap_or_else(|payload| {
-        // SAFETY: FFI 展开防火墙捕获宿主回调 panic 并将其安全降级为 `HostError` 陷阱码。
-        unsafe { record_ffi_panic(ctx, payload, pc) }
+        // SAFETY: FFI 展开防火墙捕获宿主回调 panic，回滚中间帧水位并安全降级为 `HostError` 陷阱码。
+        unsafe { record_ffi_panic(ctx, payload, pc, rollback) }
     })
 }
 
@@ -639,10 +684,11 @@ extern "C" fn jit_rt_append_trap_frame(ctx: *mut JitVmCtx, caller_fn_id: u32, ca
     }));
 }
 
-/// 供 `CraneliftJitEngine` 与 `AotEngine` 共用的统一同步原生入口调用器（热路径零堆分配）。
+/// 供 `CraneliftJitEngine` 与 `AotEngine` 共用的统一同步原生入口调用器（热路径零堆分配，强校验模块身份与实参槽数）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_sync_entry(
     engine: &dyn Tier1Engine,
+    expected_module_id: u64,
     entry: JitSyncEntryFn,
     fn_table_ptr: *const *const u8,
     fn_table_len: usize,
@@ -651,12 +697,42 @@ pub(crate) fn invoke_sync_entry(
     init_args: &[u64],
     host: &mut dyn HostHandler,
 ) -> Result<RawRet, Box<VmTrapError>> {
-    let ret_ty = vm
+    if vm.verified_module().module_id() != expected_module_id {
+        return Err(Box::new(vm.build_trap_for_fn(
+            fn_id,
+            VmTrap::HostError("Tier-1 engine bound to a different VerifiedModule".to_string()),
+            0,
+        )));
+    }
+    let (ret_ty, pslots, is_async) = vm
         .module()
         .functions
         .get(fn_id)
-        .map(|f| f.ret_reg_ty)
+        .map(|f| {
+            (
+                f.ret_reg_ty,
+                f.param_reg_slots as usize,
+                (f.fn_flags & fn_flags::IS_ASYNC) != 0,
+            )
+        })
         .ok_or_else(|| Box::new(vm.build_trap_for_fn(fn_id, VmTrap::Unreachable, 0)))?;
+    if is_async {
+        return Err(Box::new(vm.build_trap_for_fn(
+            fn_id,
+            VmTrap::HostError(format!("Tier-1 sync entry called on async function F{fn_id}")),
+            0,
+        )));
+    }
+    if init_args.len() != pslots {
+        return Err(Box::new(vm.build_trap_for_fn(
+            fn_id,
+            VmTrap::HostError(format!(
+                "Tier-1 sync entry F{fn_id} init_args length mismatch: got {}, expected {pslots}",
+                init_args.len()
+            )),
+            0,
+        )));
+    }
 
     let mut ret_out = [0u64; 2];
     let vm_ptr: *mut VmCore = vm as *mut VmCore;
@@ -752,10 +828,11 @@ pub(crate) fn invoke_sync_entry(
     }
 }
 
-/// 供 `CraneliftJitEngine` 与 `AotEngine` 共用的无栈协程分段原生恢复入口（闭环 C-02 & C-03）。
+/// 供 `CraneliftJitEngine` 与 `AotEngine` 共用的无栈协程分段原生恢复入口（闭环 C-02 & C-03 & Critical-02）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_coro_entry(
     engine: &dyn Tier1Engine,
+    expected_module_id: u64,
     entry: JitCoroEntryFn,
     fn_table_ptr: *const *const u8,
     fn_table_len: usize,
@@ -767,12 +844,39 @@ pub(crate) fn invoke_coro_entry(
     since_safepoint: u64,
     host: &mut dyn HostHandler,
 ) -> Result<JitCoroSegmentOutcome, Box<VmTrapError>> {
-    let ret_ty = vm
+    if vm.verified_module().module_id() != expected_module_id {
+        return Err(Box::new(vm.build_trap_for_fn(
+            f_idx,
+            VmTrap::HostError("Tier-1 engine bound to a different VerifiedModule".to_string()),
+            entry_pc,
+        )));
+    }
+    let (ret_ty, num_regs, frame_bytes, code_len, is_async) = vm
         .module()
         .functions
         .get(f_idx)
-        .map(|f| f.ret_reg_ty)
+        .map(|f| {
+            (
+                f.ret_reg_ty,
+                f.reg_types.len(),
+                f.frame_mem_bytes as usize,
+                f.code.len(),
+                (f.fn_flags & fn_flags::IS_ASYNC) != 0,
+            )
+        })
         .ok_or_else(|| Box::new(vm.build_trap_for_fn(f_idx, VmTrap::Unreachable, entry_pc)))?;
+    if !is_async {
+        return Err(Box::new(vm.build_trap_for_fn(
+            f_idx,
+            VmTrap::HostError(format!("Tier-1 coro entry called on sync function F{f_idx}")),
+            entry_pc,
+        )));
+    }
+    if entry_pc >= code_len {
+        return Err(Box::new(
+            vm.build_trap_for_fn(f_idx, VmTrap::Unreachable, entry_pc),
+        ));
+    }
 
     let mut ret_out = [0u64; 2];
     let vm_ptr: *mut VmCore = vm as *mut VmCore;
@@ -811,6 +915,32 @@ pub(crate) fn invoke_coro_entry(
         let hl = hc.len();
         (cp, cl, sp, sl, rp, rl, hp, hl)
     };
+
+    if reg_base
+        .checked_add(num_regs)
+        .is_none_or(|end| end > reg_len)
+    {
+        return Err(Box::new(vm.build_trap_for_fn(
+            f_idx,
+            VmTrap::HostError(format!(
+                "Tier-1 coro reg_base={reg_base} + num_regs={num_regs} out of reg_stack bounds ({reg_len})"
+            )),
+            entry_pc,
+        )));
+    }
+    if frame_base > u32::MAX as usize
+        || frame_base
+            .checked_add(frame_bytes)
+            .is_none_or(|end| end > stack_len || end > u32::MAX as usize)
+    {
+        return Err(Box::new(vm.build_trap_for_fn(
+            f_idx,
+            VmTrap::HostError(format!(
+                "Tier-1 coro frame_base={frame_base} + frame_bytes={frame_bytes} out of stack bounds ({stack_len})"
+            )),
+            entry_pc,
+        )));
+    }
 
     let mut ctx = JitVmCtx {
         cold_ptr,

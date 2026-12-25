@@ -68,6 +68,7 @@ struct JitCompilerInner {
 
 /// 隔离式全量 Cranelift Tier-1 JIT 引擎（支持懒编译、全量急切编译、协程分段恢复与硬件 SourceMap）。
 pub struct CraneliftJitEngine {
+    module_id: u64,
     fn_count: usize,
     /// 同步函数原生入口表（索引 = `fn_id`，未编译或协程函数槽为 null，永不重迁）。
     fn_table: Box<[AtomicPtr<u8>]>,
@@ -123,6 +124,7 @@ impl CraneliftJitEngine {
             .into_boxed_slice();
 
         Ok(Self {
+            module_id: verified.module_id(),
             fn_count,
             fn_table,
             coro_entries,
@@ -175,6 +177,11 @@ impl CraneliftJitEngine {
         fn_id: usize,
         is_lazy: bool,
     ) -> Result<bool, JitCompileError> {
+        if verified.module_id() != self.module_id {
+            return Err(JitCompileError::Backend(
+                "CraneliftJitEngine bound to a different VerifiedModule".to_string(),
+            ));
+        }
         if fn_id >= self.fn_count {
             return Ok(false);
         }
@@ -281,6 +288,11 @@ impl CraneliftJitEngine {
     }
 
     fn compile_all_internal(&self, verified: &VerifiedModule) -> Result<usize, JitCompileError> {
+        if verified.module_id() != self.module_id {
+            return Err(JitCompileError::Backend(
+                "CraneliftJitEngine bound to a different VerifiedModule".to_string(),
+            ));
+        }
         let m = verified.module();
         let t0 = Instant::now();
         let mut inner = self.compiler.borrow_mut();
@@ -427,6 +439,13 @@ impl Tier1Engine for CraneliftJitEngine {
         init_args: &[u64],
         host: &mut dyn HostHandler,
     ) -> Result<RawRet, Box<VmTrapError>> {
+        if vm.verified_module().module_id() != self.module_id {
+            return Err(Box::new(vm.build_trap_for_fn(
+                fn_id,
+                VmTrap::HostError("Tier-1 engine bound to a different VerifiedModule".to_string()),
+                0,
+            )));
+        }
         let raw_ptr = self
             .fn_table
             .get(fn_id)
@@ -446,6 +465,7 @@ impl Tier1Engine for CraneliftJitEngine {
         self.tier1_entries.fetch_add(1, Ordering::Relaxed);
         invoke_sync_entry(
             self,
+            self.module_id,
             entry,
             self.fn_table_raw_ptr(),
             self.fn_count,
@@ -491,6 +511,13 @@ impl Tier1Engine for CraneliftJitEngine {
         since_safepoint: u64,
         host: &mut dyn HostHandler,
     ) -> Result<JitCoroSegmentOutcome, Box<VmTrapError>> {
+        if vm.verified_module().module_id() != self.module_id {
+            return Err(Box::new(vm.build_trap_for_fn(
+                f_idx,
+                VmTrap::HostError("Tier-1 engine bound to a different VerifiedModule".to_string()),
+                entry_pc,
+            )));
+        }
         let raw_ptr = self
             .coro_entries
             .get(f_idx)
@@ -509,6 +536,7 @@ impl Tier1Engine for CraneliftJitEngine {
         self.tier1_entries.fetch_add(1, Ordering::Relaxed);
         invoke_coro_entry(
             self,
+            self.module_id,
             entry,
             self.fn_table_raw_ptr(),
             self.fn_count,

@@ -10,7 +10,30 @@ use crate::aot_obj::{apply_relocations_to_buffer, ValidatedAotImage};
 use crate::JitCompileError;
 use std::ptr;
 
-const PAGE_ALIGN: usize = 4096;
+#[cfg(windows)]
+fn host_page_size() -> Result<usize, JitCompileError> {
+    Ok(4096)
+}
+
+#[cfg(unix)]
+fn host_page_size() -> Result<usize, JitCompileError> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` 为无副作用 POSIX 系统查询。
+    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let ps = usize::try_from(sz).unwrap_or(0);
+    if ps < 4096 || !ps.is_power_of_two() {
+        return Err(JitCompileError::AotInvalid(format!(
+            "invalid host page size {sz}"
+        )));
+    }
+    Ok(ps)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn host_page_size() -> Result<usize, JitCompileError> {
+    Err(JitCompileError::AotInvalid(
+        "W^X AOT loader unsupported on this OS".to_string(),
+    ))
+}
 
 #[cfg(windows)]
 mod win_ffi {
@@ -65,14 +88,16 @@ unsafe impl Sync for AotMem {}
 impl AotMem {
     /// 按严格 `W^X` 三阶段将已审计的 `ValidatedAotImage` 装载至只读可执行虚拟页。
     pub fn from_validated_image(plan: &ValidatedAotImage) -> Result<Self, JitCompileError> {
+        let page_align = host_page_size()?;
         let image_len = plan.image_bytes.len();
         let raw_len = image_len.max(1);
-        let alloc_len = (raw_len + (PAGE_ALIGN - 1)) & !(PAGE_ALIGN - 1);
-        if alloc_len == 0 {
-            return Err(JitCompileError::AotInvalid(
-                "AOT virtual allocation size overflow".to_string(),
-            ));
-        }
+        let alloc_len = raw_len
+            .checked_add(page_align - 1)
+            .map(|v| v & !(page_align - 1))
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                JitCompileError::AotInvalid("AOT virtual allocation size overflow".to_string())
+            })?;
 
         // 阶段 1：分配页对齐 RW（不可执行）虚拟页
         let ptr = alloc_rw_pages(alloc_len)?;
@@ -197,9 +222,10 @@ fn alloc_rw_pages(alloc_len: usize) -> Result<*mut u8, JitCompileError> {
     Ok(p as *mut u8)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_arch = "x86_64"))]
 fn protect_rx_pages(ptr: *mut u8, alloc_len: usize) -> Result<(), JitCompileError> {
-    // SAFETY: `ptr` 与 `alloc_len` 源自本次 `mmap` 页对齐映射，将其切换为不可写的 `PROT_READ | PROT_EXEC`。
+    // SAFETY: `ptr` 与 `alloc_len` 源自本次 `mmap` 页对齐映射，将其切换为不可写的 `PROT_READ | PROT_EXEC`；
+    // x86_64 具备强一致 I-cache 硬件同步。
     let rc = unsafe {
         libc::mprotect(
             ptr as *mut libc::c_void,
@@ -213,6 +239,13 @@ fn protect_rx_pages(ptr: *mut u8, alloc_len: usize) -> Result<(), JitCompileErro
         ));
     }
     Ok(())
+}
+
+#[cfg(all(unix, not(target_arch = "x86_64")))]
+fn protect_rx_pages(_ptr: *mut u8, _alloc_len: usize) -> Result<(), JitCompileError> {
+    Err(JitCompileError::AotInvalid(
+        "W^X AOT loader currently supports x86_64 only on Unix".to_string(),
+    ))
 }
 
 #[cfg(unix)]

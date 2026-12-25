@@ -619,6 +619,28 @@ fn main() {
             ));
         }
     }
+    // B4：Tier-0 默认 `.jbc` 冷启动（解码 + 6 阶段 Verifier + VM 构造 + run_main）< 10 ms 零回归校验（闭环 Major-03）
+    let (b4_jbc, _) = load_and_verify("benchmarks/bench_cold_start.jian");
+    let mut b4_samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let ver = verify_jbc_bytes("bench_cold_start.jbc", &b4_jbc).expect("verify B4");
+        let mut vm = Vm::new(ver, VmConfig::default()).expect("new B4 vm");
+        let mut h = CaptureHost::new();
+        let rc = vm.run_main(&mut h).expect("run B4 main");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rc, 0);
+        assert!(h.stdout.contains("CHECKSUM=42"), "B4 stdout={}", h.stdout);
+        b4_samples.push(ms);
+    }
+    let b4_med_ms = median_ms(b4_samples);
+    println!("B4 (Tier-0 .jbc cold verify+init+run, 20 runs) | median={b4_med_ms:.3}ms (gate < 10.00ms)");
+    if b4_med_ms >= 10.0 {
+        failures.push(format!(
+            "B4 (Tier-0 .jbc cold startup): median {b4_med_ms:.3}ms exceeded 10.00ms gate"
+        ));
+    }
+
     assert!(
         failures.is_empty(),
         "Release performance gate failed:\n{}",

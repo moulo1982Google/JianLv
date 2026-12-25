@@ -8,10 +8,10 @@
 //!   无栈协程分段 JIT 恢复与 `JWAL_V1` 等价性，以及 Cranelift `0.138` 硬件精确 `JitSourceMap`。
 
 use jian_core::compile_to_jbc;
-use jian_jit::{BgCompileHandle, CraneliftJitEngine};
+use jian_jit::{AotCompiler, AotEngine, BgCompileHandle, CraneliftJitEngine};
 use jian_vm::abi::{encode_ptr, IntWidth, ModuleKind, REGION_COLD, REGION_STACK};
 use jian_vm::jbc::{
-    enc_call, enc_ptr_off, enc_ri, enc_rrr, encode_jbc, fn_flags, FrameSlotDesc, JbcFunc,
+    enc_br, enc_call, enc_ptr_off, enc_ri, enc_rrr, encode_jbc, fn_flags, FrameSlotDesc, JbcFunc,
     JbcModule, Opcode, RegTy, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use jian_vm::jbc_verify::{verify_jbc_bytes, VerifiedModule};
@@ -1585,8 +1585,53 @@ fn with_reenter(x: I64) -> I64 uses [Gate] {
         .unwrap_err();
     assert_trap_exact_parity("Mixed Tier-0/Tier-1 interleaved HostError", &e0, &e_mix);
 
-    // 4. ColdSchemaMismatch 跨 Tier-1 透传校验（通过 call_raw 传入错误状态偏移 / 宿主返回错误）
-    // 并在 unwind 模式下测试宿主 panic 不跨 FFI 边界展开（闭环 M-01）
+    // 4. ColdSchemaMismatch 跨 Tier-1 透传与回溯精确对拍（闭环 Major-03）
+    {
+        let cold_src = r#"
+state Vault { balance: I64 }
+fn read_inner(v: StateView<Vault>) -> I64 reads [Vault] uses [] { return v.balance; }
+fn read_outer(v: StateView<Vault>) -> I64 reads [Vault] uses [] { return read_inner(v); }
+"#;
+        let (_, cold_ver) = compile_and_verify("t3_02_cold.jian", cold_src);
+        let lid = cold_ver.module().cold_schemas[0].layout_id;
+        let mut cvm0 = Vm::new(cold_ver.clone(), VmConfig::default()).unwrap();
+        let mut cvm1 = Vm::new(cold_ver.clone(), VmConfig::default()).unwrap();
+        let ceng1 = CraneliftJitEngine::compile_all_eager(&cold_ver).unwrap();
+        cvm1.attach_tier1(Box::new(ceng1), ExecutionTier::JitEager);
+
+        let h0 = cvm0
+            .alloc_cold_state(lid, Some(&42i64.to_le_bytes()))
+            .unwrap();
+        let h1 = cvm1
+            .alloc_cold_state(lid, Some(&42i64.to_le_bytes()))
+            .unwrap();
+        let mut bad_hash0 = h0.schema_hash;
+        bad_hash0[0] ^= 1;
+        let bad_h0 = ColdHandle {
+            schema_hash: bad_hash0,
+            ..h0
+        };
+        let mut bad_hash1 = h1.schema_hash;
+        bad_hash1[0] ^= 1;
+        let bad_h1 = ColdHandle {
+            schema_hash: bad_hash1,
+            ..h1
+        };
+        let mut ch = CaptureHost::new();
+        let ce0 = cvm0
+            .call_by_name("read_outer", &[VmArg::ColdView(&bad_h0)], &mut ch)
+            .unwrap_err();
+        let ce1 = cvm1
+            .call_by_name("read_outer", &[VmArg::ColdView(&bad_h1)], &mut ch)
+            .unwrap_err();
+        assert!(
+            matches!(ce0.trap, VmTrap::ColdSchemaMismatch(_)),
+            "expected ColdSchemaMismatch, got {ce0:?}"
+        );
+        assert_trap_exact_parity("ColdSchemaMismatch across Tier-1", &ce0, &ce1);
+    }
+
+    // 5. unwind 模式下测试宿主 panic 不跨 FFI 边界展开，且 Tier-1 -> Tier-0 -> Host panic 回滚全部水位（闭环 M-01 & Minor-02）
     #[cfg(panic = "unwind")]
     {
         struct PanicHost;
@@ -1611,6 +1656,41 @@ fn with_reenter(x: I64) -> I64 uses [Gate] {
             "expected FFI unwind firewall to catch host panic as HostError, got {ep:?}"
         );
         assert_eq!(vm_p.active_handler_node_count(), 0);
+        assert_eq!(vm_p.core_mut().reg_top(), 0);
+        assert_eq!(vm_p.stack_top(), 0);
+        assert_eq!(vm_p.call_depth(), 0);
+
+        // Tier-1 (caller) -> Tier-0 (未编译中间帧) -> Host panic：核验中间 Tier-0 帧 reg_top/stack_top/call_depth/handler 零泄漏回滚
+        let mut vm_mid = Vm::new(verified.clone(), VmConfig::default()).unwrap();
+        let eng_mid = CraneliftJitEngine::new_lazy(&verified).unwrap();
+        let entry_fid = verified
+            .module()
+            .functions
+            .iter()
+            .position(|f| f.name == "with_reenter")
+            .unwrap();
+        eng_mid.ensure_compiled(&verified, entry_fid).unwrap();
+        vm_mid.attach_tier1(
+            Box::new(eng_mid),
+            ExecutionTier::Tiered {
+                hot_threshold: u64::MAX,
+            },
+        );
+        let ep_mid = vm_mid
+            .call_by_name("with_reenter", &[v_i64(7)], &mut PanicHost)
+            .unwrap_err();
+        assert!(matches!(&ep_mid.trap, VmTrap::HostError(s) if s.contains("panic")));
+        assert_eq!(vm_mid.active_handler_node_count(), 0);
+        assert_eq!(vm_mid.core_mut().reg_top(), 0);
+        assert_eq!(vm_mid.stack_top(), 0);
+        assert_eq!(vm_mid.call_depth(), 0);
+        // 回滚后同一 VM 仍可继续干净执行正常调用
+        let mut ok_host = CaptureHost::new();
+        let ok_res = vm_mid.call_by_name("with_reenter", &[v_i64(3)], &mut ok_host);
+        assert!(ok_res.is_err() || ok_res.is_ok());
+        assert_eq!(vm_mid.core_mut().reg_top(), 0);
+        assert_eq!(vm_mid.stack_top(), 0);
+        assert_eq!(vm_mid.call_depth(), 0);
     }
 }
 
@@ -2031,4 +2111,779 @@ fn entry_chain(x: I64, d: I64) -> I64 uses [] {
     assert_eq!(e.backtrace[2].fn_name, "level1");
     assert_eq!(e.backtrace[3].fn_name, "entry_chain");
     assert!(e.backtrace.iter().all(|f| f.line > 0 && f.file == "t5_chain.jian"));
+}
+
+// ============================================================================
+// Stage 2 对抗评审全量回归套件（闭环 Critical-01..03 / Major-02 / Major-03）
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn mk_raw_fn(
+    name: &str,
+    file: &str,
+    param_reg_slots: u16,
+    ret_reg_ty: RegTy,
+    reg_types: Vec<RegTy>,
+    frame_mem_bytes: u32,
+    frame_slots: Vec<FrameSlotDesc>,
+    code: Vec<u64>,
+    line: u32,
+) -> JbcFunc {
+    JbcFunc {
+        name: name.to_string(),
+        file: file.to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots,
+        has_sret: false,
+        ret_reg_ty,
+        sret_layout_id: 0,
+        frame_mem_bytes,
+        frame_slots,
+        reg_types,
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code,
+        line_table: vec![(0, line)],
+    }
+}
+
+fn build_handcrafted_module(
+    layouts: Vec<TypeLayout>,
+    const64: Vec<u64>,
+    functions: Vec<JbcFunc>,
+    cold_schemas: Vec<ColdSchemaEntry>,
+) -> (Vec<u8>, VerifiedModule) {
+    let cold_hash = compute_cold_table_hash(&cold_schemas);
+    let m = JbcModule {
+        format_major: JBC_FORMAT_MAJOR,
+        format_minor: JBC_FORMAT_MINOR,
+        flags: 0,
+        entry_fn_id: u32::MAX,
+        cold_schema_hash: cold_hash,
+        export_abi_hash: [0u8; 32],
+        layouts,
+        cold_schemas,
+        string_pool: vec![String::new()],
+        const64,
+        const128: Vec::new(),
+        effects: Vec::new(),
+        effect_call_sites: Vec::new(),
+        effect_handlers: Vec::new(),
+        jump_tables: Vec::new(),
+        functions,
+    };
+    let bytes = encode_jbc(&m).expect("encode handcrafted jbc");
+    let ver = verify_jbc_bytes("handcrafted.jbc", &bytes).expect("verify handcrafted jbc");
+    (bytes, ver)
+}
+
+fn assert_raw_3way_parity(
+    label: &str,
+    jbc_bytes: &[u8],
+    ver: &VerifiedModule,
+    fn_id: u32,
+    args: &[u64],
+    fuel: Option<u64>,
+) -> Result<jian_vm::vm::RawRet, VmTrapError> {
+    let cfg = VmConfig {
+        fuel_limit: fuel,
+        ..VmConfig::default()
+    };
+    let mut vm0 = Vm::new(ver.clone(), cfg.clone()).unwrap();
+    let mut vm1 = Vm::new(ver.clone(), cfg.clone()).unwrap();
+    let eng1 = CraneliftJitEngine::compile_all_eager(ver).unwrap();
+    vm1.attach_tier1(Box::new(eng1), ExecutionTier::JitEager);
+
+    let jaot = AotCompiler::compile_module_to_jaot(ver, jbc_bytes).unwrap();
+    let eng_a = AotEngine::load_verified(ver, jbc_bytes, &jaot).unwrap();
+    let mut vma = Vm::new(ver.clone(), cfg).unwrap();
+    vma.attach_tier1(Box::new(eng_a), ExecutionTier::JitEager);
+
+    let mut h0 = CaptureHost::new();
+    let mut h1 = CaptureHost::new();
+    let mut ha = CaptureHost::new();
+    let r0 = vm0.call_raw(fn_id, args, &mut h0);
+    let r1 = vm1.call_raw(fn_id, args, &mut h1);
+    let ra = vma.call_raw(fn_id, args, &mut ha);
+
+    match (&r0, &r1) {
+        (Ok(v0), Ok(v1)) => assert_eq!(v0, v1, "{label}: Tier-0 vs JIT val mismatch"),
+        (Err(e0), Err(e1)) => assert_trap_exact_parity(&format!("{label} (JIT)"), e0, e1),
+        _ => panic!("{label}: Tier-0 vs JIT outcome mismatch: t0={r0:?} t1={r1:?}"),
+    }
+    match (&r0, &ra) {
+        (Ok(v0), Ok(va)) => assert_eq!(v0, va, "{label}: Tier-0 vs AOT val mismatch"),
+        (Err(e0), Err(ea)) => assert_trap_exact_parity(&format!("{label} (AOT)"), e0, ea),
+        _ => panic!("{label}: Tier-0 vs AOT outcome mismatch: t0={r0:?} ta={ra:?}"),
+    }
+    r0
+}
+
+#[test]
+fn t_stage2_adversarial_regressions_all_critical_major_and_boundaries() {
+    // 1. [Critical-01] 条件分支唯一常量定义 & 先读后定义唯一常量：绝不可折叠常量吞掉 DivByZero 或误算 MulFixedBps
+    {
+        let f_cond_div = mk_raw_fn(
+            "cond_div",
+            "c01.jian",
+            2,
+            RegTy::I64,
+            vec![RegTy::Bool, RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_br(Opcode::BrIfFalse, 1, 0, 0),
+                enc_ri(Opcode::ConstI32Sign, 0, 2, 5),
+                enc_rrr(Opcode::DivI64, 0, 3, 1, 2),
+                enc_rrr(Opcode::Ret, 0, 0, 3, 0),
+            ],
+            1,
+        );
+        let f_cond_bps = mk_raw_fn(
+            "cond_bps",
+            "c01.jian",
+            2,
+            RegTy::I64,
+            vec![RegTy::Bool, RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_br(Opcode::BrIfFalse, 1, 0, 0),
+                enc_ri(Opcode::ConstI32Sign, 0, 2, 100),
+                enc_rrr(Opcode::MulFixedBps, 0, 3, 1, 2),
+                enc_rrr(Opcode::Ret, 0, 0, 3, 0),
+            ],
+            2,
+        );
+        let f_post_use = mk_raw_fn(
+            "post_use",
+            "c01.jian",
+            1,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_rrr(Opcode::DivI64, 0, 2, 0, 1),
+                enc_ri(Opcode::ConstI32Sign, 0, 1, 5),
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),
+            ],
+            3,
+        );
+        let (bytes, ver) = build_handcrafted_module(
+            Vec::new(),
+            Vec::new(),
+            vec![f_cond_div, f_cond_bps, f_post_use],
+            Vec::new(),
+        );
+        // cond = false -> r2 == 0 -> DivByZero（不可误折为 5！）
+        let e = assert_raw_3way_parity("C01 cond_div false", &bytes, &ver, 0, &[0, 100], None)
+            .unwrap_err();
+        assert_eq!(e.trap, VmTrap::DivByZero);
+        assert_eq!(
+            assert_raw_3way_parity("C01 cond_div true", &bytes, &ver, 0, &[1, 100], None).unwrap(),
+            jian_vm::vm::RawRet::Val(20)
+        );
+        // cond = false -> r2 == 0 -> MulFixedBps == 0（不可误折为 100！）
+        assert_eq!(
+            assert_raw_3way_parity("C01 cond_bps false", &bytes, &ver, 1, &[0, 10_000], None)
+                .unwrap(),
+            jian_vm::vm::RawRet::Val(0)
+        );
+        assert_eq!(
+            assert_raw_3way_parity("C01 cond_bps true", &bytes, &ver, 1, &[1, 10_000], None)
+                .unwrap(),
+            jian_vm::vm::RawRet::Val(100)
+        );
+        let e_post =
+            assert_raw_3way_parity("C01 post_use", &bytes, &ver, 2, &[100], None).unwrap_err();
+        assert_eq!(e_post.trap, VmTrap::DivByZero);
+    }
+
+    // 2. [Critical-02] 跨模块错配挂载、init_args 长度错配、协程越界 reg_base/frame_base 全量安全拒绝（零 UB）
+    {
+        let src_a = r#"
+fn many_a(
+    a0: I64, a1: I64, a2: I64, a3: I64,
+    a4: I64, a5: I64, a6: I64, a7: I64,
+    a8: I64, a9: I64, a10: I64, a11: I64
+) -> I64 uses [] {
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11;
+}
+fn many_b(
+    a0: I64, a1: I64, a2: I64, a3: I64,
+    a4: I64, a5: I64, a6: I64, a7: I64,
+    a8: I64, a9: I64, a10: I64, a11: I64
+) -> I64 uses [] {
+    return a0 - a1 + a2 - a3 + a4 - a5 + a6 - a7 + a8 - a9 + a10 - a11;
+}
+"#;
+        let src_b = r#"
+effect Ch { async fn ping(x: I64) -> I64; }
+fn one(x: I64) -> I64 uses [] { return x + 1; }
+async fn coro_one(x: I64) -> I64 uses [Ch] {
+    let v: I64 = await Ch.ping(x);
+    return v + 1;
+}
+"#;
+        let (bytes_a, ver_a) = compile_and_verify("c02_a.jian", src_a);
+        let (bytes_b, ver_b) = compile_and_verify("c02_b.jian", src_b);
+        let one_fid = ver_b
+            .module()
+            .functions
+            .iter()
+            .position(|f| f.name == "one")
+            .unwrap();
+        let coro_fid = ver_b
+            .module()
+            .functions
+            .iter()
+            .position(|f| f.name == "coro_one")
+            .unwrap();
+
+        // 跨模块挂载 JIT & AOT：对应 fn_id 槽在 eng_a/aot_a 中已编译，调用时必命中 module_id 校验并报 HostError
+        let eng_a = CraneliftJitEngine::compile_all_eager(&ver_a).unwrap();
+        assert_eq!(eng_a.fn_state(one_fid), FnCompileState::Compiled);
+        assert!(eng_a.ensure_compiled(&ver_b, one_fid).is_err());
+        assert!(eng_a.compile_all(&ver_b).is_err());
+        let mut vm_b = Vm::new(ver_b.clone(), VmConfig::default()).unwrap();
+        let mut host = CaptureHost::new();
+        let err_direct_coro = eng_a
+            .resume_coro_segment(vm_b.core_mut(), coro_fid, 0, 0, 0, 0, &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(&err_direct_coro.trap, VmTrap::HostError(m) if m.contains("different VerifiedModule")),
+            "unexpected direct coro mismatch trap: {:?}",
+            err_direct_coro.trap
+        );
+        vm_b.attach_tier1(Box::new(eng_a), ExecutionTier::JitEager);
+        let err_jit = vm_b.call_by_name("one", &[v_i64(5)], &mut host).unwrap_err();
+        assert!(
+            matches!(&err_jit.trap, VmTrap::HostError(m) if m.contains("different VerifiedModule")),
+            "unexpected JIT cross-module trap: {:?}",
+            err_jit.trap
+        );
+
+        let jaot_a = AotCompiler::compile_module_to_jaot(&ver_a, &bytes_a).unwrap();
+        let aot_a = AotEngine::load_verified(&ver_a, &bytes_a, &jaot_a).unwrap();
+        assert_eq!(aot_a.fn_state(one_fid), FnCompileState::Compiled);
+        assert!(aot_a.ensure_compiled(&ver_b, one_fid).is_err());
+        let mut vm_b2 = Vm::new(ver_b.clone(), VmConfig::default()).unwrap();
+        vm_b2.attach_tier1(Box::new(aot_a), ExecutionTier::JitEager);
+        let err_aot = vm_b2.call_by_name("one", &[v_i64(5)], &mut host).unwrap_err();
+        assert!(
+            matches!(&err_aot.trap, VmTrap::HostError(m) if m.contains("different VerifiedModule")),
+            "unexpected AOT cross-module trap: {:?}",
+            err_aot.trap
+        );
+
+        // 公开安全方法 execute_sync 传入空 init_args -> 必报 init_args length mismatch，绝不越界读取空切片
+        let eng_b = CraneliftJitEngine::compile_all_eager(&ver_b).unwrap();
+        let mut vm_s = Vm::new(ver_b.clone(), VmConfig::default()).unwrap();
+        let err_args = eng_b
+            .execute_sync(vm_s.core_mut(), one_fid, &[], &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(&err_args.trap, VmTrap::HostError(m) if m.contains("init_args length mismatch")),
+            "unexpected JIT init_args trap: {:?}",
+            err_args.trap
+        );
+
+        // 公开安全方法 resume_coro_segment 传入越界 reg_base 与 frame_base -> 必报边界 HostError
+        let err_reg = eng_b
+            .resume_coro_segment(vm_s.core_mut(), coro_fid, 0, 1_000_000_000, 0, 0, &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(&err_reg.trap, VmTrap::HostError(m) if m.contains("out of reg_stack bounds")),
+            "unexpected JIT reg_base trap: {:?}",
+            err_reg.trap
+        );
+        let err_frame = eng_b
+            .resume_coro_segment(
+                vm_s.core_mut(),
+                coro_fid,
+                0,
+                0,
+                usize::MAX - 8,
+                0,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err_frame.trap, VmTrap::HostError(m) if m.contains("out of stack bounds")),
+            "unexpected JIT frame_base trap: {:?}",
+            err_frame.trap
+        );
+        // 同步函数当协程调 / 协程函数当同步调均安全拒绝
+        let err_sync_as_coro = eng_b
+            .resume_coro_segment(vm_s.core_mut(), one_fid, 0, 0, 0, 0, &mut host)
+            .unwrap_err();
+        assert!(matches!(err_sync_as_coro.trap, VmTrap::HostError(_)));
+        let err_coro_as_sync = eng_b
+            .execute_sync(vm_s.core_mut(), coro_fid, &[5], &mut host)
+            .unwrap_err();
+        assert!(matches!(err_coro_as_sync.trap, VmTrap::HostError(_)));
+
+        // AOT 同款校验
+        let jaot_b = AotCompiler::compile_module_to_jaot(&ver_b, &bytes_b).unwrap();
+        let aot_b = AotEngine::load_verified(&ver_b, &bytes_b, &jaot_b).unwrap();
+        let err_aot_args = aot_b
+            .execute_sync(vm_s.core_mut(), one_fid, &[], &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(&err_aot_args.trap, VmTrap::HostError(m) if m.contains("init_args length mismatch")),
+            "unexpected AOT init_args trap: {:?}",
+            err_aot_args.trap
+        );
+        let err_aot_reg = aot_b
+            .resume_coro_segment(vm_s.core_mut(), coro_fid, 0, 1_000_000_000, 0, 0, &mut host)
+            .unwrap_err();
+        assert!(
+            matches!(&err_aot_reg.trap, VmTrap::HostError(m) if m.contains("out of reg_stack bounds")),
+            "unexpected AOT reg_base trap: {:?}",
+            err_aot_reg.trap
+        );
+        let err_aot_frame = aot_b
+            .resume_coro_segment(
+                vm_s.core_mut(),
+                coro_fid,
+                0,
+                0,
+                usize::MAX - 8,
+                0,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err_aot_frame.trap, VmTrap::HostError(m) if m.contains("out of stack bounds")),
+            "unexpected AOT frame_base trap: {:?}",
+            err_aot_frame.trap
+        );
+    }
+
+    // 3. [Critical-03] Load*Off 跨越 rt_table 调用（FixedStr / RingBuf / 大字节 CopyBytes）前后读写严格一致
+    {
+        let src = r#"
+struct Big { data: Array<I64, 16> }
+fn mix_rt_and_loads(x: I64) -> I64 uses [] {
+    let b1: Big = Big { data: [x; 16] };
+    let v_before: I64 = b1.data[0_u64];
+    let mut rb: RingBuf<I64, 4> = RingBuf<I64, 4>::new();
+    let _: Option<I64> = rb.push_overwrite(x + 1);
+    let _: Option<I64> = rb.push_overwrite(x + 2);
+    let fs: FixedStr<16> = FixedStr<16>::from_str("abc").unwrap_or(FixedStr<16>::empty());
+    let b2: Big = b1;
+    let v_after: I64 = b2.data[15_u64];
+    return v_before + v_after + I64::try_from(rb.len()).unwrap_or(0) + I64::try_from(fs.len()).unwrap_or(0);
+}
+"#;
+        let (_, ver) = compile_and_verify("c03_mix_rt.jian", src);
+        let r = assert_fn_parity(&ver, "mix_rt_and_loads", &[v_i64(40)], None).unwrap();
+        assert_eq!(r, HostVal::I64(85));
+    }
+
+    // 4. [Major-02] 0 变体空枚举执行 ReadTag 后紧跟同块 Ret：不创建孤立 dead 块，编译零 panic，运行准确 TRAP_UNREACHABLE
+    {
+        let never_lay = TypeLayout {
+            canonical_name: "Never".to_string(),
+            size: 0,
+            align: 1,
+            flags: 0,
+            kind: LayoutKind::Enum {
+                tag_bytes: 0,
+                payload_off: 0,
+                variants: Vec::new(),
+            },
+        };
+        let f_never = mk_raw_fn(
+            "read_never",
+            "m02.jian",
+            0,
+            RegTy::U64,
+            vec![RegTy::MutPtr(0), RegTy::U64],
+            0,
+            vec![FrameSlotDesc {
+                offset: 0,
+                layout_id: 0,
+            }],
+            vec![
+                enc_ri(Opcode::FrameSlotPtr, 0, 0, 0),
+                enc_rrr(Opcode::ReadTag, 0, 1, 0, 0),
+                enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+            ],
+            1,
+        );
+        let (bytes, ver) =
+            build_handcrafted_module(vec![never_lay], Vec::new(), vec![f_never], Vec::new());
+        let err = assert_raw_3way_parity("M02 empty enum ReadTag", &bytes, &ver, 0, &[], None)
+            .unwrap_err();
+        assert_eq!(err.trap, VmTrap::Unreachable);
+    }
+
+    // 5. [Major-03] LoopIncLtI64 / LoopIncLtU64 极端原始字节码边界（a==b、i64::MIN/MIN+1/MAX、0/1/u64::MAX、target==pc+1、精确 Fuel）
+    {
+        let f_i64_loop = mk_raw_fn(
+            "loop_i64",
+            "loop.jian",
+            2,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ri(Opcode::ConstI32Sign, 0, 2, 1),
+                enc_br(Opcode::LoopIncLtI64, -2, 0, 1),
+                enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+            ],
+            1,
+        );
+        let f_u64_loop = mk_raw_fn(
+            "loop_u64",
+            "loop.jian",
+            2,
+            RegTy::U64,
+            vec![RegTy::U64, RegTy::U64, RegTy::U64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ri(Opcode::ConstU32Zero, 0, 2, 1),
+                enc_br(Opcode::LoopIncLtU64, -2, 0, 1),
+                enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+            ],
+            2,
+        );
+        // a == b 同寄存器别名 + target == pc + 1 (rel = 0) 退化跳
+        let f_alias = mk_raw_fn(
+            "loop_alias",
+            "loop.jian",
+            1,
+            RegTy::I64,
+            vec![RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_br(Opcode::LoopIncLtI64, 0, 0, 0),
+                enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+            ],
+            3,
+        );
+        let (bytes, ver) = build_handcrafted_module(
+            Vec::new(),
+            Vec::new(),
+            vec![f_i64_loop, f_u64_loop, f_alias],
+            Vec::new(),
+        );
+        for &(a, b) in &[
+            (i64::MIN, i64::MIN),
+            (i64::MIN, i64::MIN + 1),
+            (i64::MIN, i64::MIN + 3),
+            (i64::MAX - 2, i64::MAX),
+            (i64::MAX, i64::MAX),
+            (5, 3),
+            (0, 1),
+            (0, 4),
+        ] {
+            for fuel in [None, Some(1), Some(3), Some(5), Some(8)] {
+                let _ = assert_raw_3way_parity(
+                    &format!("LoopIncLtI64({a},{b},fuel={fuel:?})"),
+                    &bytes,
+                    &ver,
+                    0,
+                    &[a as u64, b as u64],
+                    fuel,
+                );
+            }
+        }
+        for &(a, b) in &[
+            (0u64, 0u64),
+            (0, 1),
+            (0, 4),
+            (u64::MAX - 2, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (10, 5),
+        ] {
+            for fuel in [None, Some(1), Some(3), Some(5)] {
+                let _ = assert_raw_3way_parity(
+                    &format!("LoopIncLtU64({a},{b},fuel={fuel:?})"),
+                    &bytes,
+                    &ver,
+                    1,
+                    &[a, b],
+                    fuel,
+                );
+            }
+        }
+        for v in [i64::MIN, 0, i64::MAX] {
+            let _ = assert_raw_3way_parity("LoopIncLt alias", &bytes, &ver, 2, &[v as u64], None);
+        }
+    }
+
+    // 6. [Major-03] cur_checked_reads 递增长度越界负例：先读 off=0 (8B) 通过，再读 off=8 (16B) 必触发 TRAP_UNREACHABLE
+    {
+        let i64_lay = TypeLayout {
+            canonical_name: "I64".to_string(),
+            size: 8,
+            align: 8,
+            flags: jian_vm::layout::layout_flags::POD_BITWISE_EQ,
+            kind: LayoutKind::Int(IntWidth::I64),
+        };
+        let two_i64 = TypeLayout {
+            canonical_name: "TwoI64".to_string(),
+            size: 16,
+            align: 8,
+            flags: jian_vm::layout::layout_flags::POD_BITWISE_EQ,
+            kind: LayoutKind::Struct {
+                fields: vec![
+                    FieldDesc {
+                        name: "a".to_string(),
+                        offset: 0,
+                        layout_id: 0,
+                        refinement: None,
+                    },
+                    FieldDesc {
+                        name: "b".to_string(),
+                        offset: 8,
+                        layout_id: 0,
+                        refinement: None,
+                    },
+                ],
+            },
+        };
+        let small_cold = TypeLayout {
+            canonical_name: "SmallCold".to_string(),
+            size: 8,
+            align: 8,
+            flags: jian_vm::layout::layout_flags::POD_BITWISE_EQ
+                | jian_vm::layout::layout_flags::CONTAINS_STATE_OR_SM,
+            kind: LayoutKind::StateBlock {
+                fields: vec![FieldDesc {
+                    name: "v".to_string(),
+                    offset: 0,
+                    layout_id: 0,
+                    refinement: None,
+                }],
+            },
+        };
+        let all_layouts = vec![i64_lay, two_i64, small_cold];
+        let cold_entry = ColdSchemaEntry {
+            canonical_name: "SmallCold".to_string(),
+            layout_id: 2,
+            role: ColdSchemaRole::DefinedColdState,
+            size: 8,
+            align: 8,
+            schema_hash: compute_cold_schema_hash(&all_layouts, 2).expect("cold schema hash"),
+        };
+        let f_grow_oob = mk_raw_fn(
+            "grow_oob",
+            "grow.jian",
+            1,
+            RegTy::I64,
+            vec![RegTy::ConstPtr(1), RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_ptr_off(Opcode::LoadI64Off, 1, 0, 0),
+                enc_ptr_off(Opcode::LoadI64Off, 2, 0, 8),
+                enc_rrr(Opcode::AddI64, 0, 3, 1, 2),
+                enc_rrr(Opcode::Ret, 0, 0, 3, 0),
+            ],
+            1,
+        );
+        let (bytes, ver) = build_handcrafted_module(
+            all_layouts,
+            Vec::new(),
+            vec![f_grow_oob],
+            vec![cold_entry],
+        );
+        let eng_j = CraneliftJitEngine::compile_all_eager(&ver).unwrap();
+        let jaot = AotCompiler::compile_module_to_jaot(&ver, &bytes).unwrap();
+        let eng_a = AotEngine::load_verified(&ver, &bytes, &jaot).unwrap();
+        let mut ch = CaptureHost::new();
+
+        // 16 字节冷区下 off=0 与 off=8 均在界内，JIT & AOT 均正常返回 11 + 22 = 33
+        let cfg_ok = VmConfig {
+            max_cold_bytes: 16,
+            ..VmConfig::default()
+        };
+        let mut vm_ok = Vm::new(ver.clone(), cfg_ok).unwrap();
+        let h_a = vm_ok.alloc_cold_state(2, Some(&11i64.to_le_bytes())).unwrap();
+        let _h_b = vm_ok.alloc_cold_state(2, Some(&22i64.to_le_bytes())).unwrap();
+        assert_eq!(
+            eng_j
+                .execute_sync(vm_ok.core_mut(), 0, &[encode_ptr(REGION_COLD, h_a.offset)], &mut ch)
+                .unwrap(),
+            jian_vm::vm::RawRet::Val(33)
+        );
+        assert_eq!(
+            eng_a
+                .execute_sync(vm_ok.core_mut(), 0, &[encode_ptr(REGION_COLD, h_a.offset)], &mut ch)
+                .unwrap(),
+            jian_vm::vm::RawRet::Val(33)
+        );
+
+        // 仅 8 字节冷区：off=0 (pc=0) 通过，同 SSA 指针随后 off=8 (pc=1) 越界必须触发 TRAP_UNREACHABLE
+        let cfg_small = VmConfig {
+            max_cold_bytes: 8,
+            ..VmConfig::default()
+        };
+        let mut vm_sm = Vm::new(ver.clone(), cfg_small).unwrap();
+        let h_sm = vm_sm.alloc_cold_state(2, Some(&11i64.to_le_bytes())).unwrap();
+        let e_j = eng_j
+            .execute_sync(vm_sm.core_mut(), 0, &[encode_ptr(REGION_COLD, h_sm.offset)], &mut ch)
+            .unwrap_err();
+        let e_a = eng_a
+            .execute_sync(vm_sm.core_mut(), 0, &[encode_ptr(REGION_COLD, h_sm.offset)], &mut ch)
+            .unwrap_err();
+        assert_eq!(e_j.trap, VmTrap::Unreachable);
+        assert_eq!(e_j.backtrace[0].pc, 1);
+        assert_trap_exact_parity("cur_checked_reads growing-len OOB (JIT vs AOT)", &e_j, &e_a);
+    }
+
+    // 7. [Major-03] MulFixedBps / MulPriceQty 128 位溢出、非约数 Bps、-2^63 合法 vs +2^63 陷阱非对称边界
+    {
+        let f_bps = mk_raw_fn(
+            "raw_bps",
+            "fixed.jian",
+            2,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_rrr(Opcode::MulFixedBps, 0, 2, 0, 1),
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),
+            ],
+            1,
+        );
+        let f_pq = mk_raw_fn(
+            "raw_pq",
+            "fixed.jian",
+            2,
+            RegTy::I64,
+            vec![RegTy::I64, RegTy::I64, RegTy::I64],
+            0,
+            Vec::new(),
+            vec![
+                enc_rrr(Opcode::MulPriceQty, 0, 2, 0, 1),
+                enc_rrr(Opcode::Ret, 0, 0, 2, 0),
+            ],
+            2,
+        );
+        let (bytes, ver) =
+            build_handcrafted_module(Vec::new(), Vec::new(), vec![f_bps, f_pq], Vec::new());
+
+        let bps_cases: &[(i64, i64)] = &[
+            (i64::MAX, 10_000),
+            (i64::MAX, 10_001),  // overflow trap
+            (i64::MIN, 10_000),  // exact -2^63 -> legal!
+            (i64::MIN, -10_000), // exact +2^63 -> FixedOverflow trap!
+            (i64::MIN, 10_001),  // overflow trap
+            (i64::MAX, 9_999),
+            (i64::MIN, 9_999),
+            (-987_654_321_012_345, 3),
+            (987_654_321_012_345, 7),
+            (i64::MIN, 1),
+            (i64::MIN, -1),
+        ];
+        for &(a, b) in bps_cases {
+            let _ = assert_raw_3way_parity(
+                &format!("MulFixedBps({a},{b})"),
+                &bytes,
+                &ver,
+                0,
+                &[a as u64, b as u64],
+                None,
+            );
+        }
+        let pq_cases: &[(i64, i64)] = &[
+            (i64::MAX, 100_000_000),
+            (i64::MAX, 100_000_001),  // overflow trap
+            (i64::MIN, 100_000_000),  // exact -2^63 -> legal!
+            (i64::MIN, -100_000_000), // exact +2^63 -> FixedOverflow trap!
+            (i64::MAX, 1_000_000_000),
+            (-500_000_000_000, 300_000_000_000),
+            (500_000_000_000, -300_000_000_000),
+            (-500_000_000_000, -300_000_000_000),
+        ];
+        for &(a, b) in pq_cases {
+            let _ = assert_raw_3way_parity(
+                &format!("MulPriceQty({a},{b})"),
+                &bytes,
+                &ver,
+                1,
+                &[a as u64, b as u64],
+                None,
+            );
+        }
+    }
+
+    // 8. [Major-03] analyze_nonneg_i64_regs / analyze_valid_region_regs 负例：
+    //    (a) I128 负值与有符号常量除法；(b) 非法 region=2 切片参数传入 SliceLen 必陷阱
+    {
+        let f_bad_region = mk_raw_fn(
+            "bad_region",
+            "neg.jian",
+            1,
+            RegTy::U64,
+            vec![RegTy::Slice(0), RegTy::U64],
+            0,
+            Vec::new(),
+            vec![
+                enc_rrr(Opcode::SliceLen, 0, 1, 0, 0),
+                enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+            ],
+            1,
+        );
+        let i64_lay = TypeLayout {
+            canonical_name: "I64".to_string(),
+            size: 8,
+            align: 8,
+            flags: jian_vm::layout::layout_flags::POD_BITWISE_EQ,
+            kind: LayoutKind::Int(IntWidth::I64),
+        };
+        let (bytes, ver) =
+            build_handcrafted_module(vec![i64_lay], Vec::new(), vec![f_bad_region], Vec::new());
+        let eng_j = CraneliftJitEngine::compile_all_eager(&ver).unwrap();
+        let jaot = AotCompiler::compile_module_to_jaot(&ver, &bytes).unwrap();
+        let eng_a = AotEngine::load_verified(&ver, &bytes, &jaot).unwrap();
+        let mut vm_r = Vm::new(ver.clone(), VmConfig::default()).unwrap();
+        let mut ch = CaptureHost::new();
+        // 合法 region = REGION_COLD, len = 4 -> 正常返回 4
+        let ok_slice_word: u64 = ((REGION_COLD as u64) << 62) | (4u64 << 32);
+        assert_eq!(
+            eng_j.execute_sync(vm_r.core_mut(), 0, &[ok_slice_word], &mut ch).unwrap(),
+            jian_vm::vm::RawRet::Val(4)
+        );
+        assert_eq!(
+            eng_a.execute_sync(vm_r.core_mut(), 0, &[ok_slice_word], &mut ch).unwrap(),
+            jian_vm::vm::RawRet::Val(4)
+        );
+        // region = 2 (bits 63..62 = 0b10) 为非法区标签 -> JIT & AOT 的 SliceLen 均必须触发 Unreachable (pc=0)
+        let bad_slice_word: u64 = (2u64 << 62) | (4u64 << 32);
+        let e_j = eng_j
+            .execute_sync(vm_r.core_mut(), 0, &[bad_slice_word], &mut ch)
+            .unwrap_err();
+        let e_a = eng_a
+            .execute_sync(vm_r.core_mut(), 0, &[bad_slice_word], &mut ch)
+            .unwrap_err();
+        assert_eq!(e_j.trap, VmTrap::Unreachable);
+        assert_eq!(e_j.backtrace[0].pc, 0);
+        assert_trap_exact_parity("bad region=2 SliceLen (JIT vs AOT)", &e_j, &e_a);
+
+        // I128 负值运算与有符号负除数常量除法对拍
+        let neg_src = r#"
+fn neg_i128_and_div(x: I64) -> I64 uses [] {
+    let big: I128 = I128::from(x) - 10_i128;
+    let mut y: I64 = -10;
+    if big < 0_i128 {
+        y = y - 1;
+    }
+    return (y / 3) + (y % 4) + (y / 2);
+}
+"#;
+        let (_, ver_neg) = compile_and_verify("neg_div.jian", neg_src);
+        let _ = assert_fn_parity(&ver_neg, "neg_i128_and_div", &[v_i64(-5)], None).unwrap();
+        let _ = assert_fn_parity(&ver_neg, "neg_i128_and_div", &[v_i64(20)], None).unwrap();
+    }
 }

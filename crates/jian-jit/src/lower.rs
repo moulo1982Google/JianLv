@@ -327,14 +327,207 @@ fn compute_magic_nonneg_i64(d: i64) -> (u64, u32) {
     (m as u64, p - 64)
 }
 
-/// 保守且 100% 完备的单一定义常量寄存器分析（仅追踪全函数唯一赋值且非参数的 `ConstI32Sign`/`ConstU32Zero`/`Const64` 与单定义 `Mov` 传播）。
-fn analyze_single_def_constants(
+/// 保守枚举一条 `.jbc` 指令可能读取的全部寄存器槽位（供入口块常量支配前置读校验）。
+fn mark_inst_read_regs(
     m: &JbcModule,
     func: &jian_vm::jbc::JbcFunc,
+    ins: u64,
+    op: Opcode,
+    seen_read: &mut [bool],
+) {
+    let n = seen_read.len();
+    let mut mark = |r: usize| {
+        if r < n {
+            seen_read[r] = true;
+            if func.reg_types.get(r) == Some(&RegTy::I128Lo) && r + 1 < n {
+                seen_read[r + 1] = true;
+            }
+        }
+    };
+    match op {
+        Opcode::Nop
+        | Opcode::Jmp
+        | Opcode::ConstBool
+        | Opcode::ConstU32Zero
+        | Opcode::ConstI32Sign
+        | Opcode::Const64
+        | Opcode::ConstI128
+        | Opcode::ConstStr
+        | Opcode::FrameSlotPtr
+        | Opcode::OptSliceNone
+        | Opcode::RetVoid
+        | Opcode::Trap
+        | Opcode::PopHandler => {}
+        Opcode::Call => {
+            let (_, arg_base, callee_id) = dec_call(ins);
+            let pslots = m
+                .functions
+                .get(callee_id as usize)
+                .map_or(0, |c| c.param_reg_slots as usize);
+            for k in 0..pslots {
+                mark(arg_base as usize + k);
+            }
+        }
+        Opcode::EffectCall => {
+            let (_, arg_base, site_id) = dec_call(ins);
+            let pslots = m
+                .effect_call_sites
+                .get(site_id as usize)
+                .and_then(|cs| m.effects.get(cs.eff_id as usize))
+                .and_then(|e| {
+                    let cs = &m.effect_call_sites[site_id as usize];
+                    e.methods.get(cs.method_idx as usize)
+                })
+                .map_or(0, |meth| meth.param_reg_tys.len());
+            for k in 0..pslots {
+                mark(arg_base as usize + k);
+            }
+        }
+        Opcode::PushHandler => {
+            let (_, arg_base, hid) = dec_call(ins);
+            let cslots = m
+                .effect_handlers
+                .get(hid as usize)
+                .map_or(0, |h| h.capture_reg_tys.len());
+            for k in 0..cslots {
+                mark(arg_base as usize + k);
+            }
+        }
+        Opcode::AwaitEffect | Opcode::AwaitCall => {
+            for slot in seen_read.iter_mut() {
+                *slot = true;
+            }
+        }
+        Opcode::BrIfTrue
+        | Opcode::BrIfFalse
+        | Opcode::JmpIfEqI64
+        | Opcode::JmpIfNeI64
+        | Opcode::JmpIfLtI64
+        | Opcode::JmpIfLeI64
+        | Opcode::JmpIfGtI64
+        | Opcode::JmpIfGeI64
+        | Opcode::JmpIfEqU64
+        | Opcode::JmpIfNeU64
+        | Opcode::JmpIfLtU64
+        | Opcode::JmpIfLeU64
+        | Opcode::JmpIfGtU64
+        | Opcode::JmpIfGeU64
+        | Opcode::LoopIncLtI64
+        | Opcode::LoopIncLtU64 => {
+            let (_, a, b) = dec_br(ins);
+            mark(a as usize);
+            mark(b as usize);
+        }
+        Opcode::JumpTable | Opcode::ZeroMem | Opcode::InitVariant | Opcode::AssertTrue => {
+            let (_, dst, _) = dec_ri(ins);
+            mark(dst as usize);
+        }
+        Opcode::FieldMutPtr
+        | Opcode::FieldConstPtr
+        | Opcode::ArrayAsSlice
+        | Opcode::LoadBoolOff
+        | Opcode::LoadI8Off
+        | Opcode::LoadI16Off
+        | Opcode::LoadI32Off
+        | Opcode::LoadI64Off
+        | Opcode::LoadU8Off
+        | Opcode::LoadU16Off
+        | Opcode::LoadU32Off
+        | Opcode::LoadU64Off
+        | Opcode::LoadI128Off
+        | Opcode::LoadStrOff => {
+            let (_, base, _) = dec_ptr_off(ins);
+            mark(base as usize);
+        }
+        Opcode::CopyBytes
+        | Opcode::StoreBoolOff
+        | Opcode::StoreI8Off
+        | Opcode::StoreI16Off
+        | Opcode::StoreI32Off
+        | Opcode::StoreI64Off
+        | Opcode::StoreU8Off
+        | Opcode::StoreU16Off
+        | Opcode::StoreU32Off
+        | Opcode::StoreU64Off
+        | Opcode::StoreI128Off
+        | Opcode::StoreStrOff => {
+            let (dst_or_val, base, _) = dec_ptr_off(ins);
+            mark(dst_or_val as usize);
+            mark(base as usize);
+        }
+        Opcode::VariantStoreField => {
+            let (src_r, base, _, _) = dec_ptr_var(ins);
+            mark(src_r as usize);
+            mark(base as usize);
+        }
+        Opcode::VariantLoadField => {
+            let (dst, base, _, _) = dec_ptr_var(ins);
+            mark(dst as usize);
+            mark(base as usize);
+        }
+        Opcode::Ret | Opcode::RetI128 => {
+            let (_, _, a, _) = dec_rrr(ins);
+            mark(a as usize);
+        }
+        Opcode::SliceSub => {
+            let (_, _, a, b) = dec_rrr(ins);
+            mark(a as usize);
+            mark(b as usize);
+            mark(b as usize + 1);
+        }
+        Opcode::StoreVal
+        | Opcode::FixedFromInt
+        | Opcode::IntTryNarrow
+        | Opcode::IntCheckedBin
+        | Opcode::IntCheckedAbs
+        | Opcode::I128CheckedBin
+        | Opcode::I128CheckedAbs
+        | Opcode::FixedStrFromStr
+        | Opcode::FixedStrFromAscii
+        | Opcode::FixedStrLen
+        | Opcode::FixedStrByteAt
+        | Opcode::FixedStrToUpper
+        | Opcode::FixedStrEqStr
+        | Opcode::RingBufLen
+        | Opcode::RingBufGet
+        | Opcode::RingBufLast
+        | Opcode::RingBufPushOverwrite
+        | Opcode::RingBufTryPush
+        | Opcode::RingBufPopFront
+        | Opcode::RingBufClear
+        | Opcode::RingBufElemConstPtr => {
+            let (_, dst, a, b) = dec_rrr(ins);
+            mark(dst as usize);
+            mark(a as usize);
+            mark(b as usize);
+        }
+        _ => {
+            let (_, _, a, b) = dec_rrr(ins);
+            mark(a as usize);
+            mark(b as usize);
+        }
+    }
+}
+
+/// 流敏感且 100% 支配可靠的入口块单定义全局常量分析（闭环 Critical-01）：
+/// 仅当 `!is_coro_mode` 且入口基本块 `0` 无任何回边前驱（严格支配全函数可达指令）、
+/// 寄存器 `r` 在整函数中仅被写入 1 次、该唯一写入位于 `0..block0_end_excl` 且之前未被任何指令读取时，
+/// 才认定其为全函数不变常量（支持入口块内拓扑有序的单定义 `Mov` 传播）。
+fn analyze_entry_block_constants(
+    m: &JbcModule,
+    func: &jian_vm::jbc::JbcFunc,
+    block0_end_excl: usize,
+    block0_has_no_backedge: bool,
+    is_coro_mode: bool,
 ) -> (Vec<Option<i64>>, Vec<Option<u64>>) {
     let n = func.reg_types.len();
+    if is_coro_mode || !block0_has_no_backedge || n == 0 {
+        return (vec![None; n], vec![None; n]);
+    }
     let pslots = func.param_reg_slots as usize;
     let mut def_count = vec![0u32; n];
+    let mut def_pc: Vec<Option<usize>> = vec![None; n];
+    let mut seen_read = vec![false; n];
     let mut const_i64 = vec![None; n];
     let mut const_u64 = vec![None; n];
     let mut mov_src = vec![None; n];
@@ -343,35 +536,55 @@ fn analyze_single_def_constants(
         *slot = 2;
     }
 
-    for &ins in &func.code {
+    for (pc, &ins) in func.code.iter().enumerate() {
         let Some(op) = Opcode::from_u8((ins >> 56) as u8) else {
-            continue;
+            return (vec![None; n], vec![None; n]);
         };
+        let in_b0 = pc < block0_end_excl;
+        if in_b0 {
+            mark_inst_read_regs(m, func, ins, op, &mut seen_read);
+        }
         match op {
             Opcode::ConstI32Sign => {
                 let (_, dst, imm32) = dec_ri(ins);
                 let d = dst as usize;
                 if d < n {
-                    def_count[d] = def_count[d].saturating_add(1);
-                    const_i64[d] = Some(imm32 as i32 as i64);
+                    if in_b0 && !seen_read[d] {
+                        def_count[d] = def_count[d].saturating_add(1);
+                        def_pc[d] = Some(pc);
+                        const_i64[d] = Some(imm32 as i32 as i64);
+                    } else {
+                        def_count[d] = def_count[d].saturating_add(2);
+                    }
                 }
             }
             Opcode::ConstU32Zero => {
                 let (_, dst, imm32) = dec_ri(ins);
                 let d = dst as usize;
                 if d < n {
-                    def_count[d] = def_count[d].saturating_add(1);
-                    const_u64[d] = Some(imm32 as u64);
+                    if in_b0 && !seen_read[d] {
+                        def_count[d] = def_count[d].saturating_add(1);
+                        def_pc[d] = Some(pc);
+                        const_i64[d] = Some(imm32 as i64);
+                        const_u64[d] = Some(imm32 as u64);
+                    } else {
+                        def_count[d] = def_count[d].saturating_add(2);
+                    }
                 }
             }
             Opcode::Const64 => {
                 let (_, dst, idx) = dec_ri(ins);
                 let d = dst as usize;
                 if d < n {
-                    def_count[d] = def_count[d].saturating_add(1);
-                    if let Some(&v) = m.const64.get(idx as usize) {
-                        const_i64[d] = Some(v as i64);
-                        const_u64[d] = Some(v);
+                    if in_b0 && !seen_read[d] {
+                        def_count[d] = def_count[d].saturating_add(1);
+                        def_pc[d] = Some(pc);
+                        if let Some(&v) = m.const64.get(idx as usize) {
+                            const_i64[d] = Some(v as i64);
+                            const_u64[d] = Some(v);
+                        }
+                    } else {
+                        def_count[d] = def_count[d].saturating_add(2);
                     }
                 }
             }
@@ -379,8 +592,13 @@ fn analyze_single_def_constants(
                 let (_, dst, a, _) = dec_rrr(ins);
                 let d = dst as usize;
                 if d < n {
-                    def_count[d] = def_count[d].saturating_add(1);
-                    mov_src[d] = Some(a as usize);
+                    if in_b0 && !seen_read[d] {
+                        def_count[d] = def_count[d].saturating_add(1);
+                        def_pc[d] = Some(pc);
+                        mov_src[d] = Some(a as usize);
+                    } else {
+                        def_count[d] = def_count[d].saturating_add(2);
+                    }
                 }
             }
             Opcode::LoopIncLtI64 | Opcode::LoopIncLtU64 => {
@@ -474,17 +692,17 @@ fn analyze_single_def_constants(
     }
 
     for r in 0..n {
-        if def_count[r] != 1 {
+        if def_count[r] != 1 || def_pc[r].is_none() {
             const_i64[r] = None;
             const_u64[r] = None;
             mov_src[r] = None;
         }
     }
-    // 最多 2 轮单定义 Mov 常量传播（如 `let tick = 0.25_px; px / tick;`）
+    // 最多 2 轮入口块内拓扑有序单定义 Mov 常量传播（严格要求 src 定义先于 dst 定义）
     for _ in 0..2 {
         for r in 0..n {
-            if let Some(src) = mov_src[r] {
-                if src < n && def_count[src] == 1 {
+            if let (Some(src), Some(dpc)) = (mov_src[r], def_pc[r]) {
+                if src < n && def_count[src] == 1 && def_pc[src].is_some_and(|spc| spc < dpc) {
                     if const_i64[r].is_none() {
                         const_i64[r] = const_i64[src];
                     }
@@ -496,6 +714,147 @@ fn analyze_single_def_constants(
         }
     }
     (const_i64, const_u64)
+}
+
+/// 严格纯内联叶函数判定（白名单制，闭环 Critical-03）：
+/// 仅当函数为同步函数、栈帧 `<= 64B` 且函数体全部指令均为 100% 纯内联降级（零 `rt_table` 调用、零 `Call`、
+/// 零 `EffectCall`/`Handler`/`Await*`）时返回 `true`，彻底保证整个执行期无 `with_vm_and_bridge` 重建 `&mut VmCore`。
+fn fn_is_strictly_pure_leaf(
+    m: &JbcModule,
+    func: &jian_vm::jbc::JbcFunc,
+    is_coro_mode: bool,
+) -> bool {
+    if is_coro_mode || func.frame_mem_bytes as usize > 64 {
+        return false;
+    }
+    for &ins in &func.code {
+        let Some(op) = Opcode::from_u8((ins >> 56) as u8) else {
+            return false;
+        };
+        let inline_only = match op {
+            Opcode::Nop
+            | Opcode::Mov
+            | Opcode::AsConstPtr
+            | Opcode::AsStateView
+            | Opcode::MovI128
+            | Opcode::ConstBool
+            | Opcode::ConstU32Zero
+            | Opcode::ConstI32Sign
+            | Opcode::Const64
+            | Opcode::ConstI128
+            | Opcode::ConstStr
+            | Opcode::AddI64
+            | Opcode::SubI64
+            | Opcode::MulI64
+            | Opcode::DivI64
+            | Opcode::RemI64
+            | Opcode::NegI64
+            | Opcode::AddU64
+            | Opcode::SubU64
+            | Opcode::MulU64
+            | Opcode::DivU64
+            | Opcode::RemU64
+            | Opcode::MulPriceQty
+            | Opcode::MulFixedBps
+            | Opcode::IntWiden
+            | Opcode::NotBool
+            | Opcode::CmpBool
+            | Opcode::CmpI64
+            | Opcode::CmpU64
+            | Opcode::CmpNarrow
+            | Opcode::Jmp
+            | Opcode::BrIfTrue
+            | Opcode::BrIfFalse
+            | Opcode::JmpIfEqI64
+            | Opcode::JmpIfNeI64
+            | Opcode::JmpIfLtI64
+            | Opcode::JmpIfLeI64
+            | Opcode::JmpIfGtI64
+            | Opcode::JmpIfGeI64
+            | Opcode::JmpIfEqU64
+            | Opcode::JmpIfNeU64
+            | Opcode::JmpIfLtU64
+            | Opcode::JmpIfLeU64
+            | Opcode::JmpIfGtU64
+            | Opcode::JmpIfGeU64
+            | Opcode::LoopIncLtI64
+            | Opcode::LoopIncLtU64
+            | Opcode::JumpTable
+            | Opcode::FrameSlotPtr
+            | Opcode::FieldMutPtr
+            | Opcode::FieldConstPtr
+            | Opcode::LoadVal
+            | Opcode::StoreVal
+            | Opcode::LoadBoolOff
+            | Opcode::LoadI8Off
+            | Opcode::LoadI16Off
+            | Opcode::LoadI32Off
+            | Opcode::LoadI64Off
+            | Opcode::LoadU8Off
+            | Opcode::LoadU16Off
+            | Opcode::LoadU32Off
+            | Opcode::LoadU64Off
+            | Opcode::LoadI128Off
+            | Opcode::LoadStrOff
+            | Opcode::StoreBoolOff
+            | Opcode::StoreI8Off
+            | Opcode::StoreI16Off
+            | Opcode::StoreI32Off
+            | Opcode::StoreI64Off
+            | Opcode::StoreU8Off
+            | Opcode::StoreU16Off
+            | Opcode::StoreU32Off
+            | Opcode::StoreU64Off
+            | Opcode::StoreI128Off
+            | Opcode::StoreStrOff
+            | Opcode::ReadTag
+            | Opcode::ArrayAsSlice
+            | Opcode::ElemMutPtr
+            | Opcode::ElemConstPtr
+            | Opcode::SliceLen
+            | Opcode::SliceSub
+            | Opcode::OptSliceNone
+            | Opcode::OptSliceSome
+            | Opcode::OptSliceIsSome
+            | Opcode::OptSliceUnwrap
+            | Opcode::Ret
+            | Opcode::RetI128
+            | Opcode::RetVoid
+            | Opcode::Trap
+            | Opcode::AssertTrue => true,
+            Opcode::ZeroMem => {
+                let (_, _, size) = dec_ri(ins);
+                (size as usize) <= 64
+            }
+            Opcode::CopyBytes => {
+                let (_, _, len24) = dec_ptr_off(ins);
+                (len24 as usize) <= 64
+            }
+            Opcode::InitVariant => {
+                let (_, dst, _) = dec_ri(ins);
+                func.reg_types
+                    .get(dst as usize)
+                    .and_then(|rt| rt.ptr_layout())
+                    .and_then(|lid| m.layouts.get(lid as usize))
+                    .is_some_and(|lay| lay.size as usize <= 64)
+            }
+            Opcode::VariantStoreField | Opcode::VariantLoadField => {
+                let (_, base, var12, fld12) = dec_ptr_var(ins);
+                func.reg_types
+                    .get(base as usize)
+                    .and_then(|rt| rt.ptr_layout())
+                    .and_then(|lid| m.layouts.get(lid as usize))
+                    .and_then(|sum_lay| sum_lay.sum_variant_field(var12 as usize, fld12 as usize))
+                    .and_then(|(_, flid)| m.layouts.get(flid as usize))
+                    .is_some_and(|flay| flay.is_leaf() || flay.size as usize <= 64)
+            }
+            _ => false,
+        };
+        if !inline_only {
+            return false;
+        }
+    }
+    true
 }
 
 /// 100% 保守可靠的有符号非负寄存器不动点分析：
@@ -835,6 +1194,9 @@ impl LowerEnv<'_, '_> {
 
     #[inline]
     fn load_rt_fn(&mut self, field_off: usize) -> Value {
+        // 防御性清空：绝不允许任何只读裸指针缓存跨越 rt_table FFI 边界（闭环 Critical-03）
+        debug_assert!(!self.is_pure_leaf);
+        self.cur_checked_reads.clear();
         let rt_ptr = self.fb.ins().load(
             self.ptr_ty,
             self.mem_trusted,
@@ -844,6 +1206,134 @@ impl LowerEnv<'_, '_> {
         self.fb
             .ins()
             .load(self.ptr_ty, self.mem_trusted, rt_ptr, field_off as i32)
+    }
+
+    /// 随指令步进精确维护流敏感常量状态（每条指令降级后调用，闭环 Critical-01）。
+    fn update_local_consts(&mut self, func: &jian_vm::jbc::JbcFunc, ins: u64, op: Opcode) {
+        let n = self.const_i64.len();
+        let clear = |ci: &mut [Option<i64>], cu: &mut [Option<u64>], d: usize| {
+            if d < n {
+                ci[d] = None;
+                cu[d] = None;
+                if func.reg_types.get(d) == Some(&RegTy::I128Lo) && d + 1 < n {
+                    ci[d + 1] = None;
+                    cu[d + 1] = None;
+                }
+            }
+        };
+        match op {
+            Opcode::ConstI32Sign => {
+                let (_, dst, imm32) = dec_ri(ins);
+                let d = dst as usize;
+                if d < n {
+                    self.const_i64[d] = Some(imm32 as i32 as i64);
+                    self.const_u64[d] = None;
+                }
+            }
+            Opcode::ConstU32Zero => {
+                let (_, dst, imm32) = dec_ri(ins);
+                let d = dst as usize;
+                if d < n {
+                    self.const_i64[d] = Some(imm32 as i64);
+                    self.const_u64[d] = Some(imm32 as u64);
+                }
+            }
+            Opcode::Const64 => {
+                let (_, dst, idx) = dec_ri(ins);
+                let d = dst as usize;
+                if d < n {
+                    if let Some(&v) = self.m.const64.get(idx as usize) {
+                        self.const_i64[d] = Some(v as i64);
+                        self.const_u64[d] = Some(v);
+                    } else {
+                        clear(&mut self.const_i64, &mut self.const_u64, d);
+                    }
+                }
+            }
+            Opcode::Mov => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let d = dst as usize;
+                let s = a as usize;
+                if d < n {
+                    if s < n {
+                        self.const_i64[d] = self.const_i64[s];
+                        self.const_u64[d] = self.const_u64[s];
+                    } else {
+                        clear(&mut self.const_i64, &mut self.const_u64, d);
+                    }
+                }
+            }
+            Opcode::LoopIncLtI64 | Opcode::LoopIncLtU64 => {
+                let (_, a, _) = dec_br(ins);
+                clear(&mut self.const_i64, &mut self.const_u64, a as usize);
+            }
+            Opcode::Nop
+            | Opcode::Jmp
+            | Opcode::BrIfTrue
+            | Opcode::BrIfFalse
+            | Opcode::JmpIfEqI64
+            | Opcode::JmpIfNeI64
+            | Opcode::JmpIfLtI64
+            | Opcode::JmpIfLeI64
+            | Opcode::JmpIfGtI64
+            | Opcode::JmpIfGeI64
+            | Opcode::JmpIfEqU64
+            | Opcode::JmpIfNeU64
+            | Opcode::JmpIfLtU64
+            | Opcode::JmpIfLeU64
+            | Opcode::JmpIfGtU64
+            | Opcode::JmpIfGeU64
+            | Opcode::JumpTable
+            | Opcode::StoreVal
+            | Opcode::ZeroMem
+            | Opcode::CopyBytes
+            | Opcode::StoreBoolOff
+            | Opcode::StoreI8Off
+            | Opcode::StoreI16Off
+            | Opcode::StoreI32Off
+            | Opcode::StoreI64Off
+            | Opcode::StoreU8Off
+            | Opcode::StoreU16Off
+            | Opcode::StoreU32Off
+            | Opcode::StoreU64Off
+            | Opcode::StoreI128Off
+            | Opcode::StoreStrOff
+            | Opcode::InitVariant
+            | Opcode::VariantStoreField
+            | Opcode::Ret
+            | Opcode::RetI128
+            | Opcode::RetVoid
+            | Opcode::Trap
+            | Opcode::AssertTrue
+            | Opcode::PushHandler
+            | Opcode::PopHandler => {}
+            Opcode::Call
+            | Opcode::EffectCall
+            | Opcode::AwaitEffect
+            | Opcode::AwaitCall
+            | Opcode::FieldMutPtr
+            | Opcode::FieldConstPtr
+            | Opcode::ArrayAsSlice
+            | Opcode::LoadBoolOff
+            | Opcode::LoadI8Off
+            | Opcode::LoadI16Off
+            | Opcode::LoadI32Off
+            | Opcode::LoadI64Off
+            | Opcode::LoadU8Off
+            | Opcode::LoadU16Off
+            | Opcode::LoadU32Off
+            | Opcode::LoadU64Off
+            | Opcode::LoadI128Off
+            | Opcode::LoadStrOff
+            | Opcode::VariantLoadField => {
+                let (dst, _, _) = dec_call(ins);
+                clear(&mut self.const_i64, &mut self.const_u64, dst as usize);
+            }
+            _ => {
+                let dst = ((ins >> 32) & 0xFFFF) as usize;
+                clear(&mut self.const_i64, &mut self.const_u64, dst);
+            }
+        }
     }
 
     #[inline]
@@ -1548,23 +2038,22 @@ impl LowerEnv<'_, '_> {
         Ok(())
     }
 
-    /// 内联读取并校验和类型当前变体标签（`tag < variant_count`）。
+    /// 内联读取并校验和类型当前变体标签（`tag < variant_count`）；
+    /// 对 0 变体空枚举直接跳转 `leaf_trap_blk` 并返回 `None`（绝不创建孤立 `dead` 块，闭环 Major-02）。
     fn emit_read_sum_tag(
         &mut self,
         raw_ptr: Value,
         tag_bytes: u8,
         variant_count: usize,
         pc: usize,
-    ) -> Value {
+    ) -> Option<Value> {
         if tag_bytes == 0 || variant_count == 0 {
             let tc = self.fb.ins().iconst(types::I32, TRAP_UNREACHABLE as i64);
             let tp = self.fb.ins().iconst(types::I32, pc as i64);
             self.fb
                 .ins()
                 .jump(self.leaf_trap_blk, &[tc.into(), tp.into()]);
-            let dead = self.fb.create_block();
-            self.fb.switch_to_block(dead);
-            return self.fb.ins().iconst(types::I64, 0);
+            return None;
         }
         let addr = self.emit_checked_read_addr(raw_ptr, 0, tag_bytes as u64, pc);
         let tag = if tag_bytes == 1 {
@@ -1580,7 +2069,7 @@ impl LowerEnv<'_, '_> {
             variant_count as i64,
         );
         self.emit_leaf_trap_if(bad, TRAP_UNREACHABLE, pc);
-        tag
+        Some(tag)
     }
 
     /// 100% 内联零 `div`、零 FFI 的 128 位定点乘除：精确计算 `((va as i128) * (vb as i128)) / (2^shift2 * odd_d)`，
@@ -2571,22 +3060,8 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         fb.def_var(v_since, zero64);
     }
 
-    // 纯叶函数判定（不含任何 Call / EffectCall / Handler / Await）：启用单前驱支配链只读指针缓存与零溢出内存校验
-    let is_pure_leaf = !is_coro_mode
-        && func.code.iter().all(|&ins| {
-            !matches!(
-                Opcode::from_u8((ins >> 56) as u8),
-                Some(
-                    Opcode::Call
-                        | Opcode::EffectCall
-                        | Opcode::PushHandler
-                        | Opcode::PopHandler
-                        | Opcode::AwaitEffect
-                        | Opcode::AwaitCall
-                )
-            )
-        });
-    let (const_i64, const_u64) = analyze_single_def_constants(m, func);
+    // 严格纯内联叶函数判定（白名单制零 rt_table 调用，闭环 Critical-03）
+    let is_pure_leaf = fn_is_strictly_pure_leaf(m, func, is_coro_mode);
     let nonneg_i64 = analyze_nonneg_i64_regs(m, func, is_coro_mode);
     let valid_region = analyze_valid_region_regs(func, is_coro_mode);
 
@@ -2775,6 +3250,17 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         }
     }
 
+    let block0_end_excl = leader_vec.get(1).copied().unwrap_or(code.len());
+    let block0_has_no_backedge =
+        !is_coro_mode && preds_of.get(&0).map(Vec::as_slice) == Some(&[usize::MAX]);
+    let (entry_const_i64, entry_const_u64) = analyze_entry_block_constants(
+        m,
+        func,
+        block0_end_excl,
+        block0_has_no_backedge,
+        is_coro_mode,
+    );
+
     let mut env = LowerEnv {
         fb,
         m,
@@ -2788,8 +3274,8 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         ret_out_ptr,
         cur_checked_reads: HashMap::new(),
         cur_known_ptr_parts: HashMap::new(),
-        const_i64,
-        const_u64,
+        const_i64: vec![None; num_regs],
+        const_u64: vec![None; num_regs],
         nonneg_i64,
         valid_region,
         coro_reg_base,
@@ -2805,20 +3291,35 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         scratch_4_slot,
     };
 
-    // 3. 逐基本块降级全部 132 条 `.jbc` v0.2 指令（精确维护 last_accounted_pc 与 SourceLoc）
+    // 3. 逐基本块降级全部 132 条 `.jbc` v0.2 指令（精确维护 last_accounted_pc、流敏感常量与 SourceLoc）
     let mut block_out_checked_reads: HashMap<usize, HashMap<Value, CheckedReadPtr>> =
         HashMap::new();
     let mut block_out_known_parts: HashMap<usize, HashMap<Value, (Value, Value)>> = HashMap::new();
+    let mut block_out_const_i64: HashMap<usize, Vec<Option<i64>>> = HashMap::new();
+    let mut block_out_const_u64: HashMap<usize, Vec<Option<u64>>> = HashMap::new();
     for (bi, &start_pc) in leader_vec.iter().enumerate() {
         let end_pc_excl = leader_vec.get(bi + 1).copied().unwrap_or(code.len());
         let blk = env.pc_blocks[&start_pc];
 
         env.cur_checked_reads.clear();
         env.cur_known_ptr_parts.clear();
+        if start_pc == 0 {
+            env.const_i64.fill(None);
+            env.const_u64.fill(None);
+        } else {
+            env.const_i64.clone_from(&entry_const_i64);
+            env.const_u64.clone_from(&entry_const_u64);
+        }
         if let Some(ps) = preds_of.get(&start_pc) {
             if ps.len() == 1 && ps[0] != usize::MAX && ps[0] < start_pc {
                 // 唯一前驱已完全降级完毕：提前封块使 use_var 直接复用原 SSA Value，杜绝冗余块参数并精确命中只读指针缓存
                 env.fb.seal_block(blk);
+                if let Some(ci) = block_out_const_i64.get(&ps[0]) {
+                    env.const_i64.clone_from(ci);
+                }
+                if let Some(cu) = block_out_const_u64.get(&ps[0]) {
+                    env.const_u64.clone_from(cu);
+                }
                 if env.is_pure_leaf {
                     if let Some(inherited) = block_out_checked_reads.get(&ps[0]) {
                         env.cur_checked_reads = inherited.clone();
@@ -2833,6 +3334,7 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
 
         let mut last_accounted_pc = start_pc;
         let mut terminated = false;
+        let mut aborted_early = false;
 
         for (pc, &ins) in code.iter().enumerate().take(end_pc_excl).skip(start_pc) {
             env.fb.set_srcloc(SourceLoc::new(pc as u32));
@@ -3640,7 +4142,10 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     let tb = lay.sum_tag_bytes().unwrap_or(0);
                     let vcnt = lay.sum_variant_count().unwrap_or(0);
                     let base_v = env.fb.use_var(env.reg_vars[a as usize]);
-                    let tag = env.emit_read_sum_tag(base_v, tb, vcnt, pc);
+                    let Some(tag) = env.emit_read_sum_tag(base_v, tb, vcnt, pc) else {
+                        aborted_early = !is_last;
+                        break;
+                    };
                     env.fb.def_var(env.reg_vars[dst as usize], tag);
                 }
                 Opcode::InitVariant => {
@@ -3680,7 +4185,10 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                         })?;
                     let fld_lay = &m.layouts[fld_lid as usize];
                     let base_v = env.fb.use_var(env.reg_vars[base as usize]);
-                    let cur_tag = env.emit_read_sum_tag(base_v, tb, vcnt, pc);
+                    let Some(cur_tag) = env.emit_read_sum_tag(base_v, tb, vcnt, pc) else {
+                        aborted_early = !is_last;
+                        break;
+                    };
                     let mismatch =
                         env.fb
                             .ins()
@@ -3718,7 +4226,10 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                         })?;
                     let fld_lay = &m.layouts[fld_lid as usize];
                     let base_v = env.fb.use_var(env.reg_vars[base as usize]);
-                    let cur_tag = env.emit_read_sum_tag(base_v, tb, vcnt, pc);
+                    let Some(cur_tag) = env.emit_read_sum_tag(base_v, tb, vcnt, pc) else {
+                        aborted_early = !is_last;
+                        break;
+                    };
                     let mismatch =
                         env.fb
                             .ins()
@@ -4189,6 +4700,7 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
             if terminated {
                 break;
             }
+            env.update_local_consts(func, ins, op);
             if is_last {
                 env.add_since((end_pc_excl - last_accounted_pc) as i64);
                 if let Some(&next_blk) = env.pc_blocks.get(&end_pc_excl) {
@@ -4202,12 +4714,16 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                 }
             }
         }
-        if env.is_pure_leaf {
-            if !env.cur_checked_reads.is_empty() {
-                block_out_checked_reads.insert(start_pc, env.cur_checked_reads.clone());
-            }
-            if !env.cur_known_ptr_parts.is_empty() {
-                block_out_known_parts.insert(start_pc, env.cur_known_ptr_parts.clone());
+        if !aborted_early {
+            block_out_const_i64.insert(start_pc, env.const_i64.clone());
+            block_out_const_u64.insert(start_pc, env.const_u64.clone());
+            if env.is_pure_leaf {
+                if !env.cur_checked_reads.is_empty() {
+                    block_out_checked_reads.insert(start_pc, env.cur_checked_reads.clone());
+                }
+                if !env.cur_known_ptr_parts.is_empty() {
+                    block_out_known_parts.insert(start_pc, env.cur_known_ptr_parts.clone());
+                }
             }
         }
     }

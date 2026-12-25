@@ -40,7 +40,8 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 剥离行注释、块注释与简单字符串字面量，便于准确检测非注释源码中的 `unsafe` token。
+/// 剥离行注释、嵌套块注释、普通字符串与原始字符串 `r#"..."#` / `br#"..."#`，
+/// 保留换行符以保持行号 1:1 对齐，便于精确扫描源码中所有独立 `unsafe` 词法 token（闭环 Minor-03）。
 fn strip_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -51,21 +52,75 @@ fn strip_comments_and_strings(src: &str) -> String {
                 i += 1;
             }
         } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            let mut depth = 1usize;
             i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+            while i < b.len() && depth > 0 {
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+        } else if (b[i] == b'r' || (b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r'))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let prefix_len = if b[i] == b'b' { 2 } else { 1 };
+            let mut j = i + prefix_len;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                out.push(' ');
+                i = j + 1;
+                while i < b.len() {
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                        i += 1;
+                    } else if b[i] == b'"' {
+                        let mut k = i + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < b.len() && b[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            i = k;
+                            break;
+                        }
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(b[i] as char);
                 i += 1;
             }
-            i = (i + 2).min(b.len());
         } else if b[i] == b'"' {
             out.push(' ');
             i += 1;
             while i < b.len() {
                 if b[i] == b'\\' && i + 1 < b.len() {
+                    if b[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
                     i += 2;
                 } else if b[i] == b'"' {
                     i += 1;
                     break;
                 } else {
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                    }
                     i += 1;
                 }
             }
@@ -157,7 +212,7 @@ fn t1_01_crate_isolation_and_unsafe_safety_comments() {
         }
     }
 
-    // 3. crates/jian-jit/src/ 下每处 `unsafe {` 与 `unsafe impl` 之前 3 行内必有 `// SAFETY:` 注释
+    // 3. crates/jian-jit/src/ 下全量词法级审计每个独立 `unsafe` token（含跨行 `unsafe\n{`、`unsafe impl`、`unsafe fn`）
     let jit_lib = fs::read_to_string(root.join("crates/jian-jit/src/lib.rs")).expect("jit lib");
     assert!(jit_lib.contains("#![deny(unsafe_op_in_unsafe_fn)]"));
 
@@ -165,32 +220,75 @@ fn t1_01_crate_isolation_and_unsafe_safety_comments() {
     collect_rs_files(&root.join("crates/jian-jit/src"), &mut jit_files);
     let mut audited_unsafe_blocks = 0usize;
     let mut audited_unsafe_impls = 0usize;
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     for f in jit_files {
         let text = fs::read_to_string(&f).expect("read jit rs");
         let lines: Vec<&str> = text.lines().collect();
-        for (idx, line) in lines.iter().enumerate() {
-            let code_part = line.split("//").next().unwrap_or("");
-            let is_unsafe_block = code_part.contains("unsafe {") || code_part.trim_end().ends_with("unsafe{");
-            let is_unsafe_impl = code_part.trim_start().starts_with("unsafe impl ");
-            if is_unsafe_block || is_unsafe_impl {
-                if is_unsafe_block {
-                    audited_unsafe_blocks += 1;
-                }
-                if is_unsafe_impl {
-                    audited_unsafe_impls += 1;
-                }
-                let start = idx.saturating_sub(4);
-                let has_safety = lines[start..=idx]
-                    .iter()
-                    .any(|l| l.contains("// SAFETY:"));
-                assert!(
-                    has_safety,
-                    "missing `// SAFETY:` comment above unsafe construct at {}:{} -> {}",
-                    f.display(),
-                    idx + 1,
-                    line.trim()
-                );
+        let stripped = strip_comments_and_strings(&text);
+        let sb = stripped.as_bytes();
+        let word = b"unsafe";
+        let mut line_idx = 0usize;
+        let mut pos = 0usize;
+        while pos + word.len() <= sb.len() {
+            if sb[pos] == b'\n' {
+                line_idx += 1;
+                pos += 1;
+                continue;
             }
+            let left_ok = pos == 0 || !is_ident(sb[pos - 1]);
+            let right_ok = pos + word.len() == sb.len() || !is_ident(sb[pos + word.len()]);
+            if left_ok && right_ok && &sb[pos..pos + word.len()] == word {
+                let mut next = pos + word.len();
+                while next < sb.len() && sb[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                let rest = &stripped[next..];
+                if rest.starts_with('{') {
+                    audited_unsafe_blocks += 1;
+                    let start = line_idx.saturating_sub(5);
+                    let has_safety = lines[start..=line_idx.min(lines.len() - 1)]
+                        .iter()
+                        .any(|l| l.contains("// SAFETY:"));
+                    assert!(
+                        has_safety,
+                        "missing `// SAFETY:` comment above unsafe block at {}:{} -> {}",
+                        f.display(),
+                        line_idx + 1,
+                        lines.get(line_idx).copied().unwrap_or("").trim()
+                    );
+                } else if rest.starts_with("impl")
+                    && rest.as_bytes().get(4).is_none_or(|&c| !is_ident(c))
+                {
+                    audited_unsafe_impls += 1;
+                    let start = line_idx.saturating_sub(5);
+                    let has_safety = lines[start..=line_idx.min(lines.len() - 1)]
+                        .iter()
+                        .any(|l| l.contains("// SAFETY:"));
+                    assert!(
+                        has_safety,
+                        "missing `// SAFETY:` comment above unsafe impl at {}:{} -> {}",
+                        f.display(),
+                        line_idx + 1,
+                        lines.get(line_idx).copied().unwrap_or("").trim()
+                    );
+                } else if (rest.starts_with("fn")
+                    && rest.as_bytes().get(2).is_none_or(|&c| !is_ident(c)))
+                    || (rest.starts_with("extern")
+                        && rest.as_bytes().get(6).is_none_or(|&c| !is_ident(c)))
+                {
+                    // `unsafe fn` 声明受 `#![deny(unsafe_op_in_unsafe_fn)]` 强约束，`unsafe extern "C" fn` 为 ABI 签名
+                } else {
+                    panic!(
+                        "unexpected unaudited `unsafe` token at {}:{} -> {}",
+                        f.display(),
+                        line_idx + 1,
+                        lines.get(line_idx).copied().unwrap_or("").trim()
+                    );
+                }
+                pos += word.len();
+                continue;
+            }
+            pos += 1;
         }
     }
     assert!(audited_unsafe_blocks > 0, "expected audited unsafe blocks in jian-jit");
@@ -809,14 +907,22 @@ fn main() -> I64 uses [Console] {
 
     // ---- 极简纯字节 COFF / ELF 恶意样本构造器（双平台运行，覆盖 Ubuntu CI llvm-cov 双分支） ----
 
-    fn build_minimal_coff_x86_64(
-        extra_writable_data: bool,
+    fn build_minimal_coff_x86_64_ex(
+        extra_writable_sec: Option<&[u8; 8]>,
         undef_external_sym: bool,
-        reloc_type: Option<(u16, u32)>,
+        dup_fn0_sym: bool,
+        reloc_spec: Option<(u16, u32, i32)>,
     ) -> Vec<u8> {
+        let extra_writable_data = extra_writable_sec.is_some();
         let num_sections: u16 = if extra_writable_data { 2 } else { 1 };
-        let has_reloc = reloc_type.is_some();
-        let text_data: [u8; 16] = [0xC3; 16]; // 16 x ret
+        let has_reloc = reloc_spec.is_some();
+        let mut text_data: [u8; 16] = [0xC3; 16]; // 16 x ret
+        if let Some((_, roff, imp_addend)) = reloc_spec {
+            let r = roff as usize;
+            if r + 4 <= text_data.len() {
+                text_data[r..r + 4].copy_from_slice(&imp_addend.to_le_bytes());
+            }
+        }
         let data_sec_bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
         let sec_hdr_off = 20usize;
@@ -824,7 +930,13 @@ fn main() -> I64 uses [Console] {
         let reloc_off = text_off + text_data.len();
         let data_off = reloc_off + if has_reloc { 10 } else { 0 };
         let symtab_off = data_off + if extra_writable_data { data_sec_bytes.len() } else { 0 };
-        let num_syms: u32 = if undef_external_sym { 2 } else { 1 };
+        let mut num_syms: u32 = 1;
+        if undef_external_sym {
+            num_syms += 1;
+        }
+        if dup_fn0_sym {
+            num_syms += 1;
+        }
 
         let mut buf = Vec::new();
         // COFF Header (20B)
@@ -849,9 +961,9 @@ fn main() -> I64 uses [Console] {
         // IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | ALIGN_16BYTES
         buf.extend_from_slice(&0x6050_0020u32.to_le_bytes());
 
-        // Optional Section 2: .data (writable, forbidden!)
-        if extra_writable_data {
-            buf.extend_from_slice(b".data\0\0\0");
+        // Optional Section 2: writable section (forbidden, even if disguised as .text.w / .rdata.w!)
+        if let Some(sec_name) = extra_writable_sec {
+            buf.extend_from_slice(sec_name);
             buf.extend_from_slice(&0u32.to_le_bytes());
             buf.extend_from_slice(&0u32.to_le_bytes());
             buf.extend_from_slice(&(data_sec_bytes.len() as u32).to_le_bytes());
@@ -868,7 +980,7 @@ fn main() -> I64 uses [Console] {
         buf.extend_from_slice(&text_data);
 
         // optional relocation (10B) targeting symbol 0
-        if let Some((rtype, roff)) = reloc_type {
+        if let Some((rtype, roff, _)) = reloc_spec {
             buf.extend_from_slice(&roff.to_le_bytes());
             buf.extend_from_slice(&0u32.to_le_bytes()); // SymbolTableIndex = 0
             buf.extend_from_slice(&rtype.to_le_bytes());
@@ -897,16 +1009,29 @@ fn main() -> I64 uses [Console] {
             buf.push(0);
         }
 
+        if dup_fn0_sym {
+            // Duplicate "fn0" symbol in section 1
+            buf.extend_from_slice(b"fn0\0\0\0\0\0");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&1i16.to_le_bytes());
+            buf.extend_from_slice(&0x20u16.to_le_bytes());
+            buf.push(2);
+            buf.push(0);
+        }
+
         // String table size (4B = minimal empty table)
         buf.extend_from_slice(&4u32.to_le_bytes());
         buf
     }
 
-    fn build_minimal_elf64_x86_64(
-        extra_writable_data: bool,
+    fn build_minimal_elf64_x86_64_ex(
+        extra_writable_sec: Option<&[u8]>,
         undef_external_sym: bool,
-        reloc_type: Option<(u32, u64)>,
+        dup_fn0_sym: bool,
+        text_sh_addr: u64,
+        reloc_spec: Option<(u32, u64, i64)>,
     ) -> Vec<u8> {
+        let extra_writable_data = extra_writable_sec.is_some();
         let mut shstrtab = Vec::new();
         shstrtab.push(0);
         let sh_text_name = shstrtab.len() as u32;
@@ -918,7 +1043,7 @@ fn main() -> I64 uses [Console] {
         let sh_shstrtab_name = shstrtab.len() as u32;
         shstrtab.extend_from_slice(b".shstrtab\0");
         let sh_data_name = shstrtab.len() as u32;
-        shstrtab.extend_from_slice(b".data\0");
+        shstrtab.extend_from_slice(extra_writable_sec.unwrap_or(b".data\0"));
         let sh_rela_name = shstrtab.len() as u32;
         shstrtab.extend_from_slice(b".rela.text\0");
 
@@ -932,7 +1057,7 @@ fn main() -> I64 uses [Console] {
         let text_bytes: [u8; 16] = [0xC3; 16];
         let data_bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-        // Symtab: [0]=NULL, [1]=fn0 (global in sec 1), optional [2]=evil (global undef sec 0)
+        // Symtab: [0]=NULL, [1]=fn0 (global in sec 1), optional evil / duplicate fn0
         let mut symtab = vec![0u8; 24]; // sym 0 = NULL
         // sym 1: fn0
         symtab.extend_from_slice(&sym_fn0_name.to_le_bytes());
@@ -949,13 +1074,21 @@ fn main() -> I64 uses [Console] {
             symtab.extend_from_slice(&0u64.to_le_bytes());
             symtab.extend_from_slice(&0u64.to_le_bytes());
         }
+        if dup_fn0_sym {
+            symtab.extend_from_slice(&sym_fn0_name.to_le_bytes());
+            symtab.push((1 << 4) | 2);
+            symtab.push(0);
+            symtab.extend_from_slice(&1u16.to_le_bytes());
+            symtab.extend_from_slice(&4u64.to_le_bytes());
+            symtab.extend_from_slice(&8u64.to_le_bytes());
+        }
 
         let mut rela_bytes = Vec::new();
-        if let Some((rtype, roff)) = reloc_type {
+        if let Some((rtype, roff, addend)) = reloc_spec {
             rela_bytes.extend_from_slice(&roff.to_le_bytes());
             let r_info: u64 = (1u64 << 32) | (rtype as u64); // target sym 1 (fn0)
             rela_bytes.extend_from_slice(&r_info.to_le_bytes());
-            rela_bytes.extend_from_slice(&(-4i64).to_le_bytes());
+            rela_bytes.extend_from_slice(&addend.to_le_bytes());
         }
 
         // 布局：ELF64 Header (64B) | .text | .strtab | .symtab | .shstrtab | optional .data | optional .rela.text | Section Headers
@@ -979,7 +1112,7 @@ fn main() -> I64 uses [Console] {
             buf.push(0);
         }
         let rela_off = buf.len() as u64;
-        if reloc_type.is_some() {
+        if reloc_spec.is_some() {
             buf.extend_from_slice(&rela_bytes);
         }
         while !buf.len().is_multiple_of(8) {
@@ -991,7 +1124,7 @@ fn main() -> I64 uses [Console] {
         if extra_writable_data {
             sh_count += 1;
         }
-        if reloc_type.is_some() {
+        if reloc_spec.is_some() {
             sh_count += 1;
         }
 
@@ -1013,6 +1146,7 @@ fn main() -> I64 uses [Console] {
                          sh_name: u32,
                          sh_type: u32,
                          sh_flags: u64,
+                         sh_addr: u64,
                          sh_offset: u64,
                          sh_size: u64,
                          sh_link: u32,
@@ -1022,7 +1156,7 @@ fn main() -> I64 uses [Console] {
             out.extend_from_slice(&sh_name.to_le_bytes());
             out.extend_from_slice(&sh_type.to_le_bytes());
             out.extend_from_slice(&sh_flags.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+            out.extend_from_slice(&sh_addr.to_le_bytes());
             out.extend_from_slice(&sh_offset.to_le_bytes());
             out.extend_from_slice(&sh_size.to_le_bytes());
             out.extend_from_slice(&sh_link.to_le_bytes());
@@ -1032,13 +1166,14 @@ fn main() -> I64 uses [Console] {
         };
 
         // 0: SHT_NULL
-        push_shdr(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        push_shdr(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=0x6)
         push_shdr(
             &mut buf,
             sh_text_name,
             1,
             0x6,
+            text_sh_addr,
             text_off,
             text_bytes.len() as u64,
             0,
@@ -1051,6 +1186,7 @@ fn main() -> I64 uses [Console] {
             &mut buf,
             sh_strtab_name,
             3,
+            0,
             0,
             strtab_off,
             strtab.len() as u64,
@@ -1065,6 +1201,7 @@ fn main() -> I64 uses [Console] {
             sh_symtab_name,
             2,
             0,
+            0,
             symtab_off,
             symtab.len() as u64,
             2,
@@ -1077,6 +1214,7 @@ fn main() -> I64 uses [Console] {
             &mut buf,
             sh_shstrtab_name,
             3,
+            0,
             0,
             shstrtab_off,
             shstrtab.len() as u64,
@@ -1092,6 +1230,7 @@ fn main() -> I64 uses [Console] {
                 sh_data_name,
                 1,
                 0x3,
+                0,
                 data_off,
                 data_bytes.len() as u64,
                 0,
@@ -1100,12 +1239,13 @@ fn main() -> I64 uses [Console] {
                 0,
             );
         }
-        if reloc_type.is_some() {
+        if reloc_spec.is_some() {
             // SHT_RELA=4, link=3 (.symtab), info=1 (.text), entsize=24
             push_shdr(
                 &mut buf,
                 sh_rela_name,
                 4,
+                0,
                 0,
                 rela_off,
                 rela_bytes.len() as u64,
@@ -1240,20 +1380,49 @@ fn f1(x: I64) -> I64 uses [] { return f0(x) * 2; }
             spans: Vec::new(),
         }];
 
-        // 先验证干净基线 COFF & ELF 均可通过审计（反证下面的拒绝完全是精准命中恶意项）
-        let clean_coff = build_minimal_coff_x86_64(false, false, Some((0x0004, 4))); // REL32
-        validate_aot_object_bytes(&clean_coff, AotTargetArch::X86_64, AotTargetOs::Windows, &rec_fn0)
-            .expect("clean minimal COFF must pass");
-        let clean_elf = build_minimal_elf64_x86_64(false, false, Some((2, 4))); // R_X86_64_PC32
-        validate_aot_object_bytes(&clean_elf, AotTargetArch::X86_64, AotTargetOs::Linux, &rec_fn0)
-            .expect("clean minimal ELF must pass");
+        // 先验证干净基线 COFF & ELF 均可通过审计，且 COFF REL32 修补遵循 S + imp - (P + 4) 无双扣
+        let clean_coff = build_minimal_coff_x86_64_ex(None, false, false, Some((0x0004, 4, 0))); // REL32 + zero implicit addend
+        let clean_coff_plan = validate_aot_object_bytes(
+            &clean_coff,
+            AotTargetArch::X86_64,
+            AotTargetOs::Windows,
+            &rec_fn0,
+        )
+        .expect("clean minimal COFF must pass");
+        let mut clean_coff_img = clean_coff_plan.image_bytes.clone();
+        apply_relocations_to_buffer(&mut clean_coff_img, 0x2000_0000, &clean_coff_plan.relocs)
+            .expect("apply clean COFF REL32");
+        // S(0) + imp(0) - (P(4) + 4) = -8（若误叠加 object 的 addend=-4 会算出 -12）
+        assert_eq!(
+            i32::from_le_bytes(clean_coff_img[4..8].try_into().unwrap()),
+            -8
+        );
+        let clean_elf = build_minimal_elf64_x86_64_ex(None, false, false, 0, Some((2, 4, -4))); // R_X86_64_PC32
+        let clean_elf_plan = validate_aot_object_bytes(
+            &clean_elf,
+            AotTargetArch::X86_64,
+            AotTargetOs::Linux,
+            &rec_fn0,
+        )
+        .expect("clean minimal ELF must pass");
+        let mut clean_elf_img = clean_elf_plan.image_bytes.clone();
+        apply_relocations_to_buffer(&mut clean_elf_img, 0x2000_0000, &clean_elf_plan.relocs)
+            .expect("apply clean ELF PC32");
+        assert_eq!(
+            i32::from_le_bytes(clean_elf_img[4..8].try_into().unwrap()),
+            -8
+        );
 
-        // 4 类恶意 COFF 载荷（可写 .data、未定义外部符号、禁用 ADDR32NB=0x0003、越界重定位偏移）
+        // 8 类恶意 COFF 载荷（可写 .data、伪装 .text.w/.rdata.w 可写节、未定义外部符号、重复 fn0 符号、禁用 ADDR32NB、越界重定位偏移、越界隐式加数）
         let evil_coffs = [
-            ("writable .data", build_minimal_coff_x86_64(true, false, None)),
-            ("undefined external", build_minimal_coff_x86_64(false, true, None)),
-            ("disallowed ADDR32NB", build_minimal_coff_x86_64(false, false, Some((0x0003, 4)))),
-            ("oob reloc offset", build_minimal_coff_x86_64(false, false, Some((0x0004, 14)))),
+            ("writable .data", build_minimal_coff_x86_64_ex(Some(b".data\0\0\0"), false, false, None)),
+            ("writable disguised .text.w", build_minimal_coff_x86_64_ex(Some(b".text.w\0"), false, false, None)),
+            ("writable disguised .rdata.w", build_minimal_coff_x86_64_ex(Some(b".rdata.w"), false, false, None)),
+            ("undefined external", build_minimal_coff_x86_64_ex(None, true, false, None)),
+            ("duplicate fn0 symbol", build_minimal_coff_x86_64_ex(None, false, true, None)),
+            ("disallowed ADDR32NB", build_minimal_coff_x86_64_ex(None, false, false, Some((0x0003, 4, 0)))),
+            ("oob reloc offset", build_minimal_coff_x86_64_ex(None, false, false, Some((0x0004, 14, 0)))),
+            ("oob implicit addend", build_minimal_coff_x86_64_ex(None, false, false, Some((0x0004, 4, 0x0010_0000)))),
         ];
         for (label, obj) in evil_coffs {
             let signed = encode_aot_artifact(&AotArtifact {
@@ -1286,12 +1455,17 @@ fn f1(x: I64) -> I64 uses [] { return f0(x) * 2; }
             );
         }
 
-        // 4 类恶意 ELF 载荷（可写 .data、未定义外部符号、禁用 R_X86_64_GOTPCREL=9、越界重定位偏移）
+        // 9 类恶意 ELF 载荷（可写 .data、伪装 .text.w/.rodata.w 可写节、未定义外部符号、重复 fn0 符号、非零 sh_addr、禁用 GOTPCREL、越界重定位偏移、越界显式 addend）
         let evil_elfs = [
-            ("writable .data", build_minimal_elf64_x86_64(true, false, None)),
-            ("undefined external", build_minimal_elf64_x86_64(false, true, None)),
-            ("disallowed GOTPCREL", build_minimal_elf64_x86_64(false, false, Some((9, 4)))),
-            ("oob reloc offset", build_minimal_elf64_x86_64(false, false, Some((2, 14)))),
+            ("writable .data", build_minimal_elf64_x86_64_ex(Some(b".data\0"), false, false, 0, None)),
+            ("writable disguised .text.w", build_minimal_elf64_x86_64_ex(Some(b".text.w\0"), false, false, 0, None)),
+            ("writable disguised .rodata.w", build_minimal_elf64_x86_64_ex(Some(b".rodata.w\0"), false, false, 0, None)),
+            ("undefined external", build_minimal_elf64_x86_64_ex(None, true, false, 0, None)),
+            ("duplicate fn0 symbol", build_minimal_elf64_x86_64_ex(None, false, true, 0, None)),
+            ("nonzero sh_addr", build_minimal_elf64_x86_64_ex(None, false, false, 0x1000, None)),
+            ("disallowed GOTPCREL", build_minimal_elf64_x86_64_ex(None, false, false, 0, Some((9, 4, -4)))),
+            ("oob reloc offset", build_minimal_elf64_x86_64_ex(None, false, false, 0, Some((2, 14, -4)))),
+            ("oob explicit addend", build_minimal_elf64_x86_64_ex(None, false, false, 0, Some((2, 4, 0x0010_0000)))),
         ];
         for (label, obj) in evil_elfs {
             let signed = encode_aot_artifact(&AotArtifact {

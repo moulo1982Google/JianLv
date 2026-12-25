@@ -197,6 +197,7 @@ impl AotCompiler {
 
 /// 零编译启动的 `--aot` 只读可执行原生引擎（实现 `Tier1Engine`）。
 pub struct AotEngine {
+    module_id: u64,
     _mem: AotMem,
     fn_table: Box<[*const u8]>,
     coro_entries: Box<[*const u8]>,
@@ -313,6 +314,7 @@ impl AotEngine {
         addr_index.sort_by_key(|e| e.start_addr);
 
         Ok(Self {
+            module_id: verified.module_id(),
             _mem: mem,
             fn_table,
             coro_entries,
@@ -349,11 +351,17 @@ impl Tier1Engine for AotEngine {
             .unwrap_or(FnCompileState::Ineligible)
     }
 
-    fn ensure_compiled(&self, _verified: &VerifiedModule, fn_id: usize) -> Result<bool, String> {
+    fn ensure_compiled(&self, verified: &VerifiedModule, fn_id: usize) -> Result<bool, String> {
+        if verified.module_id() != self.module_id {
+            return Err("AotEngine bound to a different VerifiedModule".to_string());
+        }
         Ok(self.fn_state(fn_id) == FnCompileState::Compiled)
     }
 
-    fn compile_all(&self, _verified: &VerifiedModule) -> Result<usize, String> {
+    fn compile_all(&self, verified: &VerifiedModule) -> Result<usize, String> {
+        if verified.module_id() != self.module_id {
+            return Err("AotEngine bound to a different VerifiedModule".to_string());
+        }
         Ok(self.compiled_count)
     }
 
@@ -364,19 +372,31 @@ impl Tier1Engine for AotEngine {
         init_args: &[u64],
         host: &mut dyn HostHandler,
     ) -> Result<RawRet, Box<VmTrapError>> {
+        if vm.verified_module().module_id() != self.module_id {
+            return Err(Box::new(vm.build_trap_for_fn(
+                fn_id,
+                VmTrap::HostError("Tier-1 engine bound to a different VerifiedModule".to_string()),
+                0,
+            )));
+        }
         let raw_ptr = self
             .fn_table
             .get(fn_id)
             .copied()
             .unwrap_or(ptr::null());
         if raw_ptr.is_null() {
-            return Err(Box::new(vm.build_trap_for_fn(fn_id, VmTrap::Unreachable, 0)));
+            return Err(Box::new(vm.build_trap_for_fn(
+                fn_id,
+                VmTrap::HostError(format!("AOT sync function F{fn_id} not compiled")),
+                0,
+            )));
         }
         self.tier1_entries.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `raw_ptr` 指向经 `AotMem` 以 `W^X` 装载的 `build_sync_entry_sig` 只读可执行原生函数，存活期覆盖整个 `self`。
         let entry: JitSyncEntryFn = unsafe { std::mem::transmute(raw_ptr) };
         invoke_sync_entry(
             self,
+            self.module_id,
             entry,
             self.fn_table.as_ptr(),
             self.fn_table.len(),
@@ -420,19 +440,31 @@ impl Tier1Engine for AotEngine {
         since_safepoint: u64,
         host: &mut dyn HostHandler,
     ) -> Result<JitCoroSegmentOutcome, Box<VmTrapError>> {
+        if vm.verified_module().module_id() != self.module_id {
+            return Err(Box::new(vm.build_trap_for_fn(
+                f_idx,
+                VmTrap::HostError("Tier-1 engine bound to a different VerifiedModule".to_string()),
+                entry_pc,
+            )));
+        }
         let raw_ptr = self
             .coro_entries
             .get(f_idx)
             .copied()
             .unwrap_or(ptr::null());
         if raw_ptr.is_null() {
-            return Err(Box::new(vm.build_trap_for_fn(f_idx, VmTrap::Unreachable, 0)));
+            return Err(Box::new(vm.build_trap_for_fn(
+                f_idx,
+                VmTrap::HostError(format!("AOT coro function F{f_idx} not compiled")),
+                entry_pc,
+            )));
         }
         self.tier1_entries.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `raw_ptr` 指向经 `AotMem` 以 `W^X` 装载的 `build_coro_entry_sig` 只读可执行原生函数，存活期覆盖整个 `self`。
         let entry: JitCoroEntryFn = unsafe { std::mem::transmute(raw_ptr) };
         invoke_coro_entry(
             self,
+            self.module_id,
             entry,
             self.fn_table.as_ptr(),
             self.fn_table.len(),

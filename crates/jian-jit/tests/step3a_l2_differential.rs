@@ -8,6 +8,11 @@
 
 use jian_core::compile_to_jbc;
 use jian_jit::{AotCompiler, AotEngine, CraneliftJitEngine};
+use jian_vm::abi::ModuleKind;
+use jian_vm::jbc::{
+    enc_br, enc_ri, enc_rrr, encode_jbc, JbcFunc, JbcModule, Opcode, RegTy, JBC_FORMAT_MAJOR,
+    JBC_FORMAT_MINOR,
+};
 use jian_vm::jbc_verify::{verify_jbc_bytes, VerifiedModule};
 use jian_vm::jit_hook::ExecutionTier;
 use jian_vm::vm::{CaptureHost, HostVal, Vm, VmArg, VmConfig, VmTrapError};
@@ -481,16 +486,154 @@ where
         }
     }
     for s_idx in 0..best.stmts.len() {
-        if let GenStmt::BoundedLoop { bound, .. } = best.stmts[s_idx] {
-            if bound > 1 {
+        // 收缩语句内整型常量与循环上界向 0/1 逼近（闭环 Minor-03）
+        let mut shrink_int = |val: i64, floor: i64, get_mut: &dyn Fn(&mut GenStmt) -> &mut i64, best: &mut GenProgram| {
+            let mut cur = val;
+            while cur != floor {
+                let next = if cur > floor {
+                    floor + (cur - floor) / 2
+                } else {
+                    floor - (floor - cur) / 2
+                };
+                let next = if next == cur { floor } else { next };
                 let mut cand = best.clone();
-                if let GenStmt::BoundedLoop { bound: ref mut b, .. } = cand.stmts[s_idx] {
-                    *b = 1;
-                }
+                *get_mut(&mut cand.stmts[s_idx]) = next;
                 if reproduces(&cand) {
-                    best = cand;
+                    *best = cand;
+                    cur = next;
+                } else {
+                    break;
                 }
             }
+        };
+        match best.stmts[s_idx].clone() {
+            GenStmt::AddConst { k, .. } => shrink_int(
+                k,
+                0,
+                &|st| match st {
+                    GenStmt::AddConst { k, .. } => k,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::MulSmall { k, .. } => shrink_int(
+                k,
+                1,
+                &|st| match st {
+                    GenStmt::MulSmall { k, .. } => k,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::SafeDiv { k, .. } => shrink_int(
+                k,
+                1,
+                &|st| match st {
+                    GenStmt::SafeDiv { k, .. } => k,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::SafeRem { k, .. } => shrink_int(
+                k,
+                1,
+                &|st| match st {
+                    GenStmt::SafeRem { k, .. } => k,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::MayDivTrap { bias, .. } => shrink_int(
+                bias,
+                0,
+                &|st| match st {
+                    GenStmt::MayDivTrap { bias, .. } => bias,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::FixedSettlement {
+                px_base,
+                qty_base,
+                bps,
+                ..
+            } => {
+                shrink_int(
+                    px_base,
+                    1,
+                    &|st| match st {
+                        GenStmt::FixedSettlement { px_base, .. } => px_base,
+                        _ => unreachable!(),
+                    },
+                    &mut best,
+                );
+                shrink_int(
+                    qty_base,
+                    1,
+                    &|st| match st {
+                        GenStmt::FixedSettlement { qty_base, .. } => qty_base,
+                        _ => unreachable!(),
+                    },
+                    &mut best,
+                );
+                shrink_int(
+                    bps,
+                    0,
+                    &|st| match st {
+                        GenStmt::FixedSettlement { bps, .. } => bps,
+                        _ => unreachable!(),
+                    },
+                    &mut best,
+                );
+            }
+            GenStmt::BoundedLoop { bound, step, .. } => {
+                shrink_int(
+                    bound,
+                    1,
+                    &|st| match st {
+                        GenStmt::BoundedLoop { bound, .. } => bound,
+                        _ => unreachable!(),
+                    },
+                    &mut best,
+                );
+                shrink_int(
+                    step,
+                    0,
+                    &|st| match st {
+                        GenStmt::BoundedLoop { step, .. } => step,
+                        _ => unreachable!(),
+                    },
+                    &mut best,
+                );
+            }
+            GenStmt::I128Accum { mul, .. } => shrink_int(
+                mul,
+                1,
+                &|st| match st {
+                    GenStmt::I128Accum { mul, .. } => mul,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::WithEffect { base, .. } => shrink_int(
+                base,
+                0,
+                &|st| match st {
+                    GenStmt::WithEffect { base, .. } => base,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            GenStmt::StateMachineStep { delta, .. } => shrink_int(
+                delta,
+                0,
+                &|st| match st {
+                    GenStmt::StateMachineStep { delta, .. } => delta,
+                    _ => unreachable!(),
+                },
+                &mut best,
+            ),
+            _ => {}
         }
     }
     best
@@ -694,9 +837,11 @@ impl AsyncHost for SimpleAsyncHost {
 
 #[test]
 fn t6_01_ten_thousand_rounds_default_ci_differential() {
-    // 12 个覆盖全 20 类语句节点的随机合法程序 × 834 组随机输入/燃料/冷态向量 = 10,008 轮（Debug < 3s，含每 4 个程序一次 AOT 三端对拍）
+    // 12 个覆盖全 20 类语句节点的随机合法程序 × 834 组随机输入/燃料/冷态向量 = 10,008 轮 + 1,500 轮低层 .jbc 极端字节码边界三端对拍
     let rounds = run_differential_campaign(0x5EED_3A01_u64, 12, 834, 4);
     assert!(rounds >= 10_000);
+    let low_rounds = run_low_level_jbc_differential(0x5EED_3A02_u64, 1_500);
+    assert_eq!(low_rounds, 1_500);
 
     // 附带验证随机 async + with + fuel 协程差分（200 轮）
     let async_src = r#"
@@ -780,6 +925,197 @@ async fn worker(seed: I64) -> I64 uses [Ch] {
     }
 }
 
+/// 低层合法 `.jbc` 字节码边界指令序列差分器（规格书 §8.1 + 闭环 Major-03）：
+/// 专门压测高层安全随机程序难以触及的 128 位 `MulPriceQty`/`MulFixedBps` 宽乘与正负溢出边界、
+/// 条件常量控制流、`LoopIncLtI64`/`U64` 极值与随机 Fuel 切分（Tier-0 vs Tier-1 JIT vs AOT）。
+fn run_low_level_jbc_differential(seed: u64, rounds: usize) -> usize {
+    let f_pq_bps_chain = JbcFunc {
+        name: "low_fixed_extremes".to_string(),
+        file: "l2_low.jbc".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 3,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        reg_types: vec![RegTy::I64, RegTy::I64, RegTy::I64, RegTy::I64, RegTy::I64],
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_rrr(Opcode::MulPriceQty, 0, 3, 0, 1),
+            enc_rrr(Opcode::MulFixedBps, 0, 4, 3, 2),
+            enc_rrr(Opcode::Ret, 0, 0, 4, 0),
+        ],
+        line_table: vec![(0, 1)],
+    };
+    let f_cond_const_div = JbcFunc {
+        name: "low_cond_const_div".to_string(),
+        file: "l2_low.jbc".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 3,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        reg_types: vec![
+            RegTy::Bool,
+            RegTy::I64,
+            RegTy::I64,
+            RegTy::I64,
+            RegTy::I64,
+        ],
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_br(Opcode::BrIfFalse, 1, 0, 0),
+            enc_ri(Opcode::ConstI32Sign, 0, 3, 7),
+            enc_rrr(Opcode::DivI64, 0, 4, 1, 3),
+            enc_rrr(Opcode::AddI64, 0, 4, 4, 2),
+            enc_rrr(Opcode::Ret, 0, 0, 4, 0),
+        ],
+        line_table: vec![(0, 2)],
+    };
+    let f_loop_i64 = JbcFunc {
+        name: "low_loop_i64".to_string(),
+        file: "l2_low.jbc".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 2,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        reg_types: vec![RegTy::I64, RegTy::I64, RegTy::I64],
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::ConstI32Sign, 0, 2, 1),
+            enc_br(Opcode::LoopIncLtI64, -2, 0, 1),
+            enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+        ],
+        line_table: vec![(0, 3)],
+    };
+
+    let m = JbcModule {
+        format_major: JBC_FORMAT_MAJOR,
+        format_minor: JBC_FORMAT_MINOR,
+        flags: 0,
+        entry_fn_id: u32::MAX,
+        cold_schema_hash: jian_vm::layout::compute_cold_table_hash(&[]),
+        export_abi_hash: [0u8; 32],
+        layouts: Vec::new(),
+        cold_schemas: Vec::new(),
+        string_pool: vec![String::new()],
+        const64: Vec::new(),
+        const128: Vec::new(),
+        effects: Vec::new(),
+        effect_call_sites: Vec::new(),
+        effect_handlers: Vec::new(),
+        jump_tables: Vec::new(),
+        functions: vec![f_pq_bps_chain, f_cond_const_div, f_loop_i64],
+    };
+    let bytes = encode_jbc(&m).expect("encode low-level jbc");
+    let ver = verify_jbc_bytes("l2_low.jbc", &bytes).expect("verify low-level jbc");
+
+    let mut vm0 = Vm::new(ver.clone(), VmConfig::default()).unwrap();
+    let mut vm1 = Vm::new(ver.clone(), VmConfig::default()).unwrap();
+    let eng1 = CraneliftJitEngine::compile_all_eager(&ver).unwrap();
+    vm1.attach_tier1(Box::new(eng1), ExecutionTier::JitEager);
+    let jaot = AotCompiler::compile_module_to_jaot(&ver, &bytes).unwrap();
+    let eng_a = AotEngine::load_verified(&ver, &bytes, &jaot).unwrap();
+    let mut vma = Vm::new(ver.clone(), VmConfig::default()).unwrap();
+    vma.attach_tier1(Box::new(eng_a), ExecutionTier::JitEager);
+
+    let extremes_i64: &[i64] = &[
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000_000_000_000_000,
+        -100_000_000,
+        -10_000,
+        -9_999,
+        -7,
+        -1,
+        0,
+        1,
+        3,
+        5,
+        7,
+        9_999,
+        10_000,
+        10_001,
+        100_000_000,
+        100_000_001,
+        1_000_000_000_000_000,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let mut rng = SplitMix64::new(seed);
+    let mut h0 = CaptureHost::new();
+    let mut h1 = CaptureHost::new();
+    let mut ha = CaptureHost::new();
+
+    for r in 0..rounds {
+        let mode = r % 3;
+        let fuel = if r % 4 == 0 {
+            Some(1 + (rng.next_u64() % 12))
+        } else {
+            None
+        };
+        vm0.reset_fuel(fuel);
+        vm1.reset_fuel(fuel);
+        vma.reset_fuel(fuel);
+        let (fid, raw_args): (u32, Vec<u64>) = match mode {
+            0 => {
+                let a = if r % 2 == 0 {
+                    extremes_i64[rng.range_usize(extremes_i64.len())]
+                } else {
+                    rng.next_u64() as i64
+                };
+                let b = if r % 2 == 0 {
+                    extremes_i64[rng.range_usize(extremes_i64.len())]
+                } else {
+                    rng.next_u64() as i64
+                };
+                let c = extremes_i64[rng.range_usize(extremes_i64.len())];
+                (0, vec![a as u64, b as u64, c as u64])
+            }
+            1 => {
+                let cond = rng.next_u64() & 1;
+                let x = extremes_i64[rng.range_usize(extremes_i64.len())];
+                let y = extremes_i64[rng.range_usize(extremes_i64.len())];
+                (1, vec![cond, x as u64, y as u64])
+            }
+            _ => {
+                let base = extremes_i64[rng.range_usize(extremes_i64.len())];
+                let delta = rng.range_i64(-2, 6);
+                let bound = base.saturating_add(delta);
+                (2, vec![base as u64, bound as u64])
+            }
+        };
+        let r0 = vm0.call_raw(fid, &raw_args, &mut h0);
+        let r1 = vm1.call_raw(fid, &raw_args, &mut h1);
+        let ra = vma.call_raw(fid, &raw_args, &mut ha);
+        let check_raw = |tag: &str,
+                         a: &Result<jian_vm::vm::RawRet, VmTrapError>,
+                         b: &Result<jian_vm::vm::RawRet, VmTrapError>| match (a, b) {
+            (Ok(x), Ok(y)) => assert_eq!(x, y, "{tag} round={r} fid={fid} args={raw_args:?}"),
+            (Err(e0), Err(e1)) => {
+                assert_eq!(e0.trap, e1.trap, "{tag} trap mismatch round={r}");
+                assert_eq!(e0.backtrace, e1.backtrace, "{tag} bt mismatch round={r}");
+            }
+            _ => panic!("{tag} outcome mismatch round={r}: {a:?} vs {b:?}"),
+        };
+        check_raw("low-jbc JIT", &r0, &r1);
+        check_raw("low-jbc AOT", &r0, &ra);
+    }
+    rounds
+}
+
 #[test]
 fn t6_02_auto_reducer_synthetic_oracle_self_test() {
     // 构造 30 条语句的复杂程序，其中第 9 条与第 23 条组合触发人工合成偏差预言机
@@ -816,6 +1152,16 @@ fn t6_02_auto_reducer_synthetic_oracle_self_test() {
     );
     assert_eq!(minimal.stmts.len(), 2, "expected exact 1-minimal 2 statements");
     assert_eq!(minimal.inputs, [0, 0, 0], "expected inputs shrunk to 0");
+    assert_eq!(
+        minimal.stmts[1],
+        GenStmt::FixedSettlement {
+            dst: 1,
+            px_base: 1,
+            qty_base: 1,
+            bps: 0,
+        },
+        "expected ddmin Phase 2 to shrink statement constants to minimal floor"
+    );
     assert!(oracle(&minimal), "minimal program must still trigger oracle");
 
     // 验证缩减后的 `.jian` 源码仍然 100% 合法可编译并通过 `.jbc` 校验
@@ -828,11 +1174,15 @@ fn t6_02_auto_reducer_synthetic_oracle_self_test() {
 #[ignore = "Release 门禁百万轮差分对拍：使用 cargo test --release -p jian-jit --test step3a_l2_differential -- --ignored --nocapture 运行"]
 fn l2_one_million_rounds_tier0_vs_tier1_differential() {
     let t0 = Instant::now();
-    // 500 个随机合法程序 × 2,000 组随机输入/燃料/冷态向量 = 1,000,000 轮（含每 25 个程序抽样 AOT 三端验证）
-    let rounds = run_differential_campaign(0x0100_0000_3A01_u64, 500, 2_000, 25);
-    assert_eq!(rounds, 1_000_000);
+    // 500 个随机合法程序 × 2,000 组随机输入/燃料/冷态向量 = 1,000,000 轮 + 10,000 轮低层 .jbc 极端字节码边界三端对拍
+    let hi_rounds = run_differential_campaign(0x0100_0000_3A01_u64, 500, 2_000, 25);
+    let lo_rounds = run_low_level_jbc_differential(0x0100_0000_3A02_u64, 10_000);
+    assert_eq!(hi_rounds, 1_000_000);
+    assert_eq!(lo_rounds, 10_000);
     println!(
-        "[L2 PASS] {rounds} / 1,000,000 rounds Tier-0 vs Tier-1 (+ sampled AOT) 0 divergences in {:.2}s",
+        "[L2 PASS] {} high-level + {} low-level JBC rounds Tier-0 vs Tier-1 (+ AOT) 0 divergences in {:.2}s",
+        hi_rounds,
+        lo_rounds,
         t0.elapsed().as_secs_f64()
     );
 }

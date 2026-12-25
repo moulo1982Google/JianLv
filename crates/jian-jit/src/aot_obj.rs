@@ -17,9 +17,14 @@ use crate::JitCompileError;
 use jian_vm::jit_hook::NativePcSpan;
 use object::{
     BinaryFormat, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget,
-    SectionIndex, SectionKind, SymbolKind,
+    SectionFlags, SectionIndex, SectionKind, SymbolKind,
 };
 use std::collections::HashMap;
+
+// 平台节标志常量（ELF / PE-COFF 规范，用于强制拦截可写节伪装成 .text/.rodata）
+const ELF_SHF_WRITE: u64 = 0x1;
+const ELF_SHF_ALLOC: u64 = 0x2;
+const COFF_IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 // Windows x86_64 COFF 重定位类型白名单常量（PE/COFF 规范 §5.2.1）
 const IMAGE_REL_AMD64_ADDR64: u16 = 0x0001;
@@ -105,8 +110,35 @@ fn align_up(v: usize, align: usize) -> Option<usize> {
     }
 }
 
-/// 判断一个未映射的节是否属于允许安全忽略的非执行元数据/异常表节。
-fn is_ignorable_metadata_section(name: &str, kind: SectionKind) -> bool {
+fn section_is_writable(flags: SectionFlags) -> bool {
+    match flags {
+        SectionFlags::Elf { sh_flags, .. } => (sh_flags.0 & ELF_SHF_WRITE) != 0,
+        SectionFlags::Coff { characteristics } => (characteristics.0 & COFF_IMAGE_SCN_MEM_WRITE) != 0,
+        _ => false,
+    }
+}
+
+/// 判断一个未映射的节是否属于允许安全忽略的非执行元数据/异常表节（严禁放行可写节或数据/BSS/TLS 节）。
+fn is_ignorable_metadata_section(name: &str, kind: SectionKind, flags: SectionFlags) -> bool {
+    if section_is_writable(flags) {
+        return false;
+    }
+    if matches!(
+        kind,
+        SectionKind::Data
+            | SectionKind::UninitializedData
+            | SectionKind::Tls
+            | SectionKind::UninitializedTls
+            | SectionKind::Text
+    ) {
+        return false;
+    }
+    // ELF SHF_ALLOC 只读非映射节仅允许异常展开表与 note（禁止未知 SHF_ALLOC 节混入）
+    if let SectionFlags::Elf { sh_flags, .. } = flags {
+        if (sh_flags.0 & ELF_SHF_ALLOC) != 0 {
+            return name == ".eh_frame" || name.starts_with(".note");
+        }
+    }
     if matches!(
         kind,
         SectionKind::Metadata
@@ -133,24 +165,18 @@ fn is_ignorable_metadata_section(name: &str, kind: SectionKind) -> bool {
         || name.starts_with(".rel.")
 }
 
-/// 判断节区是否属于允许装入连续只读可执行镜像的代码节或只读常量节。
-fn classify_mapped_section(name: &str, kind: SectionKind) -> Option<bool> {
-    // Some(true) = 代码节；Some(false) = 只读数据节；None = 非映射节
-    if kind == SectionKind::Text || name == ".text" || name.starts_with(".text.") || name.starts_with(".text$") {
-        return Some(true);
+/// 判断节区是否属于允许装入连续只读可执行镜像的代码节或只读常量节（严格以 `SectionKind` 与不可写标志为准，闭环 Major-01）。
+fn classify_mapped_section(kind: SectionKind, flags: SectionFlags) -> Option<bool> {
+    if section_is_writable(flags) {
+        return None;
     }
-    if matches!(
-        kind,
-        SectionKind::ReadOnlyData | SectionKind::ReadOnlyString | SectionKind::ReadOnlyDataWithRel
-    ) || name == ".rodata"
-        || name.starts_with(".rodata.")
-        || name == ".rdata"
-        || name.starts_with(".rdata$")
-        || name.starts_with(".rdata.")
-    {
-        return Some(false);
+    match kind {
+        SectionKind::Text => Some(true),
+        SectionKind::ReadOnlyData
+        | SectionKind::ReadOnlyString
+        | SectionKind::ReadOnlyDataWithRel => Some(false),
+        _ => None,
     }
-    None
 }
 
 #[derive(Clone, Copy)]
@@ -210,12 +236,19 @@ pub fn validate_aot_object_bytes(
             .name()
             .map_err(|e| JitCompileError::AotInvalid(format!("invalid section name: {e}")))?;
         let kind = sec.kind();
+        let flags = sec.flags();
         let data = sec
             .data()
             .map_err(|e| JitCompileError::AotInvalid(format!("failed to read section '{name}': {e}")))?;
 
-        if let Some(is_text) = classify_mapped_section(name, kind) {
-            if sec.size() as usize != data.len() {
+        if let Some(is_text) = classify_mapped_section(kind, flags) {
+            if sec.address() != 0 {
+                return Err(JitCompileError::AotInvalid(format!(
+                    "relocatable section '{name}' must have zero base address, got 0x{:x}",
+                    sec.address()
+                )));
+            }
+            if sec.size() != data.len() as u64 {
                 return Err(JitCompileError::AotInvalid(format!(
                     "section '{name}' virtual size {} != raw data len {}",
                     sec.size(),
@@ -250,10 +283,13 @@ pub fn validate_aot_object_bytes(
                     is_text,
                 },
             );
-        } else if is_ignorable_metadata_section(name, kind) {
+        } else if is_ignorable_metadata_section(name, kind, flags) {
             continue;
-        } else if data.is_empty() && sec.size() == 0 && matches!(kind, SectionKind::Data | SectionKind::UninitializedData | SectionKind::Unknown) {
-            // 部分工具链会发出 0 字节空 `.data`/`.bss` 占位节，严格要求 size == 0 且无数据方可跳过
+        } else if data.is_empty() && sec.size() == 0 && !section_is_writable(flags) && matches!(kind, SectionKind::Data | SectionKind::UninitializedData | SectionKind::Unknown) {
+            // 部分工具链会发出 0 字节不可写空占位节，严格要求 size == 0 且无数据方可跳过
+            continue;
+        } else if data.is_empty() && sec.size() == 0 && matches!(name, ".data" | ".bss") && matches!(kind, SectionKind::Data | SectionKind::UninitializedData) {
+            // 部分平台默认生成 0 字节空 `.data`/`.bss` 占位节，严格要求 size == 0 且 0 字节数据
             continue;
         } else {
             return Err(JitCompileError::AotInvalid(format!(
@@ -300,7 +336,14 @@ pub fn validate_aot_object_bytes(
                     let img_off = info.image_offset.checked_add(sec_off).ok_or_else(|| {
                         JitCompileError::AotInvalid("symbol image offset overflow".to_string())
                     })?;
-                    text_symbols.insert(name.to_string(), (sec_idx, sec_off, img_off));
+                    if text_symbols
+                        .insert(name.to_string(), (sec_idx, sec_off, img_off))
+                        .is_some()
+                    {
+                        return Err(JitCompileError::AotInvalid(format!(
+                            "duplicate text symbol '{name}'"
+                        )));
+                    }
                 }
             }
         }
@@ -414,37 +457,41 @@ pub fn validate_aot_object_bytes(
 
             let kind = match (expected_format, rel.flags()) {
                 (BinaryFormat::Coff, RelocationFlags::Coff { typ }) => {
-                    let addend = rel.addend();
+                    // PE/COFF 格式无显式加数字段；`object` 会把 `-adjust` (-4..-9) 预填进 `rel.addend()`，
+                    // 此处必须固定 `addend: 0` 并仅使用规范 `adjust` 与隐式字节槽，防止双扣 4..9 字节！
                     let implicit = rel.has_implicit_addend();
                     match typ.0 {
-                        IMAGE_REL_AMD64_ADDR64 => ValidatedRelocKind::Abs64 { addend, implicit },
+                        IMAGE_REL_AMD64_ADDR64 => ValidatedRelocKind::Abs64 {
+                            addend: 0,
+                            implicit,
+                        },
                         IMAGE_REL_AMD64_REL32 => ValidatedRelocKind::PcRel32 {
-                            addend,
+                            addend: 0,
                             adjust: 4,
                             implicit,
                         },
                         IMAGE_REL_AMD64_REL32_1 => ValidatedRelocKind::PcRel32 {
-                            addend,
+                            addend: 0,
                             adjust: 5,
                             implicit,
                         },
                         IMAGE_REL_AMD64_REL32_2 => ValidatedRelocKind::PcRel32 {
-                            addend,
+                            addend: 0,
                             adjust: 6,
                             implicit,
                         },
                         IMAGE_REL_AMD64_REL32_3 => ValidatedRelocKind::PcRel32 {
-                            addend,
+                            addend: 0,
                             adjust: 7,
                             implicit,
                         },
                         IMAGE_REL_AMD64_REL32_4 => ValidatedRelocKind::PcRel32 {
-                            addend,
+                            addend: 0,
                             adjust: 8,
                             implicit,
                         },
                         IMAGE_REL_AMD64_REL32_5 => ValidatedRelocKind::PcRel32 {
-                            addend,
+                            addend: 0,
                             adjust: 9,
                             implicit,
                         },
@@ -500,11 +547,13 @@ pub fn validate_aot_object_bytes(
                 )));
             }
             let patch_offset = sec_info.image_offset + rel_off;
-            relocs.push(ValidatedReloc {
+            let reloc = ValidatedReloc {
                 patch_offset,
                 target_offset,
                 kind,
-            });
+            };
+            verify_reloc_effective_target(&image_bytes, &reloc)?;
+            relocs.push(reloc);
         }
     }
 
@@ -515,7 +564,79 @@ pub fn validate_aot_object_bytes(
     })
 }
 
-/// 纯安全重定位修补核：在 RW 字节切片上按 `base_addr` 应用全部已审计重定位并严检 32 位范围不溢出。
+/// 校核单条重定位在叠加 `addend` 与隐式加数后的有效目标偏移是否严格落在本镜像边界内（闭环 Major-01）。
+fn verify_reloc_effective_target(
+    buf: &[u8],
+    r: &ValidatedReloc,
+) -> Result<(), JitCompileError> {
+    let width = r.kind.patch_width();
+    let end = r
+        .patch_offset
+        .checked_add(width)
+        .ok_or_else(|| JitCompileError::AotInvalid("reloc patch_offset overflow".to_string()))?;
+    if end > buf.len() || r.target_offset > buf.len() {
+        return Err(JitCompileError::AotInvalid(format!(
+            "reloc out of buffer bounds: patch=[{}..{}), target={}, len={}",
+            r.patch_offset,
+            end,
+            r.target_offset,
+            buf.len()
+        )));
+    }
+    let buf_len_i = buf.len() as i128;
+    let t_off = r.target_offset as i128;
+    match r.kind {
+        ValidatedRelocKind::Abs64 { addend, implicit } => {
+            let imp = if implicit {
+                i64::from_le_bytes(buf[r.patch_offset..end].try_into().unwrap()) as i128
+            } else {
+                0i128
+            };
+            let eff = t_off + (addend as i128) + imp;
+            if eff < 0 || eff > buf_len_i {
+                return Err(JitCompileError::AotInvalid(format!(
+                    "Abs64 effective target offset {eff} out of image bounds [0..={buf_len_i}]"
+                )));
+            }
+        }
+        ValidatedRelocKind::PcRel32 {
+            addend,
+            implicit,
+            ..
+        } => {
+            if implicit {
+                let imp = i32::from_le_bytes(buf[r.patch_offset..end].try_into().unwrap()) as i128;
+                let eff = t_off + (addend as i128) + imp;
+                if eff < 0 || eff > buf_len_i {
+                    return Err(JitCompileError::AotInvalid(format!(
+                        "COFF PcRel32 effective target offset {eff} out of image bounds [0..={buf_len_i}]"
+                    )));
+                }
+            } else {
+                // ELF RELA: A = target_inner - rip_tail（x86_64 指令尾长 rip_tail ∈ [4, 8]）
+                let eff_at_4 = t_off + (addend as i128) + 4;
+                if eff_at_4 < -4 || eff_at_4 > buf_len_i {
+                    return Err(JitCompileError::AotInvalid(format!(
+                        "ELF PcRel32 effective target offset {eff_at_4} out of image bounds [-4..={buf_len_i}]"
+                    )));
+                }
+            }
+        }
+        ValidatedRelocKind::PcRel64 { addend }
+        | ValidatedRelocKind::Abs32Unsigned { addend }
+        | ValidatedRelocKind::Abs32Signed { addend } => {
+            let eff = t_off + (addend as i128);
+            if eff < 0 || eff > buf_len_i {
+                return Err(JitCompileError::AotInvalid(format!(
+                    "relocation effective target offset {eff} out of image bounds [0..={buf_len_i}]"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 纯安全重定位修补核：在 RW 字节切片上按 `base_addr` 应用全部已审计重定位并严检有效目标及 32 位范围不溢出。
 pub fn apply_relocations_to_buffer(
     buf: &mut [u8],
     base_addr: usize,
@@ -523,20 +644,9 @@ pub fn apply_relocations_to_buffer(
 ) -> Result<(), JitCompileError> {
     let base = base_addr as u128;
     for r in relocs {
+        verify_reloc_effective_target(buf, r)?;
         let width = r.kind.patch_width();
-        let end = r
-            .patch_offset
-            .checked_add(width)
-            .ok_or_else(|| JitCompileError::AotInvalid("reloc patch_offset overflow".to_string()))?;
-        if end > buf.len() || r.target_offset > buf.len() {
-            return Err(JitCompileError::AotInvalid(format!(
-                "reloc out of buffer bounds: patch=[{}..{}), target={}, len={}",
-                r.patch_offset,
-                end,
-                r.target_offset,
-                buf.len()
-            )));
-        }
+        let end = r.patch_offset + width;
 
         let s_addr = base
             .checked_add(r.target_offset as u128)

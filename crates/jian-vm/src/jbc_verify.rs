@@ -23,10 +23,14 @@ use crate::layout::{
 };
 use crate::abi::IntWidth;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_VERIFIED_MODULE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 经 6 阶段 Fail-Closed 校验器签发的不可伪造字节码令牌（`Vm::new` 唯一合法入口）。
 #[derive(Clone, Debug)]
 pub struct VerifiedModule {
+    module_id: u64,
     module: JbcModule,
 }
 
@@ -34,6 +38,12 @@ impl VerifiedModule {
     /// 只读访问已通过全部校验的底层 `.jbc` 模块。
     pub fn module(&self) -> &JbcModule {
         &self.module
+    }
+
+    /// 返回本次校验签发的进程内单调唯一模块身份编号（供 `Tier1Engine` 防跨模块错配挂载）。
+    #[inline]
+    pub fn module_id(&self) -> u64 {
+        self.module_id
     }
 }
 
@@ -53,7 +63,8 @@ pub fn verify_module(file: &str, module: JbcModule) -> Result<VerifiedModule, Ve
     };
     v.run_all();
     if v.diags.is_empty() {
-        Ok(VerifiedModule { module })
+        let module_id = NEXT_VERIFIED_MODULE_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(VerifiedModule { module_id, module })
     } else {
         Err(v.diags)
     }
