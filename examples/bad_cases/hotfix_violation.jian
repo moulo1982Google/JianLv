@@ -1,0 +1,14 @@
+// 反例 4：hotfix 模块越界声明冷状态块并调用高危网络副作用 -> E_HOTFIX_STATEFUL + E_HOTFIX_FORBIDDEN_EFFECT
+hotfix module;
+
+effect Net {
+    fn post(url: Str) -> Bool;
+}
+
+state BadCache {
+    pub counter: I64,
+}
+
+fn bad_strategy() -> Bool uses [Net] {
+    return Net.post("https://example.invalid");
+}

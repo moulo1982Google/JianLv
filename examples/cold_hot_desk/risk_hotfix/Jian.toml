@@ -1,0 +1,8 @@
+[package]
+name = "risk_hotfix"
+version = "1.0.0"
+kind = "lib"
+layer = "hotfix"
+
+[dependencies]
+core_state = { path = "../core_state", version = "^1.0.0" }

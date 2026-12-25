@@ -1,0 +1,24 @@
+hotfix module;
+
+// 热更策略模块：无状态、禁止持有冷态或调用高危副作用，仅借由只读 StateView 读取冷状态并输出事件
+
+import core_state::DeskState;
+import core_state::DeskOrder;
+
+pub fn evaluate_order(
+    view: StateView<DeskState>,
+    px: Price,
+) -> DeskOrder::Event
+    reads [DeskState]
+    uses []
+{
+    let sl: Slice<I64> = view.limits.as_slice();
+    let mut quota: I64 = 0;
+    for x in sl {
+        quota = quota + x;
+    }
+    if px <= view.max_px && quota >= 600 {
+        return DeskOrder::Event::Approve {};
+    }
+    return DeskOrder::Event::Reject { code: 403 };
+}

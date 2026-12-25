@@ -1,0 +1,49 @@
+state module;
+
+// 冷状态模块：零堆分配扁平内存布局，启动后锁死结构不参与线上热更
+
+pub state DeskState {
+    pub symbol: FixedStr<16>,
+    pub limits: Array<I64, 3>,
+    pub max_px: Price,
+}
+
+pub state machine DeskOrder {
+    initial state Pending {
+        qty: Qty,
+    }
+    terminal state Approved {
+        qty: Qty,
+    }
+    terminal state Rejected {
+        code: I64,
+    }
+
+    event Approve {}
+    event Reject {
+        code: I64,
+    }
+
+    on Pending + Approve -> Approved {
+        qty: state.qty,
+    }
+    on Pending + Reject -> Rejected {
+        code: event.code,
+    }
+}
+
+pub(pkg) fn default_limits() -> Array<I64, 3> uses [] {
+    return [100, 200, 300];
+}
+
+pub fn new_desk() -> DeskState uses [] {
+    let sym: FixedStr<16> = match FixedStr<16>::from_str("RB2610") {
+        Option::Some(s) => s,
+        Option::None => FixedStr<16>::empty(),
+    };
+    return DeskState {
+        symbol: sym,
+        limits: default_limits(),
+        max_px: 4000.00_px,
+    };
+}

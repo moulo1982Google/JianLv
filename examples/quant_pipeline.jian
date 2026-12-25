@@ -1,0 +1,133 @@
+// 简律 (Jian) v0.2.0 单文件全景示例：
+// 演示 10^8 定点量纲、自定义 unit、struct/enum、Option/?、穷尽 match、
+// 零堆栈容器（Array/FixedStr/RingBuf/Slice）、冷状态视图与一等状态机 Move 语义。
+
+unit FeeRate = Fixed<scale = 4> suffix fr;
+
+enum Side {
+    Buy,
+    Sell,
+}
+
+struct Quote {
+    px: Price,
+    qty: Qty,
+    side: Side,
+}
+
+state DeskBook {
+    pub tag: FixedStr<16>,
+    pub ticks: Array<I64, 4>,
+    pub recent: RingBuf<I64, 4>,
+}
+
+state machine OrderTicket {
+    initial state Draft {
+        qty: Qty,
+    }
+    state Working {
+        leaves: Qty,
+    }
+    terminal state Filled {
+        filled: Qty,
+    }
+    terminal state Canceled {}
+
+    event Submit {}
+    event Fill {
+        exec_qty: Qty,
+    }
+    event Cancel {}
+
+    on Draft + Submit -> Working {
+        leaves: state.qty,
+    }
+    on Draft + Cancel -> Canceled {}
+    deny Draft + Fill;
+
+    on Working + Fill when event.exec_qty >= state.leaves -> Filled {
+        filled: state.leaves,
+    }
+    on Working + Fill when event.exec_qty < state.leaves -> Working {
+        leaves: state.leaves - event.exec_qty,
+    }
+    on Working + Cancel -> Canceled {}
+    deny Working + Submit;
+}
+
+fn sum_ticks(view: StateView<DeskBook>) -> I64 reads [DeskBook] uses [] {
+    let sl: Slice<I64> = view.ticks.as_slice();
+    let mut total: I64 = 0;
+    for v in sl {
+        total = total + v;
+    }
+    return total;
+}
+
+fn calc_side_sign(q: Quote) -> Option<I64> uses [] {
+    let n: Notional = q.px * q.qty;
+    let rate: FeeRate = 0.0005_fr;
+    if rate.raw() <= 0 {
+        return Option::None;
+    }
+    let sign: I64 = match q.side {
+        Side::Buy => 1,
+        Side::Sell => -1,
+    };
+    return Option::Some(sign * n.raw());
+}
+
+fn compute_score(q: Quote, view: StateView<DeskBook>) -> Option<I64> reads [DeskBook] uses [] {
+    let signed_notional: I64 = calc_side_sign(q)?;
+    let tick_sum: I64 = sum_ticks(view);
+    if signed_notional > 0 && tick_sum == 100 {
+        return Option::Some(tick_sum);
+    }
+    return Option::None;
+}
+
+fn main() -> Int reads [DeskBook] uses [Console] {
+    let tag: FixedStr<16> = match FixedStr<16>::from_str("IF2606") {
+        Option::Some(s) => s,
+        Option::None => FixedStr<16>::empty(),
+    };
+    let mut recent: RingBuf<I64, 4> = RingBuf<I64, 4>::new();
+    recent.push_overwrite(10);
+    recent.push_overwrite(20);
+
+    let desk: DeskBook = DeskBook {
+        tag: tag,
+        ticks: [10, 20, 30, 40],
+        recent: recent,
+    };
+    let quote: Quote = Quote {
+        px: 3500.00_px,
+        qty: 2.00_qty,
+        side: Side::Buy,
+    };
+
+    let score: I64 = match compute_score(quote, desk.as_view()) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+
+    // 一等状态机默认 Move 语义：每次 step() 消费旧态并交回新态
+    let t0: OrderTicket = OrderTicket::Draft { qty: 2.00_qty };
+    let t1: OrderTicket = match t0.step(OrderTicket::Event::Submit {}) {
+        Result::Ok(next) => next,
+        Result::Err(_) => { return 1; },
+    };
+    let ok: Bool = match t1.step(OrderTicket::Event::Fill { exec_qty: 2.00_qty }) {
+        Result::Ok(OrderTicket::Filled { filled }) => filled == 2.00_qty,
+        Result::Ok(OrderTicket::Draft { .. }) => false,
+        Result::Ok(OrderTicket::Working { .. }) => false,
+        Result::Ok(OrderTicket::Canceled {}) => false,
+        Result::Err(_) => false,
+    };
+
+    if score == 100 && ok {
+        Console.println("quant_pipeline v0.2.0 ok");
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,9 @@
+[package]
+name = "desk_app"
+version = "0.2.0"
+kind = "app"
+layer = "mixed"
+
+[dependencies]
+core_state = { path = "core_state", version = "^1.0.0" }
+risk_hotfix = { path = "risk_hotfix", version = "^1.0.0" }

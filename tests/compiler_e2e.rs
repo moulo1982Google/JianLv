@@ -405,8 +405,9 @@ fn cli_help_and_version_exit_zero() {
 
     let ver = Command::new(exe).arg("--version").output().expect("version");
     assert!(ver.status.success());
+    let expected_ver = format!("jian {}", env!("CARGO_PKG_VERSION"));
     assert!(
-        String::from_utf8_lossy(&ver.stdout).contains("jian 0.1.0"),
+        String::from_utf8_lossy(&ver.stdout).contains(&expected_ver),
         "unexpected version output: {}",
         String::from_utf8_lossy(&ver.stdout)
     );
@@ -418,4 +419,74 @@ fn cli_help_and_version_exit_zero() {
         "expected lsp in usage: {}",
         String::from_utf8_lossy(&help.stderr)
     );
+}
+
+#[test]
+fn v020_examples_compile_run_and_bad_cases_hold() {
+    let exe = env!("CARGO_BIN_EXE_jian");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. 单文件 v0.2.0 全景示例实跑通过
+    let qp = Command::new(exe)
+        .args(["run", "examples/quant_pipeline.jian"])
+        .current_dir(root)
+        .output()
+        .expect("run quant_pipeline");
+    assert!(
+        qp.status.success(),
+        "quant_pipeline failed:\n{}",
+        String::from_utf8_lossy(&qp.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&qp.stdout).contains("quant_pipeline v0.2.0 ok"),
+        "stdout: {}",
+        String::from_utf8_lossy(&qp.stdout)
+    );
+
+    // 2. 多文件冷热隔离工程 `examples/cold_hot_desk` 实跑 + tree + audit 全部通过
+    let desk_run = Command::new(exe)
+        .args(["run", "examples/cold_hot_desk"])
+        .current_dir(root)
+        .output()
+        .expect("run cold_hot_desk");
+    assert!(
+        desk_run.status.success(),
+        "cold_hot_desk run failed:\n{}",
+        String::from_utf8_lossy(&desk_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&desk_run.stdout).contains("cold_hot_desk v0.2.0 approved"),
+        "stdout: {}",
+        String::from_utf8_lossy(&desk_run.stdout)
+    );
+    let desk_audit = Command::new(exe)
+        .args(["audit", "examples/cold_hot_desk"])
+        .current_dir(root)
+        .output()
+        .expect("audit cold_hot_desk");
+    assert!(desk_audit.status.success());
+    let audit_out = String::from_utf8_lossy(&desk_audit.stdout);
+    assert!(audit_out.contains("core_state@1.0.0 [layer=state]"), "{audit_out}");
+    assert!(audit_out.contains("risk_hotfix@1.0.0 [layer=hotfix]"), "{audit_out}");
+
+    // 3. 新增反例精准命中预期诊断码
+    let hotfix_bad = Command::new(exe)
+        .args(["check", "--format", "json", "examples/bad_cases/hotfix_violation.jian"])
+        .current_dir(root)
+        .output()
+        .expect("check hotfix_violation");
+    assert!(!hotfix_bad.status.success());
+    let hb_out = String::from_utf8_lossy(&hotfix_bad.stdout);
+    assert!(hb_out.contains("E_HOTFIX_STATEFUL"), "{hb_out}");
+    assert!(hb_out.contains("E_HOTFIX_FORBIDDEN_EFFECT"), "{hb_out}");
+
+    let mv_bad = Command::new(exe)
+        .args(["check", "--format", "json", "examples/bad_cases/move_and_view_bug.jian"])
+        .current_dir(root)
+        .output()
+        .expect("check move_and_view_bug");
+    assert!(!mv_bad.status.success());
+    let mv_out = String::from_utf8_lossy(&mv_bad.stdout);
+    assert!(mv_out.contains("E_USE_AFTER_MOVE"), "{mv_out}");
+    assert!(mv_out.contains("E_STATE_VIEW_IMMUTABLE"), "{mv_out}");
 }

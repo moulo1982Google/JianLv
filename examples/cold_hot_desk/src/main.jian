@@ -1,0 +1,25 @@
+// 混合入口层：将冷态数据、只读热更风控与一等状态机装配运行
+
+import core_state::DeskState;
+import core_state::DeskOrder;
+import core_state::new_desk;
+import risk_hotfix::evaluate_order;
+
+fn main() -> Int reads [DeskState] uses [Console] {
+    let desk: DeskState = new_desk();
+    let order: DeskOrder = DeskOrder::Pending { qty: 3.00_qty };
+
+    let ev: DeskOrder::Event = evaluate_order(desk.as_view(), 3850.00_px);
+    let approved: Bool = match order.step(ev) {
+        Result::Ok(DeskOrder::Approved { qty }) => qty == 3.00_qty,
+        Result::Ok(DeskOrder::Pending { .. }) => false,
+        Result::Ok(DeskOrder::Rejected { .. }) => false,
+        Result::Err(_) => false,
+    };
+
+    if approved {
+        Console.println("cold_hot_desk v0.2.0 approved");
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,19 @@
+// 反例 5：状态机 step() 消费后继续复用 + 试图通过只读 StateView 修改冷状态 -> E_USE_AFTER_MOVE + E_STATE_VIEW_IMMUTABLE
+state Vault {
+    pub cash: I64,
+}
+
+state machine Gate {
+    initial state Open {}
+    terminal state Closed {}
+    event Shut {}
+    on Open + Shut -> Closed {}
+}
+
+fn bad_move_and_view(view: StateView<Vault>) -> I64 reads [Vault] uses [] {
+    view.cash = 999;
+    let g: Gate = Gate::Open {};
+    let _r1: Result<Gate, Gate::Error> = g.step(Gate::Event::Shut {});
+    let _r2: Result<Gate, Gate::Error> = g.step(Gate::Event::Shut {});
+    return view.cash;
+}

@@ -63,6 +63,13 @@
           }
         },
         {
+          "match": "\\b(struct|enum|unit)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.jian" },
+            "2": { "name": "entity.name.type.jian" }
+          }
+        },
+        {
           "match": "\\b(?:(initial|terminal)\\s+)?(state|event)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.jian" },
@@ -76,19 +83,27 @@
       "patterns": [
         {
           "name": "keyword.control.jian",
-          "match": "\\b(if|else|return|on|when|deny)\\b"
+          "match": "\\b(if|else|match|for|in|break|continue|return|on|when|deny)\\b"
         },
         {
           "name": "keyword.other.contract.jian",
-          "match": "\\b(uses|requires|ensures)\\b"
+          "match": "\\b(uses|reads|requires|ensures)\\b"
+        },
+        {
+          "name": "keyword.control.import.jian",
+          "match": "\\b(import|as|module|hotfix)\\b"
+        },
+        {
+          "name": "storage.modifier.jian",
+          "match": "\\b(pub|mut|initial|terminal)\\b"
         },
         {
           "name": "keyword.declaration.jian",
-          "match": "\\b(let|fn|effect|state|machine|initial|terminal|event)\\b"
+          "match": "\\b(let|fn|effect|state|machine|event|struct|enum|unit|suffix)\\b"
         },
         {
           "name": "variable.language.jian",
-          "match": "\\b(result|state|event)\\b"
+          "match": "\\b(result|state|event|pkg)\\b"
         }
       ]
     },
@@ -96,7 +111,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.jian",
-          "match": "\\b(Int|Bool|Str|Price|Qty|Bps)\\b"
+          "match": "\\b(Unit|Never|Int|I8|I16|I32|I64|I128|U8|U16|U32|U64|Bool|Str|Price|Qty|Notional|Bps|Fixed|Option|Result|Array|Slice|FixedStr|RingBuf|StateView)\\b"
         },
         {
           "name": "support.class.builtin.jian",
@@ -115,8 +130,12 @@
     "numbers": {
       "patterns": [
         {
+          "name": "constant.numeric.fixed.jian",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*_[A-Za-z][A-Za-z0-9_]*\\b"
+        },
+        {
           "name": "constant.numeric.integer.jian",
-          "match": "\\b[0-9][0-9_]*\\b"
+          "match": "\\b[0-9][0-9_]*(?:_[A-Za-z][A-Za-z0-9_]*)?\\b"
         }
       ]
     },

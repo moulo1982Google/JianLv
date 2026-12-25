@@ -1,0 +1,5 @@
+[package]
+name = "core_state"
+version = "1.0.0"
+kind = "lib"
+layer = "state"

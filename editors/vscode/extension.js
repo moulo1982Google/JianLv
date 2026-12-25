@@ -608,7 +608,7 @@ function runInIntegratedTerminal(binary, filePath, lang, localeFile, cwd) {
 }
 
 /**
- * v0.1.0 轻量级内联运行适配器（支持 F5 与 launch.json 配置运行）。
+ * v0.2.0 轻量级内联运行适配器（支持 F5 与 launch.json 配置运行）。
  * 说明：源码级断点、单步与状态机/协程帧检查规划于路线图 Step 7 (v0.8.0) DAP 正式落地。
  */
 class JianRunDebugAdapter {
@@ -672,7 +672,7 @@ class JianRunDebugAdapter {
           breakpoints: bps.map((bp) => ({
             verified: false,
             line: bp.line,
-            message: "v0.1.0 当前为运行模式，真实断点调试规划于路线图 Step 7 (v0.8.0)",
+            message: "v0.2.0 当前为运行模式，真实断点调试规划于路线图 Step 7 (v0.8.0)",
           })),
         });
         break;
@@ -718,7 +718,7 @@ class JianRunDebugAdapter {
 
     if (this.sawBreakpoints) {
       this.output(
-        "[Jian] 提示：当前 v0.1.0 F5 为运行模式，真实断点单步调试规划于 Step 7 (v0.8.0) DAP。\n",
+        "[Jian] 提示：当前 v0.2.0 F5 为运行模式，真实断点单步调试规划于 Step 7 (v0.8.0) DAP。\n",
         "console"
       );
     }

@@ -93,17 +93,18 @@ flowchart LR
 
 ## 2. 分阶段工程细则（`v0.1.0 -> v1.0.0`）
 
-### 2.0 当前已落地基线：`v0.1.0` + `Step 1A (cefd391)` 真实代码库实况
+### 2.0 当前已落地基线：`v0.2.0`（Step 1A + Step 1B 全量落地）真实代码库实况
 
-截至本版路线图修订，仓库 `d:\UGit\Rust\jian`（远端 `https://github.com/moulo1982Google/JianLv.git`）已完成 `v0.1.0` 与 **Step 1A (`cefd391`)** 全部能力（**Rust 零外部依赖、`#![forbid(unsafe_code)]`、`cargo test` 83/83 与 `clippy -D warnings` 全绿，并通过 `Gemini Carbon (High)` 设计两轮 + 实现四轮对抗评审签批**）：
+截至本版路线图修订，仓库 `d:\UGit\Rust\jian`（远端 `https://github.com/moulo1982Google/JianLv.git`）已完成 **`v0.2.0`（Step 1A `cefd391` + Step 1B `4600fc7`）** 全部能力（**Rust 零外部依赖、`#![forbid(unsafe_code)]`、`cargo test` 170+ 全绿与 `clippy -D warnings` 零告警，均通过 `Gemini Carbon (High)` 设计与实现双阶段多轮独立对抗评审签批**）：
 
 - **Step 1A 核心语言与前端**：精确位宽整数（`I8..I128`/`U8..U64`、`Int=I64`）、`10^8` 定点量纲与自定义 `unit`、广义区间精化、`struct` / 三态 `enum` / `Option` / `Result` + `?`、面向表达式的穷尽 `if`/`match`、栈容器（`Array`/`FixedStr`/`RingBuf`）、有界 `for` 循环、非逃逸 `Slice<T>` 静态健全性、`quant_core` 纯简律位级对拍测试与多语言诊断配置表（`locales/{zh,en}.messages` 100% 键一致）。
-- **内置 `jian lsp` 与本地 VS Code 插件（V0）**：零依赖 `src/lsp.rs`（容错解析补全、`::` 与 `.` 限定符、`F5` 运行与 `launch.json`、`jian-lang-0.1.0.vsix` 离线打包）；完整 DAP 源码断点调试规划于 Step 7 (`v0.8.0`)。
-- **工程防跑偏与规范基建**：仓根 `SKILL.md`、`AGENTS.md`（含 §5 双阶段 `Gemini Carbon (High)` 独立评审门禁）、`README.md`，以及全仓简体中文代码注释与 Git 提交规范。
+- **Step 1B 工程骨架、冷热隔离、一等状态机 Move 与 UI 测试网**：目录即模块防火墙、三档可见性与 6 类 `E_VISIBILITY_LEAK`、声明式 `Jian.toml`/确定性 `Jian.lock`（纯 Rust FIPS 180-4 SHA-256、MVS 不动点收敛与根可达性剪枝、`[workspace]`、`path`/`git`/`vendor`、`--offline`/`--frozen`、`allow_effects` 防火墙、冷态单主版本铁律）、`state module`/`hotfix module` 冷热隔离与非逃逸 `StateView<S>`、一等 `state machine` 与三档控制流敏感 Move 检查器、多包零碰撞 Rust 代码生成，以及 67 组中英双语 UI 黄金快照测试框架（`tests/ui/`）。
+- **内置 `jian lsp` 与本地 VS Code 插件（`0.2.0`）**：零依赖跨文件离线 `src/lsp.rs`（内存未存盘 overlay、跨文件跳转、可见性过滤补全、状态机与导入项补全、联动诊断刷新、`F5` 运行与 `jian-lang-0.2.0.vsix` 离线打包）；完整 DAP 源码断点调试规划于 Step 7 (`v0.8.0`)。
+- **工程防跑偏与规范基建**：仓根 `SKILL.md`、`AGENTS.md`（含 §5 双阶段独立评审与 §6 发版覆盖率红线）、`README.md`，以及全仓简体中文代码注释与 Git 提交规范。
 
 ---
 
-### 2.1 Step 1B (`v0.2.0` 核心骨架收官)：模块防火墙、`Jian.toml` / `Jian.lock`、冷热边界、一等状态机 Move 与 L1 UI 快照网
+### 2.1 Step 1B (`v0.2.0` ✅ 已完成)：模块防火墙、`Jian.toml` / `Jian.lock`、冷热边界、一等状态机 Move 与 L1 UI 快照网
 
 > **路线乙提速定案**：Step 1A（核心类型/定点/匹配/栈容器）已于 `cefd391` 收官；Step 1B 聚焦 **Step 2 (`Jian-MIR` / `.jbc` / `jian-vm`) 强依赖的四项工程骨架**，完成后即刻直扑 Step 2 造 VM。极简 `trait`、惰性 `Iterator` 与零配置 `jian fmt` 调整至 Step 3 贴着真实 `.jbc` 落地。
 
@@ -116,13 +117,13 @@ flowchart LR
 
 ### 2.2 Step 2 (`v0.3.0`)：`Jian-MIR`、无装箱 `.jbc` 校验器、`jian-vm` Tier-0、Cranelift 冒烟通路、无栈协程与单文件 `.exe`
 
-- **JIT 就绪确定性中端 `Jian-MIR` 与跨平台 `.jbc` 字节码**：从第一天起锁死**无装箱标量寄存器 + 编译期固定 `repr(C)` 扁平聚合布局 + 强类型定宽三地址指令 + 统一 `VMContext` 调用约定 + 热计数/安全点槽位**，并嵌入包导出接口签名哈希；单模块前端 `< 5ms`，正式退役外部 `rustc` 转译脚手架。
+- **JIT 就绪确定性中端 `Jian-MIR` 与跨平台 `.jbc` 字节码**：从第一天起锁死**无装箱标量寄存器 + 编译期固定 `repr(C)` 扁平聚合布局 + 强类型定宽三地址指令 + 统一 `VMContext` 调用约定 + 热计数/安全点槽位**，并嵌入包导出接口签名哈希与**冷态 `state` 布局指纹（Schema Hash）**——热更加载器硬拒任何变更冷态数据结构的增量包（动结构必须走停机/滚动重启，绝不做在线结构热迁移）；单模块前端 `< 5ms`，正式退役外部 `rustc` 转译脚手架。
 - **强制字节码校验器（Bytecode Verifier）**：加载任何 `.jbc`（含网络下发的热更包）前 100% 校验魔数、版本、寄存器类型安全、跳转边界、冷状态偏移与权限表。
 - **纯 Rust 寄存器虚拟机 `jian-vm`（Tier-0）+ Cranelift 极简冒烟通路 + 三态交付**：
   - **0-GC 冷状态区** + **单线程有界无栈协程池**（对接 `oneshot + host_wake`）+ **`std::host` 能力表**（`Console`/`Clock`/`Timer`/`Log`/`Process.spawn`/`Http`）+ **`with` 效应处理器与 WAL 录制回放**；
   - **Cranelift 极简冒烟通路**：在 Step 2 末直接拉通核心整数/定点/循环子集从 `.jbc` 到 `cranelift-jit` 原生码执行与基准对拍，当场实锤无装箱架构性能不返工；
   - **三态落地与全局缓存**：`jian run a.jian` 5ms 直跑（Tier-0 秒启）+ `jian build --exe` 5ms 单文件静态合并零依赖分发 + `~/.jian/cache/` 全局 `.jbc` 缓存。
-- **双里程碑与测试网 L3**：跑通真实 **Web Hello World (`examples/web_hello.jian`)**（含 `with` 无端口 Mock 单测）、产出独立 `hello.exe`，并上线 `cargo-fuzz` 畸形源码与恶意 `.jbc` 模糊测试（0 崩溃 / 0 越界）。
+- **双里程碑、性能靶心与测试网 L3**：跑通真实 **Web Hello World (`examples/web_hello.jian`)**（含 `with` 无端口 Mock 单测）、产出独立 `hello.exe`；建立基准测试擂台将 **PUC-Lua 5.4 与 LuaJIT** 列为首要正面靶心（Tier-0 强类型寄存器 VM 先压标准 Lua，Tier-1 Cranelift 方法 JIT 在游戏服真实业务负载下以零 trace 退化、零 GC 抖动正面超越 LuaJIT）；并上线 `cargo-fuzz` 畸形源码与恶意 `.jbc` 模糊测试（0 崩溃 / 0 越界）。
 
 ---
 

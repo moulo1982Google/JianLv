@@ -58,31 +58,41 @@
 
 ---
 
-## 现在做到哪了？（`v0.1.0` 原型可直接运行）
+## 现在做到哪了？（`v0.2.0` 核心语言与多文件冷热骨架已可直接运行）
 
-目前已完成**零外部依赖的 Rust 前端与引导原型（`v0.1.0`）**：
-* 完整的词法/语法分析器、类型与金融量纲检查（`Price` / `Qty` / `Bps<min..=max>`）、传递性 `uses [...]` 效应检查、一等 Typestate 状态机检查与可执行契约；
-* 外置中英文报错配置表（[`locales/zh.messages`](./locales/zh.messages) / [`locales/en.messages`](./locales/en.messages)），支持 `--lang zh|en`、`JIAN_LANG` 与 `--locale-file` 运行时替换；
-* 暂以安全 Rust 转译（`#![forbid(unsafe_code)]`）作为引导后端支持 `jian run`，将于 Step 2 正式切换为自研纯 Rust 虚拟机 `jian-vm`。
+目前已完成**零外部依赖的 Rust 前端、多文件包管理、冷热防火墙与引导编译器（`v0.2.0` · Step 1A + Step 1B 全量落地）**：
+* **精确类型、定点算术与零堆容器（Step 1A）**：精确位宽整数（`I8..I128` / `U8..U64`、`Int = I64`）、禁裸浮点与 `10^8` 定点量纲（`Price` / `Qty` / `Notional` 及自定义 `unit`）、广义区间精化（`Bps<min..=max>`）、`struct` / 三态 `enum` / `Option` / `Result` + `?`、面向表达式的穷尽 `if` / `match`、栈容器（`Array` / `FixedStr` / `RingBuf`）、有界 `for` 循环与非逃逸只读 `Slice<T>`；
+* **多文件模块防火墙与声明式包管理（Step 1B）**：目录即模块、三档可见性（私有 / `pub(pkg)` / `pub`）与 6 类签名防泄露、纯声明式 `Jian.toml` / 确定性 `Jian.lock`（内置纯 Rust FIPS 180-4 SHA-256）、`[workspace]`（含虚拟工作区与 `-p`）、`path` / `git` / `vendor`、迭代不动点 MVS + 根可达性剪枝、`allow_effects` 能力防火墙与冷态单主版本铁律；
+* **冷热物理隔离与一等状态机 Move 语义（Step 1B）**：`state module` / `hotfix module` 静态防火墙、冷块递归零堆穿透、只读非逃逸 `StateView<S>` + `reads [...]` 传递校验、一等 `state machine` 与三档控制流敏感 Move 检查器；
+* **双语诊断、跨文件 LSP 与测试网**：外置中英文报错配置表（[`locales/zh.messages`](./locales/zh.messages) / [`locales/en.messages`](./locales/en.messages)，100% 键对等，支持 `--lang zh|en`、`JIAN_LANG` 与 `--locale-file`）、跨文件离线 `jian lsp`、67 组中英双语 UI 黄金快照与 170+ 全绿测试；
+* 暂以安全 Rust 转译（`#![forbid(unsafe_code)]`）作为引导后端支持 `jian run`，将于 Step 2 正式切换为自研纯 Rust 寄存器虚拟机 `jian-vm`。
 
 ### 本地跑一下试试
 
 ```powershell
-# 跑全套测试（含中英文词条一致性校验与真实编译执行）
+# 跑全套测试（含双语词条一致性、67 组 UI 快照与真 rustc 端到端实跑）
 cargo test
 
-# 运行 Hello World
+# 运行单文件示例（Hello World 与 v0.2.0 量化全景示例）
 cargo run -- run examples/hello.jian
+cargo run -- run examples/quant_pipeline.jian
+
+# 运行多文件冷热隔离工程（core_state 冷块 + risk_hotfix 只读策略 + desk_app 入口）
+cargo run -- run examples/cold_hot_desk
+cargo run -- tree examples/cold_hot_desk
+cargo run -- audit examples/cold_hot_desk
 
 # 体验默认中文报错与英文/JSON 诊断输出
 cargo run -- check examples/futures_order.jian
 cargo run -- check examples/bad_cases/typestate_bug.jian
 cargo run -- check --lang en examples/bad_cases/effect_leak.jian
 cargo run -- check --format json examples/bad_cases/unit_and_range.jian
+cargo run -- check examples/bad_cases/hotfix_violation.jian
+cargo run -- check examples/bad_cases/move_and_view_bug.jian
 
-# 打包并安装 VS Code 插件（含语法高亮、实时中文红波浪线、悬停、大纲、跳转定义与一键运行）
+# 打包并安装 VS Code 插件（含 v0.2.0 语法高亮、跨文件 LSP 诊断、悬停、大纲、跳转定义与 F5 一键运行）
 node editors/vscode/scripts/package-vsix.mjs
-code --install-extension editors/vscode/jian-lang-0.1.0.vsix
+code --install-extension editors/vscode/jian-lang-0.2.0.vsix
 ```
 
 ---
@@ -93,19 +103,21 @@ code --install-extension editors/vscode/jian-lang-0.1.0.vsix
 
 | 阶段 | 版本 | 核心要干成什么 |
 | :--- | :--- | :--- |
-| **Step 1** | `v0.2.0` | 补齐 `struct` / `enum` / `match` / `Unit`、`10^8` 定点算术、一等状态机类型与 `state` / `hotfix` 模块边界 |
-| **Step 2** | `v0.3.0` | **开写纯 Rust 虚拟机 `jian-vm`（Tier-0 解释器）+ `.jbc` 字节码**，告别外部 `rustc`；接通宿主能力并跑通 **Web Hello World** |
-| **Step 3** | `v0.4.0` | **给 VM 装上内置 Cranelift JIT（Tier-1）**，把 `.jbc` 毫秒级编成原生机器码，跑 100 万轮解释器 vs JIT 零偏差对拍 |
-| **Step 4** | `v0.5.0` | **上线 5 毫秒在线热更引擎**（JIT 安全点换指针 + 隔离 Arena/有界步进 GC + 一键回滚），实测热更 Web 接口与量化策略 |
+| **Step 1（✅ 已完成）** | `v0.2.0` | `struct` / `enum` / `match` / `10^8` 定点 / 栈容器、多文件模块与包防火墙、冷热隔离与 `StateView`、一等状态机 Move 语义与双语 UI 测试网 |
+| **Step 2** | `v0.3.0` | **开写纯 Rust 寄存器虚拟机 `jian-vm`（Tier-0）+ `.jbc` 字节码**，告别外部 `rustc`；冷态布局指纹锁死（动结构禁止热更）；接通宿主能力跑通 **Web Hello World**，正面立榜对拍 PUC-Lua / LuaJIT |
+| **Step 3** | `v0.4.0` | **给 VM 装上内置 Cranelift JIT（Tier-1）+ `--aot` 共用编译**，把 `.jbc` 毫秒级编成原生机器码，跑 100 万轮解释器 vs JIT 零偏差对拍，实战负载正面干翻 LuaJIT |
+| **Step 4** | `v0.5.0` | **上线 5 毫秒在线热更引擎**（冷态布局指纹强校验 + JIT 安全点换指针 + 隔离 Arena/有界步进 GC + 一键回滚），实测热更 Web 接口与量化策略 |
 | **Step 5–6** | `v0.6.0–0.7.0` | 接入可判定 SMT 静态证明，自动证明风控契约与状态机守卫完备性，并把已证明的运行时断言直接从 `.jbc` 里擦掉 |
-| **Step 7–9** | `v0.8.0–1.0.0` | 函数级增量编译 + LSP + AI 自动修复闭环 → 打包可嵌入 `rust_quant` 与 `TiangZ` 的 `jian-vm` SDK + 跨热更回放 → 冻结 1.0 规范与 72 小时压测验收 |
+| **Step 7–9** | `v0.8.0–1.0.0` | 函数级增量编译 + LSP + DAP 源码断点调试 + AI 自动修复闭环 → 打包可嵌入 `rust_quant` 与 `TiangZ` 的 `jian-vm` SDK + 跨热更回放 → 冻结 1.0 规范与 72 小时压测验收 |
 
 ---
 
 ## 仓库文档导航
 
-* [`SKILL.md`](./SKILL.md)：当前版本合法语法速查表（写 `.jian` 前先看这页，防跑偏）
-* [`AGENTS.md`](./AGENTS.md)：仓库协作规矩、全中文注释/提交规范与验证门禁
-* [`docs/design-0.1.0.md`](./docs/design-0.1.0.md)：`v0.1.0` 原型详细设计文档
-* [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)：`v0.1.0 -> v1.0.0` 九阶段工程路线图（Rev.4 · 一核三态与纯 Rust VM/JIT/无栈协程定案版）
+* [`SKILL.md`](./SKILL.md)：当前 `v0.2.0` 合法语法速查表（写 `.jian` 前先看这页，防跑偏）
+* [`AGENTS.md`](./AGENTS.md)：仓库协作规矩、全中文注释/提交规范、独立评审与发版覆盖率门禁
+* [`docs/design-0.1.0.md`](./docs/design-0.1.0.md)：`v0.1.0` 初始原型设计规范
+* [`docs/design/step-1a-core-types-and-fixed-point.md`](./docs/design/step-1a-core-types-and-fixed-point.md)：Step 1A 核心类型、定点算术与栈容器设计规格
+* [`docs/design/step-1b-modules-state-hotfix-and-ui-tests.md`](./docs/design/step-1b-modules-state-hotfix-and-ui-tests.md)：Step 1B 模块包管理、冷热隔离、一等状态机与 UI 测试网设计规格（Rev.3）
+* [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)：`v0.1.0 -> v1.0.0` 九阶段工程路线图（Rev.5 · 一核三态、JIT 分层、包防火墙与零过程宏定案版）
 * [`locales/`](./locales)：外置中英文报错配置表
