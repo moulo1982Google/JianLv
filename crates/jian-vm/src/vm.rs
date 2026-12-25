@@ -8,6 +8,10 @@
 //! - 单态化 `<const CHECK_FUEL: bool, const TRACK_STATS: bool>` 擦除默认热路径 Fuel 与统计分支；
 //! - 所有后向跳转（`target <= pc`）与 `Call` 在 `CHECK_FUEL` 模式下均触发安全点，杜绝恶意死循环。
 
+use crate::abi::{
+    decode_ptr_raw, decode_slice_raw, encode_ptr, encode_slice, IntWidth, OPT_SLICE_NONE,
+    REGION_COLD, REGION_STACK,
+};
 use crate::diag::{Diagnostic, Span};
 use crate::i18n::MessageCatalog;
 use crate::jbc::{
@@ -15,22 +19,24 @@ use crate::jbc::{
     CmpCond, IntMethodOp, JbcFunc, JbcModule, Opcode, RegTy, TrapKind,
 };
 use crate::jbc_verify::VerifiedModule;
+use crate::jit_hook::{
+    ExecutionTier, FnCompileState, JitEngineStats, JitSourceMap, ResolvedJitLocation, Tier1Engine,
+};
 use crate::layout::{
     verify_cold_schema_entries, ColdSchemaEntry, LayoutId, LayoutKind, TypeLayout,
 };
-use crate::abi::{decode_ptr_raw, encode_ptr, IntWidth, REGION_COLD, REGION_STACK};
 pub use crate::vm_coro::{AsyncEffectOutcome, AsyncHost, CoroHandle, CoroStep};
 use crate::vm_coro::{CoroSlot, PendingAwaitTarget};
+pub use crate::vm_jit_bridge::JitOpError;
 pub use crate::vm_marshal::marshal_cold_host_val_for_layouts;
 use std::collections::HashMap;
 use std::io::Write;
+use std::ops::Deref;
 
 /// 固定内存区硬上限：1 GiB（严格小于 `u32::MAX`，确保 32 位偏移编码与未来 JIT 基址绝对安全）。
 pub const MAX_VM_ARENA_BYTES: usize = 1024 * 1024 * 1024;
 /// 单线程有界无栈协程池最大并发槽位硬上限（与规格书 §3.5 对齐）。
 pub const MAX_COROUTINES_HARD_LIMIT: usize = 65_536;
-
-const OPT_SLICE_NONE: u64 = 3u64 << 62;
 
 /// 虚拟机资源与运行模式配置。
 #[derive(Clone, Debug)]
@@ -42,6 +48,8 @@ pub struct VmConfig {
     pub fuel_limit: Option<u64>,
     pub enable_hot_counters: bool,
     pub track_stats: bool,
+    /// 分层执行策略（默认 `ExecutionTier::Tier0`，不干扰 B4 冷启动与无 JIT 构建）。
+    pub exec_tier: ExecutionTier,
     /// 单线程有界无栈协程池最大并发槽位数（默认 1024，硬上限 65_536）。
     pub max_coroutines: usize,
     /// 单个协程私有栈上限字节数（默认 64 KiB）。
@@ -64,6 +72,7 @@ impl Default for VmConfig {
             fuel_limit: None,
             enable_hot_counters: false,
             track_stats: false,
+            exec_tier: ExecutionTier::Tier0,
             max_coroutines: 1024,
             max_coro_stack_bytes: 64 * 1024,
             max_coro_regs: 4096,
@@ -441,8 +450,9 @@ pub fn verify_cold_schema_compatibility(
 }
 
 /// 帧返回值内部表示（覆盖标量、`I128` 寄存器对与 `Void`）。
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RawRet {
+/// 内部原始寄存器返回值载体（跨 Tier-0 / Tier-1 / AOT 共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawRet {
     Void,
     Val(u64),
     I128(u64, u64),
@@ -672,8 +682,8 @@ pub fn fast_mul_fixed_bps(va: i64, vb: i64) -> Option<i64> {
 
 // ==================== 纯 Rust 虚拟机实例 ====================
 
-/// `jian-vm` Tier-0 寄存器虚拟机实例。
-pub struct Vm {
+/// `jian-vm` 虚拟机核心状态载体（与可选 `Tier1Engine` 拆分存储，支持零 `Option::take` 重入安全借用）。
+pub struct VmCore {
     pub(crate) module: VerifiedModule,
     /// 每函数预解码静态元数据（零运行时查表热路径支撑）。
     fast_fns: Vec<FastFuncMeta>,
@@ -702,14 +712,187 @@ pub struct Vm {
     pub(crate) coro_pool: Vec<CoroSlot>,
     pub(crate) coro_pool_bytes_used: usize,
     pub(crate) in_flight_coros: usize,
-    /// 函数热点执行计数（Step 2B/3 懒 JIT 预留）。
+    /// 函数热点执行计数（驱动 `ExecutionTier::Tiered` 懒 JIT 升级）。
     pub hot_counters: Vec<u64>,
     /// 可选执行统计。
     pub stats: VmStats,
 }
 
+/// `jian-vm` 寄存器虚拟机实例（持有 `core: VmCore` 与可选 `Tier1Engine` 分层后端）。
+pub struct Vm {
+    pub(crate) core: VmCore,
+    tier1: Option<Box<dyn Tier1Engine>>,
+}
+
+impl Deref for Vm {
+    type Target = VmCore;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
 impl Vm {
     /// 从已校验的 `VerifiedModule` 创建虚拟机（一次性固定分配三区内存，永不重迁）。
+    pub fn new(module: VerifiedModule, config: VmConfig) -> Result<Self, Box<Diagnostic>> {
+        Ok(Self {
+            core: VmCore::new(module, config)?,
+            tier1: None,
+        })
+    }
+
+    /// 挂载 Tier-1 引擎（实时 Cranelift JIT 或 `--aot` 加载器）并切换执行策略。
+    pub fn attach_tier1(&mut self, engine: Box<dyn Tier1Engine>, tier: ExecutionTier) {
+        self.core.config.exec_tier = tier;
+        self.tier1 = Some(engine);
+    }
+
+    /// 卸载当前挂载的 Tier-1 引擎并将策略切回 `ExecutionTier::Tier0`。
+    pub fn detach_tier1(&mut self) -> Option<Box<dyn Tier1Engine>> {
+        self.core.config.exec_tier = ExecutionTier::Tier0;
+        self.tier1.take()
+    }
+
+    /// 预编译当前模块全部合格函数至已挂载的 Tier-1 引擎（供冷核零延迟启动与零堆窗口预热）。
+    pub fn precompile_tier1(&mut self) -> Result<usize, String> {
+        let Some(eng) = self.tier1.as_deref() else {
+            return Ok(0);
+        };
+        eng.compile_all(&self.core.module)
+    }
+
+    /// 获取已挂载 Tier-1 引擎的运行与编译统计。
+    pub fn tier1_stats(&self) -> Option<JitEngineStats> {
+        self.tier1.as_deref().map(Tier1Engine::stats)
+    }
+
+    /// 查询指定 `fn_id` 的硬件精确 `JitSourceMap`。
+    pub fn tier1_source_map(&self, fn_id: usize) -> Option<JitSourceMap> {
+        self.tier1.as_deref().and_then(|e| e.source_map(fn_id))
+    }
+
+    /// 按原生机器码绝对地址反查源码位置。
+    pub fn lookup_native_addr(&self, addr: usize) -> Option<ResolvedJitLocation> {
+        self.tier1
+            .as_deref()
+            .and_then(|e| e.lookup_native_addr(addr))
+    }
+
+    /// 借用底层可变 `VmCore`（高级嵌入场景）。
+    pub fn core_mut(&mut self) -> &mut VmCore {
+        &mut self.core
+    }
+
+    /// 重置剩余 Fuel 配额。
+    pub fn reset_fuel(&mut self, fuel: Option<u64>) {
+        self.core.reset_fuel(fuel);
+    }
+
+    /// 在冷态内存区分配一块受 `ColdSchema` 守卫保护的持久状态块并返回句柄。
+    pub fn alloc_cold_state(
+        &mut self,
+        layout_id: LayoutId,
+        init_bytes: Option<&[u8]>,
+    ) -> Result<ColdHandle, Box<Diagnostic>> {
+        self.core.alloc_cold_state(layout_id, init_bytes)
+    }
+
+    /// 将经全字段精化与布局校验的外部字节覆盖写入指定冷态块。
+    pub fn write_cold_bytes(&mut self, handle: &ColdHandle, bytes: &[u8]) -> Result<(), String> {
+        self.core.write_cold_bytes(handle, bytes)
+    }
+
+    /// 执行入口 `main() -> I64` 并返回退出码。
+    pub fn run_main(&mut self, host: &mut dyn HostHandler) -> Result<i64, VmTrapError> {
+        self.core.run_main_with_tier1(host, self.tier1.as_deref())
+    }
+
+    /// 按函数名查找并调用导出函数。
+    pub fn call_by_name(
+        &mut self,
+        fn_name: &str,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+    ) -> Result<HostVal, VmTrapError> {
+        self.core
+            .call_by_name_with_tier1(fn_name, args, host, self.tier1.as_deref())
+    }
+
+    /// 按 `FnId` 调用任意模块函数（标量与 `ColdView` 实参 `<= 16` 槽零堆分配）。
+    pub fn call(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+    ) -> Result<HostVal, VmTrapError> {
+        self.core
+            .call_with_tier1(fn_id, args, host, self.tier1.as_deref())
+    }
+
+    /// 冷路径受检零堆分配原始调用入口（严格校验非异步、无 `sret`、槽数与全形参 `RegTy` 安全不变量）。
+    pub fn call_raw(
+        &mut self,
+        fn_id: u32,
+        raw_args: &[u64],
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        self.core
+            .call_raw_with_tier1(fn_id, raw_args, host, self.tier1.as_deref())
+    }
+
+    /// 按函数名调用受检零堆分配原始入口。
+    pub fn call_by_name_raw(
+        &mut self,
+        fn_name: &str,
+        raw_args: &[u64],
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        self.core
+            .call_by_name_raw_with_tier1(fn_name, raw_args, host, self.tier1.as_deref())
+    }
+
+    /// 按函数名启动一个有界无栈协程。
+    pub fn spawn_coro_by_name(
+        &mut self,
+        fn_name: &str,
+        args: &[VmArg<'_>],
+        host: &mut dyn AsyncHost,
+    ) -> Result<CoroStep, VmTrapError> {
+        self.core
+            .spawn_coro_by_name_with_tier1(fn_name, args, host, self.tier1.as_deref())
+    }
+
+    /// 启动一个 `IS_ASYNC` 函数的有界无栈协程。
+    pub fn spawn_coro(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn AsyncHost,
+    ) -> Result<CoroStep, VmTrapError> {
+        self.core
+            .spawn_coro_with_tier1(fn_id, args, host, self.tier1.as_deref())
+    }
+
+    /// 用外部宿主回传结果唤醒挂起中的协程。
+    pub fn resume_coro(
+        &mut self,
+        handle: CoroHandle,
+        outcome: Result<HostVal, String>,
+        host: &mut dyn AsyncHost,
+    ) -> Result<CoroStep, VmTrapError> {
+        self.core
+            .resume_coro_with_tier1(handle, outcome, host, self.tier1.as_deref())
+    }
+
+    /// 取消挂起中的协程并立即释放其帧池槽位与内存配额。
+    pub fn cancel_coro(&mut self, handle: CoroHandle) -> bool {
+        self.core.cancel_coro(handle)
+    }
+}
+
+impl VmCore {
+    /// 从已校验的 `VerifiedModule` 创建核心虚拟机状态（一次性固定分配三区内存，永不重迁）。
     pub fn new(module: VerifiedModule, config: VmConfig) -> Result<Self, Box<Diagnostic>> {
         if config.max_stack_bytes > MAX_VM_ARENA_BYTES
             || config.max_cold_bytes > MAX_VM_ARENA_BYTES
@@ -820,6 +1003,53 @@ impl Vm {
     /// 返回当前运行期活跃 `with` 处理器链表节点数（用于监控与防泄漏回归断言）。
     pub fn active_handler_node_count(&self) -> usize {
         self.handler_nodes.len()
+    }
+
+    /// 检查布局 ID 是否登记了冷态 Schema（供 `call_raw` 校验使用）。
+    #[inline]
+    pub(crate) fn has_cold_schema(&self, lid: LayoutId) -> bool {
+        self.cold_schema_by_layout.contains_key(&lid)
+    }
+
+    /// 全调用点统一分层决策与按需懒编译升级（闭环 M-04）。
+    #[inline]
+    pub(crate) fn maybe_promote_tier1<'t>(
+        &mut self,
+        f_idx: usize,
+        tier1: Option<&'t dyn Tier1Engine>,
+    ) -> Option<&'t dyn Tier1Engine> {
+        let eng = tier1?;
+        match self.config.exec_tier {
+            ExecutionTier::Tier0 => None,
+            ExecutionTier::JitEager => match eng.fn_state(f_idx) {
+                FnCompileState::Compiled => Some(eng),
+                FnCompileState::Ineligible => None,
+                FnCompileState::Uncompiled => match eng.ensure_compiled(&self.module, f_idx) {
+                    Ok(true) => Some(eng),
+                    Ok(false) | Err(_) => None,
+                },
+            },
+            ExecutionTier::Tiered { hot_threshold } => match eng.fn_state(f_idx) {
+                FnCompileState::Compiled => Some(eng),
+                FnCompileState::Ineligible => None,
+                FnCompileState::Uncompiled => {
+                    let count = if let Some(c) = self.hot_counters.get_mut(f_idx) {
+                        *c = c.saturating_add(1);
+                        *c
+                    } else {
+                        0
+                    };
+                    if count >= hot_threshold {
+                        match eng.ensure_compiled(&self.module, f_idx) {
+                            Ok(true) => Some(eng),
+                            Ok(false) | Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
     }
 
     /// 重置剩余 Fuel 配额。
@@ -1004,8 +1234,12 @@ impl Vm {
         Ok(())
     }
 
-    /// 执行入口 `main() -> I64` 并返回退出码。
-    pub fn run_main(&mut self, host: &mut dyn HostHandler) -> Result<i64, VmTrapError> {
+    /// 执行入口 `main() -> I64` 并返回退出码（支持分层 Tier-1 调度）。
+    pub(crate) fn run_main_with_tier1(
+        &mut self,
+        host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
+    ) -> Result<i64, VmTrapError> {
         let entry_id = self.module.module().entry_fn_id;
         if (self.module.module().flags & crate::jbc::jbc_flags::HAS_MAIN) == 0
             || (entry_id as usize) >= self.module.module().functions.len()
@@ -1017,7 +1251,7 @@ impl Vm {
                 fuel_limit: None,
             });
         }
-        match self.call(entry_id, &[], host)? {
+        match self.call_with_tier1(entry_id, &[], host, tier1)? {
             HostVal::I64(v) => Ok(v),
             other => Err(VmTrapError {
                 trap: VmTrap::HostError(format!("main returned non-I64 value: {other:?}")),
@@ -1028,12 +1262,13 @@ impl Vm {
         }
     }
 
-    /// 按函数名查找并调用导出函数。
-    pub fn call_by_name(
+    /// 按函数名查找并调用导出函数（支持分层 Tier-1 调度）。
+    pub(crate) fn call_by_name_with_tier1(
         &mut self,
         fn_name: &str,
         args: &[VmArg<'_>],
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<HostVal, VmTrapError> {
         let fn_id = self
             .module
@@ -1047,41 +1282,142 @@ impl Vm {
                     Vec::new(),
                 )
             })? as u32;
-        self.call(fn_id, args, host)
+        self.call_with_tier1(fn_id, args, host, tier1)
     }
 
-    /// 按 `FnId` 调用任意模块函数（自动处理参数封送、冷态句柄 Schema 核验与 `sret` 聚合回传）。
-    pub fn call(
+    /// 按函数名调用受检零堆分配原始入口。
+    pub(crate) fn call_by_name_raw_with_tier1(
+        &mut self,
+        fn_name: &str,
+        raw_args: &[u64],
+        host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
+    ) -> Result<RawRet, VmTrapError> {
+        let fn_id = self
+            .module
+            .module()
+            .functions
+            .iter()
+            .position(|f| f.name == fn_name)
+            .ok_or_else(|| {
+                VmTrapError::new(
+                    VmTrap::HostError(format!("function '{fn_name}' not found")),
+                    Vec::new(),
+                )
+            })? as u32;
+        self.call_raw_with_tier1(fn_id, raw_args, host, tier1)
+    }
+
+    /// 受检零堆分配原始入口（验证非异步、无 `sret`、槽数与全形参 `RegTy` 合法性）。
+    pub(crate) fn call_raw_with_tier1(
         &mut self,
         fn_id: u32,
-        args: &[VmArg<'_>],
+        raw_args: &[u64],
         host: &mut dyn HostHandler,
-    ) -> Result<HostVal, VmTrapError> {
-        let m = self.module.module();
-        let f = m.functions.get(fn_id as usize).ok_or_else(|| {
-            VmTrapError::new(
-                VmTrap::HostError(format!("invalid fn_id F{fn_id}")),
-                Vec::new(),
-            )
-        })?;
-        if (f.fn_flags & crate::jbc::fn_flags::IS_ASYNC) != 0 {
+        tier1: Option<&dyn Tier1Engine>,
+    ) -> Result<RawRet, VmTrapError> {
+        let pslots = {
+            let m = self.module.module();
+            let f = m.functions.get(fn_id as usize).ok_or_else(|| {
+                VmTrapError::new(
+                    VmTrap::HostError(format!("invalid fn_id F{fn_id}")),
+                    Vec::new(),
+                )
+            })?;
+            if (f.fn_flags & crate::jbc::fn_flags::IS_ASYNC) != 0 {
+                return Err(VmTrapError::new(
+                    VmTrap::HostError(format!(
+                        "async function '{}' (F{fn_id}) cannot be invoked via sync call_raw",
+                        f.name
+                    )),
+                    Vec::new(),
+                ));
+            }
+            if f.has_sret {
+                return Err(VmTrapError::new(
+                    VmTrap::HostError(format!(
+                        "sret function '{}' (F{fn_id}) cannot be invoked via call_raw; use Vm::call",
+                        f.name
+                    )),
+                    Vec::new(),
+                ));
+            }
+            f.param_reg_slots as usize
+        };
+        if raw_args.len() != pslots {
             return Err(VmTrapError::new(
                 VmTrap::HostError(format!(
-                    "async function '{}' (F{fn_id}) cannot be invoked via sync Vm::call; use spawn_coro",
-                    f.name
+                    "F{fn_id}: expected {pslots} raw arg slots, got {}",
+                    raw_args.len()
                 )),
                 Vec::new(),
             ));
         }
-        let pslots = f.param_reg_slots as usize;
-        let has_sret = f.has_sret;
-        let sret_lid = f.sret_layout_id;
-        let ret_rt = f.ret_reg_ty;
-        let param_tys: Vec<RegTy> = f.reg_types[..pslots].to_vec();
+        for (i, &val) in raw_args.iter().enumerate() {
+            let rt = self.module.module().functions[fn_id as usize].reg_types[i];
+            if let Err(t) = self.validate_raw_arg(rt, val) {
+                return Err(VmTrapError::new(t, Vec::new()));
+            }
+        }
+        if self.config.fuel_limit.is_some() {
+            self.fuel_remaining = self.config.fuel_limit.unwrap_or(0);
+        }
+        self.invoke_entry(fn_id, raw_args, host, tier1)
+    }
 
-        // 统计宿主侧逻辑实参数量（不含隐藏 sret，且 I128 占 2 槽算 1 参）
+    /// 按 `FnId` 调用任意模块函数（自动处理参数封送、冷态句柄校验与 `sret` 回传；标量/`ColdView` 实参 `<= 16` 槽 0 堆分配）。
+    pub(crate) fn call_with_tier1(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
+    ) -> Result<HostVal, VmTrapError> {
+        let (pslots, has_sret, sret_lid, ret_rt) = {
+            let m = self.module.module();
+            let f = m.functions.get(fn_id as usize).ok_or_else(|| {
+                VmTrapError::new(
+                    VmTrap::HostError(format!("invalid fn_id F{fn_id}")),
+                    Vec::new(),
+                )
+            })?;
+            if (f.fn_flags & crate::jbc::fn_flags::IS_ASYNC) != 0 {
+                return Err(VmTrapError::new(
+                    VmTrap::HostError(format!(
+                        "async function '{}' (F{fn_id}) cannot be invoked via sync Vm::call; use spawn_coro",
+                        f.name
+                    )),
+                    Vec::new(),
+                ));
+            }
+            (
+                f.param_reg_slots as usize,
+                f.has_sret,
+                f.sret_layout_id,
+                f.ret_reg_ty,
+            )
+        };
+
+        // 统计宿主侧逻辑实参数量（不含隐藏 sret，且 I128 占 2 槽算 1 参）；<= 16 槽零堆分配
         let saved_stack_top = self.stack_top;
-        let mut marshaled: Vec<u64> = Vec::with_capacity(pslots);
+        let mut small_args = [0u64; 16];
+        let mut small_len = 0usize;
+        let mut heap_args: Vec<u64> = if pslots > 16 {
+            Vec::with_capacity(pslots)
+        } else {
+            Vec::new()
+        };
+        macro_rules! push_marshaled {
+            ($v:expr) => {{
+                let val: u64 = $v;
+                if pslots <= 16 {
+                    small_args[small_len] = val;
+                    small_len += 1;
+                } else {
+                    heap_args.push(val);
+                }
+            }};
+        }
         let mut sret_stack_info: Option<(usize, usize)> = None;
 
         let mut slot_i = 0usize;
@@ -1091,20 +1427,15 @@ impl Vm {
             let al = (sret_lay.align as usize).max(1);
             let off = self
                 .alloc_temp_stack(sz, al)
-                .map_err(|t| VmTrapError {
-                    trap: t,
-                    backtrace: Vec::new(),
-                index_oob: None,
-                fuel_limit: None,
-                })?;
+                .map_err(|t| VmTrapError::new(t, Vec::new()))?;
             sret_stack_info = Some((off, sz));
-            marshaled.push(encode_ptr(REGION_STACK, off));
+            push_marshaled!(encode_ptr(REGION_STACK, off));
             slot_i = 1;
         }
 
         let mut arg_idx = 0usize;
         while slot_i < pslots {
-            let rt = param_tys[slot_i];
+            let rt = self.module.module().functions[fn_id as usize].reg_types[slot_i];
             let Some(arg) = args.get(arg_idx) else {
                 self.stack_top = saved_stack_top;
                 return Err(VmTrapError::new(
@@ -1138,7 +1469,7 @@ impl Vm {
                             Vec::new(),
                         ));
                     }
-                    marshaled.push(encode_ptr(REGION_COLD, ch.offset));
+                    push_marshaled!(encode_ptr(REGION_COLD, ch.offset));
                     slot_i += 1;
                 }
                 (RegTy::StateView(lid), VmArg::Val(hv)) => {
@@ -1154,13 +1485,13 @@ impl Vm {
                         .alloc_temp_stack(b.len(), align)
                         .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                     self.stack_mem[off..off + b.len()].copy_from_slice(&b);
-                    marshaled.push(encode_ptr(REGION_STACK, off));
+                    push_marshaled!(encode_ptr(REGION_STACK, off));
                     slot_i += 1;
                 }
                 (RegTy::I128Lo, VmArg::Val(HostVal::I128(v))) => {
                     let bits = *v as u128;
-                    marshaled.push(bits as u64);
-                    marshaled.push((bits >> 64) as u64);
+                    push_marshaled!(bits as u64);
+                    push_marshaled!((bits >> 64) as u64);
                     slot_i += 2;
                 }
                 (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(hv)) => {
@@ -1176,7 +1507,7 @@ impl Vm {
                         .alloc_temp_stack(b.len(), align)
                         .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                     self.stack_mem[off..off + b.len()].copy_from_slice(&b);
-                    marshaled.push(encode_ptr(REGION_STACK, off));
+                    push_marshaled!(encode_ptr(REGION_STACK, off));
                     slot_i += 1;
                 }
                 (
@@ -1211,20 +1542,15 @@ impl Vm {
                         .alloc_temp_stack(data.len(), el_align)
                         .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                     self.stack_mem[off..off + data.len()].copy_from_slice(data);
-                    marshaled.push(encode_slice(REGION_STACK, *len, off));
+                    push_marshaled!(encode_slice(REGION_STACK, *len, off));
                     slot_i += 1;
                 }
                 (rt, VmArg::Val(hv)) => {
                     match self.marshal_scalar_host_val(rt, hv) {
-                        Ok(raw) => marshaled.push(raw),
+                        Ok(raw) => push_marshaled!(raw),
                         Err(msg) => {
                             self.stack_top = saved_stack_top;
-                            return Err(VmTrapError {
-                                trap: VmTrap::HostError(msg),
-                                backtrace: Vec::new(),
-                index_oob: None,
-                fuel_limit: None,
-                            });
+                            return Err(VmTrapError::new(VmTrap::HostError(msg), Vec::new()));
                         }
                     }
                     slot_i += 1;
@@ -1253,7 +1579,12 @@ impl Vm {
             self.fuel_remaining = self.config.fuel_limit.unwrap_or(0);
         }
 
-        let res = self.invoke_entry(fn_id, &marshaled, host);
+        let init_slice: &[u64] = if pslots <= 16 {
+            &small_args[..small_len]
+        } else {
+            &heap_args
+        };
+        let res = self.invoke_entry(fn_id, init_slice, host, tier1);
         let out = match res {
             Ok(raw_ret) => {
                 if let Some((off, sz)) = sret_stack_info {
@@ -1262,12 +1593,7 @@ impl Vm {
                         .map_err(|t| VmTrapError::new(t, Vec::new()))
                 } else {
                     self.unmarshal_scalar_ret(ret_rt, raw_ret)
-                        .map_err(|t| VmTrapError {
-                            trap: t,
-                            backtrace: Vec::new(),
-                index_oob: None,
-                fuel_limit: None,
-                        })
+                        .map_err(|t| VmTrapError::new(t, Vec::new()))
                 }
             }
             Err(e) => Err(e),
@@ -1342,21 +1668,29 @@ impl Vm {
         h
     }
 
-    fn invoke_entry(
+    pub(crate) fn invoke_entry(
         &mut self,
         fn_id: u32,
         init_args: &[u64],
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, VmTrapError> {
         let check_fuel = self.config.fuel_limit.is_some();
         let track_stats = self.config.track_stats;
+        if !track_stats {
+            if let Some(eng) = self.maybe_promote_tier1(fn_id as usize, tier1) {
+                return eng
+                    .execute_sync(self, fn_id as usize, init_args, host)
+                    .map_err(|e| *e);
+            }
+        }
         if track_stats {
-            self.exec_fn_dispatch_stats(fn_id, init_args, check_fuel, host)
+            self.exec_fn_dispatch_stats(fn_id, init_args, check_fuel, host, tier1)
         } else if check_fuel {
-            self.exec_fn_dispatch::<true>(fn_id, init_args, host)
+            self.exec_fn_dispatch::<true>(fn_id, init_args, host, tier1)
                 .map_err(|e| *e)
         } else {
-            self.exec_fn_dispatch::<false>(fn_id, init_args, host)
+            self.exec_fn_dispatch::<false>(fn_id, init_args, host, tier1)
                 .map_err(|e| *e)
         }
     }
@@ -1367,6 +1701,7 @@ impl Vm {
         init_args: &[u64],
         check_fuel: bool,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, VmTrapError> {
         if self.call_depth >= self.config.max_call_depth {
             return Err(VmTrapError {
@@ -1459,7 +1794,16 @@ impl Vm {
         }
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
-        let res = self.exec_frame_wide(f_idx, saved_reg_top, num_regs, frame_base, check_fuel, true, host);
+        let res = self.exec_frame_wide(
+            f_idx,
+            saved_reg_top,
+            num_regs,
+            frame_base,
+            check_fuel,
+            true,
+            host,
+            tier1,
+        );
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
@@ -1481,6 +1825,7 @@ impl Vm {
         fn_id: u32,
         init_args: &[u64],
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, Box<VmTrapError>> {
         if self.call_depth >= self.config.max_call_depth {
             return Err(Self::trap_boxed(VmTrap::StackOverflow));
@@ -1537,7 +1882,9 @@ impl Vm {
         self.reg_top = new_reg_top;
         self.call_depth += 1;
 
-        if self.config.enable_hot_counters {
+        if self.config.enable_hot_counters
+            && !matches!(self.config.exec_tier, ExecutionTier::Tiered { .. })
+        {
             if let Some(c) = self.hot_counters.get_mut(f_idx) {
                 *c = c.saturating_add(1);
             }
@@ -1546,7 +1893,7 @@ impl Vm {
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
         let res = if num_regs <= 256 {
-            self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host)
+            self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host, tier1)
         } else {
             self.exec_frame_wide(
                 f_idx,
@@ -1556,6 +1903,7 @@ impl Vm {
                 CHECK_FUEL,
                 false,
                 host,
+                tier1,
             )
             .map_err(Box::new)
         };
@@ -1576,8 +1924,9 @@ impl Vm {
         reg_base: usize,
         frame_base: usize,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, Box<VmTrapError>> {
-        self.run_loop_fast_pinned::<CHECK_FUEL>(f_idx, reg_base, frame_base, host)
+        self.run_loop_fast_pinned::<CHECK_FUEL>(f_idx, reg_base, frame_base, host, tier1)
     }
 
     #[cold]
@@ -1645,6 +1994,7 @@ impl Vm {
         reg_base: usize,
         frame_base: usize,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
         op: u8,
         ins: u64,
         pc: usize,
@@ -1656,6 +2006,7 @@ impl Vm {
             reg_base,
             frame_base,
             host,
+            tier1,
         };
         ctx.exec_non_branch_op(op, ins, pc, num_regs).map_err(Box::new)
     }
@@ -1669,6 +2020,7 @@ impl Vm {
         reg_base: usize,
         frame_base: usize,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, Box<VmTrapError>> {
         let mut pc: usize = 0;
         let mut since_safepoint: u64 = 0;
@@ -2461,7 +2813,7 @@ impl Vm {
                         }
                         pc += 1;
                     } else {
-                        self.exec_cold_op_at(f_idx, reg_base, frame_base, host, op, ins, pc)?;
+                        self.exec_cold_op_at(f_idx, reg_base, frame_base, host, tier1, op, ins, pc)?;
                         code = &self.module.module().functions[f_idx].code;
                         meta = &self.fast_fns[f_idx].meta;
                         const64 = &self.module.module().const64;
@@ -2630,7 +2982,7 @@ impl Vm {
                         }
                         pc += 1;
                     } else {
-                        self.exec_cold_op_at(f_idx, reg_base, frame_base, host, op, ins, pc)?;
+                        self.exec_cold_op_at(f_idx, reg_base, frame_base, host, tier1, op, ins, pc)?;
                         code = &self.module.module().functions[f_idx].code;
                         meta = &self.fast_fns[f_idx].meta;
                         const64 = &self.module.module().const64;
@@ -2703,6 +3055,7 @@ impl Vm {
                             reg_base + arg_base as usize,
                             pslots,
                             host,
+                            tier1,
                         )
                         .map_err(|e| self.append_frame_at(f_idx, e, pc))?;
 
@@ -2746,7 +3099,7 @@ impl Vm {
                     return Ok(RawRet::Void);
                 }
                 _ => {
-                    self.exec_cold_op_at(f_idx, reg_base, frame_base, host, op, ins, pc)?;
+                    self.exec_cold_op_at(f_idx, reg_base, frame_base, host, tier1, op, ins, pc)?;
                     code = &self.module.module().functions[f_idx].code;
                     meta = &self.fast_fns[f_idx].meta;
                     const64 = &self.module.module().const64;
@@ -2773,6 +3126,7 @@ impl Vm {
         check_fuel: bool,
         track_stats: bool,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, VmTrapError> {
         let mut ctx = FrameCtx {
             vm: self,
@@ -2780,11 +3134,13 @@ impl Vm {
             reg_base,
             frame_base,
             host,
+            tier1,
         };
         ctx.run_loop_wide(num_regs, check_fuel, track_stats)
     }
 
-    /// 供宽路径 / 统计模式 / 协程同步子调用通用的子帧启动（零泛型副本膨胀）。
+    /// 供宽路径 / 统计模式 / 协程同步子调用通用的子帧启动（支持分层 Tier-1 升级，零泛型副本膨胀）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn exec_subcall_wide(
         &mut self,
         callee_id: u32,
@@ -2793,7 +3149,21 @@ impl Vm {
         check_fuel: bool,
         track_stats: bool,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, VmTrapError> {
+        if !track_stats {
+            if let Some(eng) = self.maybe_promote_tier1(callee_id as usize, tier1) {
+                return eng
+                    .execute_sync_from_reg_window(
+                        self,
+                        callee_id as usize,
+                        caller_arg_abs_start,
+                        pslots,
+                        host,
+                    )
+                    .map_err(|e| *e);
+            }
+        }
         if self.call_depth >= self.config.max_call_depth {
             return Err(VmTrapError {
                 trap: VmTrap::StackOverflow,
@@ -2887,7 +3257,9 @@ impl Vm {
         }
         self.reg_top = new_reg_top;
         self.call_depth += 1;
-        if self.config.enable_hot_counters {
+        if self.config.enable_hot_counters
+            && !matches!(self.config.exec_tier, ExecutionTier::Tiered { .. })
+        {
             if let Some(c) = self.hot_counters.get_mut(f_idx) {
                 *c = c.saturating_add(1);
             }
@@ -2905,10 +3277,10 @@ impl Vm {
         let saved_active_handler = self.active_handler;
         let res = if !track_stats && num_regs <= 256 {
             if check_fuel {
-                self.exec_frame_fast::<true>(f_idx, saved_reg_top, frame_base, host)
+                self.exec_frame_fast::<true>(f_idx, saved_reg_top, frame_base, host, tier1)
                     .map_err(|e| *e)
             } else {
-                self.exec_frame_fast::<false>(f_idx, saved_reg_top, frame_base, host)
+                self.exec_frame_fast::<false>(f_idx, saved_reg_top, frame_base, host, tier1)
                     .map_err(|e| *e)
             }
         } else {
@@ -2920,6 +3292,7 @@ impl Vm {
                 check_fuel,
                 track_stats,
                 host,
+                tier1,
             )
         };
         self.call_depth -= 1;
@@ -2932,14 +3305,24 @@ impl Vm {
         res
     }
 
-    /// 供 `Call` 热路径直接从调用方连续寄存器窗口 `[caller_reg_base + arg_base ..]` 启动子帧。
+    /// 供 `Call` 热路径直接从调用方连续寄存器窗口 `[caller_reg_base + arg_base ..]` 启动子帧（支持分层 Tier-1 升级）。
     fn exec_subcall<const CHECK_FUEL: bool>(
         &mut self,
         callee_id: u32,
         caller_arg_abs_start: usize,
         pslots: usize,
         host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<RawRet, Box<VmTrapError>> {
+        if let Some(eng) = self.maybe_promote_tier1(callee_id as usize, tier1) {
+            return eng.execute_sync_from_reg_window(
+                self,
+                callee_id as usize,
+                caller_arg_abs_start,
+                pslots,
+                host,
+            );
+        }
         if self.call_depth >= self.config.max_call_depth {
             return Err(Self::trap_boxed(VmTrap::StackOverflow));
         }
@@ -2996,7 +3379,9 @@ impl Vm {
         self.reg_top = new_reg_top;
         self.call_depth += 1;
 
-        if self.config.enable_hot_counters {
+        if self.config.enable_hot_counters
+            && !matches!(self.config.exec_tier, ExecutionTier::Tiered { .. })
+        {
             if let Some(c) = self.hot_counters.get_mut(f_idx) {
                 *c = c.saturating_add(1);
             }
@@ -3005,7 +3390,7 @@ impl Vm {
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
         let res = if num_regs <= 256 {
-            self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host)
+            self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host, tier1)
         } else {
             self.exec_frame_wide(
                 f_idx,
@@ -3015,6 +3400,7 @@ impl Vm {
                 CHECK_FUEL,
                 false,
                 host,
+                tier1,
             )
             .map_err(Box::new)
         };
@@ -3032,7 +3418,7 @@ impl Vm {
     // ==================== 内存安全读写与结构比对（纵深防御零 panic） ====================
 
     #[inline(always)]
-    fn mem_read(&self, region: u8, off: usize, len: usize) -> Result<&[u8], VmTrap> {
+    pub(crate) fn mem_read(&self, region: u8, off: usize, len: usize) -> Result<&[u8], VmTrap> {
         let end = off.checked_add(len).ok_or(VmTrap::Unreachable)?;
         match region {
             REGION_STACK => self.stack_mem.get(off..end).ok_or(VmTrap::Unreachable),
@@ -3245,13 +3631,13 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn mem_write_fill(&mut self, region: u8, off: usize, len: usize, val: u8) -> Result<(), VmTrap> {
+    pub(crate) fn mem_write_fill(&mut self, region: u8, off: usize, len: usize, val: u8) -> Result<(), VmTrap> {
         self.mem_write(region, off, len)?.fill(val);
         Ok(())
     }
 
     #[inline]
-    fn copy_mem(
+    pub(crate) fn copy_mem(
         &mut self,
         dst_region: u8,
         dst_off: usize,
@@ -3310,7 +3696,7 @@ impl Vm {
     }
 
     #[inline]
-    fn write_init_variant(
+    pub(crate) fn write_init_variant(
         &mut self,
         region: u8,
         off: usize,
@@ -3407,7 +3793,7 @@ impl Vm {
     }
 
     #[inline]
-    fn store_leaf_at(
+    pub(crate) fn store_leaf_at(
         &mut self,
         region: u8,
         off: usize,
@@ -3465,7 +3851,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn write_option_scalar(
+    pub(crate) fn write_option_scalar(
         &mut self,
         opt_ptr: u64,
         opt_lid: LayoutId,
@@ -3501,7 +3887,7 @@ impl Vm {
     }
 
     /// 结构化深度递归比对（含 `POD_BITWISE_EQ` 快速路径、动态 `Str` 内容比对、`RingBuf` FIFO 逻辑比对与和类型按当前标签比对）。
-    fn agg_eq_at(
+    pub(crate) fn agg_eq_at(
         &self,
         lid: LayoutId,
         reg_a: u8,
@@ -3724,7 +4110,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn slice_eq(&self, elem_lid: LayoutId, a_bits: u64, b_bits: u64) -> Result<bool, VmTrap> {
+    pub(crate) fn slice_eq(&self, elem_lid: LayoutId, a_bits: u64, b_bits: u64) -> Result<bool, VmTrap> {
         let (ra, la, oa) = decode_slice(a_bits)?;
         let (rb, lb, ob) = decode_slice(b_bits)?;
         if la != lb {
@@ -3770,11 +4156,12 @@ struct RingBufMeta {
 }
 
 pub(crate) struct FrameCtx<'a> {
-    pub(crate) vm: &'a mut Vm,
+    pub(crate) vm: &'a mut VmCore,
     pub(crate) f_idx: usize,
     pub(crate) reg_base: usize,
     pub(crate) frame_base: usize,
     pub(crate) host: &'a mut dyn HostHandler,
+    pub(crate) tier1: Option<&'a dyn Tier1Engine>,
 }
 
 impl FrameCtx<'_> {
@@ -3982,6 +4369,7 @@ impl FrameCtx<'_> {
                             check_fuel,
                             track_stats,
                             self.host,
+                            self.tier1,
                         )
                         .map_err(|e| self.append_frame(e, pc))?;
                     match (ret_rt, ret) {
@@ -5758,7 +6146,7 @@ impl FrameCtx<'_> {
             }
             let prev_active = self.vm.active_handler;
             self.vm.active_handler = parent_h;
-            let call_res = self.vm.invoke_entry(h_fn_id, &full_args, self.host);
+            let call_res = self.vm.invoke_entry(h_fn_id, &full_args, self.host, self.tier1);
             self.vm.active_handler = prev_active;
             let ret = call_res.map_err(|e| self.append_frame(e, pc))?;
             return match (ret_rt, ret) {
@@ -5835,7 +6223,7 @@ pub(crate) const fn align_up_usize(val: usize, align: usize) -> Option<usize> {
 }
 
 #[inline(always)]
-const fn decode_ptr(bits: u64) -> Result<(u8, usize), VmTrap> {
+pub(crate) const fn decode_ptr(bits: u64) -> Result<(u8, usize), VmTrap> {
     match decode_ptr_raw(bits) {
         Some(v) => Ok(v),
         None => Err(VmTrap::Unreachable),
@@ -5843,21 +6231,11 @@ const fn decode_ptr(bits: u64) -> Result<(u8, usize), VmTrap> {
 }
 
 #[inline(always)]
-const fn encode_slice(region: u8, len: usize, byte_off: usize) -> u64 {
-    (((region as u64) & 0x3) << 62)
-        | (((len as u64) & 0x3FFF_FFFF) << 32)
-        | ((byte_off as u64) & 0xFFFF_FFFF)
-}
-
-#[inline(always)]
-const fn decode_slice(bits: u64) -> Result<(u8, usize, usize), VmTrap> {
-    let region = (bits >> 62) as u8;
-    if region > 1 {
-        return Err(VmTrap::Unreachable);
+pub(crate) const fn decode_slice(bits: u64) -> Result<(u8, usize, usize), VmTrap> {
+    match decode_slice_raw(bits) {
+        Some(v) => Ok(v),
+        None => Err(VmTrap::Unreachable),
     }
-    let len = ((bits >> 32) & 0x3FFF_FFFF) as usize;
-    let off = (bits & 0xFFFF_FFFF) as usize;
-    Ok((region, len, off))
 }
 
 #[inline(always)]
@@ -6221,7 +6599,7 @@ pub(crate) const fn eval_cmp_u64(cond: u8, a: u64, b: u64) -> bool {
 }
 
 #[inline]
-const fn encode_i128_for_width(w: IntWidth, v: i128) -> (u64, u64) {
+pub(crate) const fn encode_i128_for_width(w: IntWidth, v: i128) -> (u64, u64) {
     match w {
         IntWidth::I8 => (((v as i8) as i64) as u64, 0),
         IntWidth::I16 => (((v as i16) as i64) as u64, 0),
@@ -6235,7 +6613,7 @@ const fn encode_i128_for_width(w: IntWidth, v: i128) -> (u64, u64) {
     }
 }
 
-fn eval_narrow_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Result<u64, VmTrap> {
+pub(crate) fn eval_narrow_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Result<u64, VmTrap> {
     macro_rules! signed_op {
         ($ty:ty) => {{
             let x = a as $ty;
@@ -6295,7 +6673,7 @@ fn eval_narrow_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Result<u64, VmTr
     }
 }
 
-fn eval_narrow_neg(w: IntWidth, a: u64) -> Result<u64, VmTrap> {
+pub(crate) fn eval_narrow_neg(w: IntWidth, a: u64) -> Result<u64, VmTrap> {
     match w {
         IntWidth::I8 => (a as i8)
             .checked_neg()
@@ -6313,7 +6691,7 @@ fn eval_narrow_neg(w: IntWidth, a: u64) -> Result<u64, VmTrap> {
     }
 }
 
-fn eval_int_method(w: IntWidth, op: IntMethodOp, a: u64, b: u64) -> Result<u64, VmTrap> {
+pub(crate) fn eval_int_method(w: IntWidth, op: IntMethodOp, a: u64, b: u64) -> Result<u64, VmTrap> {
     macro_rules! signed_m {
         ($ty:ty) => {{
             let x = a as $ty;
@@ -6369,7 +6747,7 @@ fn eval_int_method(w: IntWidth, op: IntMethodOp, a: u64, b: u64) -> Result<u64, 
     }
 }
 
-fn eval_int_checked_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Option<u64> {
+pub(crate) fn eval_int_checked_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Option<u64> {
     macro_rules! signed_c {
         ($ty:ty) => {{
             let x = a as $ty;
@@ -6411,7 +6789,7 @@ fn eval_int_checked_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Option<u64>
     }
 }
 
-fn eval_int_checked_abs(w: IntWidth, a: u64) -> Option<u64> {
+pub(crate) fn eval_int_checked_abs(w: IntWidth, a: u64) -> Option<u64> {
     match w {
         IntWidth::I8 => (a as i8).checked_abs().map(|r| (r as i64) as u64),
         IntWidth::I16 => (a as i16).checked_abs().map(|r| (r as i64) as u64),

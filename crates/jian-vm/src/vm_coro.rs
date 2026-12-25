@@ -8,10 +8,11 @@
 
 use crate::abi::{encode_ptr, REGION_STACK};
 use crate::jbc::{dec_br, dec_call, dec_op_raw, dec_ri, dec_rrr, fn_flags, RegTy};
+use crate::jit_hook::{JitCoroSegmentOutcome, Tier1Engine};
 use crate::layout::LayoutId;
 use crate::vm::{
     align_up_usize, eval_cmp_i64, eval_cmp_u64, rel_target, split_i128, CaptureHost, FrameCtx,
-    HandlerNode, HostHandler, HostVal, RawRet, TrapFrame, Vm, VmArg, VmTrap, VmTrapError,
+    HandlerNode, HostHandler, HostVal, RawRet, TrapFrame, VmArg, VmCore, VmTrap, VmTrapError,
 };
 
 /// 代际防 ABA 协程句柄。
@@ -112,7 +113,7 @@ pub(crate) struct CoroSlot {
     pub(crate) instance: Option<CoroInstance>,
 }
 
-impl Vm {
+impl VmCore {
     /// 当前处于挂起等待中的活跃协程数量（热更排空数学判据 `in_flight_coroutines() == 0`）。
     pub fn in_flight_coroutines(&self) -> usize {
         self.in_flight_coros
@@ -135,12 +136,13 @@ impl Vm {
         }
     }
 
-    /// 按函数名启动一个有界无栈协程。
-    pub fn spawn_coro_by_name(
+    /// 按函数名启动一个有界无栈协程（支持挂载 Tier-1 分段执行）。
+    pub(crate) fn spawn_coro_by_name_with_tier1(
         &mut self,
         fn_name: &str,
         args: &[VmArg<'_>],
         host: &mut dyn AsyncHost,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<CoroStep, VmTrapError> {
         let fn_id = self
             .module
@@ -154,15 +156,16 @@ impl Vm {
                     Vec::new(),
                 )
             })? as u32;
-        self.spawn_coro(fn_id, args, host)
+        self.spawn_coro_with_tier1(fn_id, args, host, tier1)
     }
 
     /// 启动一个 `IS_ASYNC` 函数的有界无栈协程（顶层 `sret` 与聚合入参全部分配于私有 `coro.stack_mem`）。
-    pub fn spawn_coro(
+    pub(crate) fn spawn_coro_with_tier1(
         &mut self,
         fn_id: u32,
         args: &[VmArg<'_>],
         host: &mut dyn AsyncHost,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<CoroStep, VmTrapError> {
         let (pslots, has_sret, sret_lid, ret_rt, param_tys, num_regs, frame_bytes, is_async) = {
             let m = self.module.module();
@@ -338,15 +341,16 @@ impl Vm {
             return Err(e);
         }
 
-        self.drive_coro(handle, inst, saved_vm, false, host)
+        self.drive_coro(handle, inst, saved_vm, false, host, tier1)
     }
 
-    /// 用外部宿主回传结果唤醒挂起中的协程。
-    pub fn resume_coro(
+    /// 用外部宿主回传结果唤醒挂起中的协程（支持挂载 Tier-1 分段恢复）。
+    pub(crate) fn resume_coro_with_tier1(
         &mut self,
         handle: CoroHandle,
         outcome: Result<HostVal, String>,
         host: &mut dyn AsyncHost,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<CoroStep, VmTrapError> {
         let Some(slot) = self.coro_pool.get_mut(handle.slot as usize) else {
             return Err(VmTrapError::new(VmTrap::InvalidCoroHandle, Vec::new()));
@@ -390,7 +394,7 @@ impl Vm {
             return Err(e);
         }
 
-        self.drive_coro(handle, inst, saved_vm, true, host)
+        self.drive_coro(handle, inst, saved_vm, true, host, tier1)
     }
 
     fn swap_in_coro(&mut self, inst: &mut CoroInstance) -> SavedVmBuffers {
@@ -576,6 +580,7 @@ impl Vm {
         saved_vm: SavedVmBuffers,
         _resumed: bool,
         host: &mut dyn AsyncHost,
+        tier1: Option<&dyn Tier1Engine>,
     ) -> Result<CoroStep, VmTrapError> {
         let check_fuel = self.config.fuel_limit.is_some();
         let mut since_safepoint: u64 = 0;
@@ -584,7 +589,7 @@ impl Vm {
             let Some(top_idx) = inst.frames.len().checked_sub(1) else {
                 break Err(VmTrapError::new(VmTrap::Unreachable, Vec::new()));
             };
-            let (f_idx, pc, reg_base, num_regs, frame_base, active_handler) = {
+            let (f_idx, mut pc, reg_base, num_regs, frame_base, mut active_handler) = {
                 let fr = &inst.frames[top_idx];
                 (
                     fr.f_idx,
@@ -597,14 +602,107 @@ impl Vm {
             };
             self.active_handler = active_handler;
 
-            let ins = match self.module.module().functions[f_idx].code.get(pc).copied() {
+            let mut ins = match self.module.module().functions[f_idx].code.get(pc).copied() {
                 Some(i) => i,
                 None => break Err(self.build_coro_trap(&inst.frames, VmTrap::Unreachable)),
             };
+            let mut op = dec_op_raw(ins);
+
+            // 分段 JIT 恢复：当前指令非 AwaitEffect/AwaitCall 且满足分层策略时切入原生码执行，
+            // 遇 Await* 精确同步 active_handler 与 since_safepoint 后无缝落入下方单步挂起逻辑（闭环 C-02 & C-03）。
+            if op != 0xA7 && op != 0xA8 {
+                if let Some(eng) = self.maybe_promote_tier1(f_idx, tier1) {
+                    match eng.resume_coro_segment(
+                        self,
+                        f_idx,
+                        pc,
+                        reg_base,
+                        frame_base,
+                        since_safepoint,
+                        host,
+                    ) {
+                        Ok(JitCoroSegmentOutcome::SuspendAtAwait {
+                            pc: await_pc,
+                            since_safepoint: new_since,
+                        }) => {
+                            inst.frames[top_idx].active_handler = self.active_handler;
+                            active_handler = self.active_handler;
+                            since_safepoint = new_since;
+                            inst.frames[top_idx].pc = await_pc;
+                            pc = await_pc;
+                            ins = match self.module.module().functions[f_idx].code.get(pc).copied()
+                            {
+                                Some(i) => i,
+                                None => {
+                                    break Err(
+                                        self.build_coro_trap(&inst.frames, VmTrap::Unreachable)
+                                    )
+                                }
+                            };
+                            op = dec_op_raw(ins);
+                        }
+                        Ok(JitCoroSegmentOutcome::Returned {
+                            ret: raw_ret,
+                            since_safepoint: new_since,
+                        }) => {
+                            inst.frames[top_idx].active_handler = self.active_handler;
+                            since_safepoint = new_since;
+                            let popped = inst.frames.pop().unwrap();
+                            self.reg_top = popped.saved_reg_top;
+                            self.stack_top = popped.saved_stack_top;
+                            self.handler_nodes.truncate(popped.saved_handler_len);
+                            self.call_depth = inst.frames.len() as u32;
+
+                            if let Some(caller) = inst.frames.last() {
+                                self.active_handler = caller.active_handler;
+                                let cbase = caller.reg_base;
+                                match (popped.caller_ret_rt, raw_ret) {
+                                    (RegTy::Void, RawRet::Void) => {}
+                                    (RegTy::I128Lo, RawRet::I128(lo, hi)) => {
+                                        self.reg_stack[cbase + popped.caller_dst as usize] = lo;
+                                        self.reg_stack[cbase + popped.caller_dst as usize + 1] = hi;
+                                    }
+                                    (_, RawRet::Val(v)) => {
+                                        self.reg_stack[cbase + popped.caller_dst as usize] = v;
+                                    }
+                                    _ => {
+                                        break Err(self.build_coro_trap(
+                                            &inst.frames,
+                                            VmTrap::Unreachable,
+                                        ))
+                                    }
+                                }
+                                continue;
+                            } else {
+                                let hv = if let Some((off, sz, lid)) = inst.root_sret {
+                                    let bytes = self.stack_mem[off..off + sz].to_vec();
+                                    match self.unmarshal_layout_to_host_val(lid, &bytes) {
+                                        Ok(v) => v,
+                                        Err(t) => break Err(VmTrapError::new(t, Vec::new())),
+                                    }
+                                } else {
+                                    match self.unmarshal_scalar_ret(inst.root_ret_rt, raw_ret) {
+                                        Ok(v) => v,
+                                        Err(t) => break Err(VmTrapError::new(t, Vec::new())),
+                                    }
+                                };
+                                break Ok(CoroLoopResult::Ready(hv));
+                            }
+                        }
+                        Err(mut e) => {
+                            let bt = self
+                                .build_coro_trap(&inst.frames[..top_idx], VmTrap::Unreachable)
+                                .backtrace;
+                            e.backtrace.extend(bt);
+                            break Err(*e);
+                        }
+                    }
+                }
+            }
+
             if check_fuel {
                 since_safepoint += 1;
             }
-            let op = dec_op_raw(ins);
 
             match op {
                 0x40 => {
@@ -760,6 +858,7 @@ impl Vm {
                         check_fuel,
                         self.config.track_stats,
                         host,
+                        tier1,
                     ) {
                         Ok(r) => r,
                         Err(mut e) => {
@@ -981,6 +1080,7 @@ impl Vm {
                             reg_base,
                             frame_base,
                             host,
+                            tier1,
                         };
                         ctx.exec_non_branch_op(op, ins, pc, num_regs)
                     };

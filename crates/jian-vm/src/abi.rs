@@ -200,3 +200,26 @@ pub const fn decode_ptr_raw(bits: u64) -> Option<(u8, usize)> {
     }
     Some((region, (bits & 0xFFFF_FFFF) as usize))
 }
+
+/// `Option<Slice<T>>` 空值哨兵编码（高 2 位 `region == 3`，合法切片仅使用 `0 | 1`）。
+pub const OPT_SLICE_NONE: u64 = 3u64 << 62;
+
+/// 将 `(region, len, byte_off)` 编码为 64 位紧致切片值（供 Tier-0 VM 与 Tier-1 JIT/AOT 共享唯一真源）。
+#[inline(always)]
+pub const fn encode_slice(region: u8, len: usize, byte_off: usize) -> u64 {
+    (((region as u64) & 0x3) << 62)
+        | (((len as u64) & 0x3FFF_FFFF) << 32)
+        | ((byte_off as u64) & 0xFFFF_FFFF)
+}
+
+/// 解码 64 位紧致切片值；非法区域位（`> 1`）返回 `None`。
+#[inline(always)]
+pub const fn decode_slice_raw(bits: u64) -> Option<(u8, usize, usize)> {
+    let region = (bits >> 62) as u8;
+    if region > 1 {
+        return None;
+    }
+    let len = ((bits >> 32) & 0x3FFF_FFFF) as usize;
+    let off = (bits & 0xFFFF_FFFF) as usize;
+    Some((region, len, off))
+}

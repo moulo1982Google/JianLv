@@ -9,10 +9,10 @@
 use crate::abi::IntWidth;
 use crate::layout::{FieldDesc, LayoutId, LayoutKind, TypeLayout};
 use crate::vm::{
-    combine_i128, read_u64_le, validate_external_bytes_for_layouts, HostVal, Vm, VmTrap,
+    combine_i128, read_u64_le, validate_external_bytes_for_layouts, HostVal, VmCore, VmTrap,
 };
 
-impl Vm {
+impl VmCore {
     /// 将指定布局的扁平字节按需解封为 `HostVal`：含 `Str` 走结构化递归解封，纯 POD 沿用 `HostVal::Bytes`。
     pub(crate) fn unmarshal_layout_to_host_val(
         &self,
