@@ -1,15 +1,15 @@
 ---
 name: jian-lang
-description: 简律 (Jian) v0.2.0 (Step 1B) 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义与编译器开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器前必须读取，防止语法幻觉、遗漏模块防火墙/冷热隔离/Move 边界或破坏多语言配置表与文档同步。
+description: 简律 (Jian) v0.3.0 (Step 2B) 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
 ---
 
-# Jian (简律) v0.2.0 (Step 1B) · AI 编写与演进规范 (`SKILL.md`)
+# Jian (简律) v0.3.0 (Step 2B) · AI 编写与演进规范 (`SKILL.md`)
 
 > 定位：Jian 是不在大语言模型预训练语料中的新生 AI-First 语言。写 `.jian` 源码、多包工程或改 `jian` 编译器前，**严格以本文件为唯一速查真源**，禁止凭 Rust / Go / TypeScript / Python 习惯脑补语法。
 
 ---
 
-## 一、`.jian` 源码硬语法速查（Step 1B 唯一合法子集）
+## 一、`.jian` 源码硬语法速查（`v0.3.0` / Step 2B 唯一合法子集）
 
 ### 1. 内置类型体系与三档所有权（零裸浮点，禁止 `f64` / `f32` / `as` 截断）
 
@@ -38,10 +38,22 @@ description: 简律 (Jian) v0.2.0 (Step 1B) 语言编写、多文件工程、冷
   - `state` 层严禁直接或经 `normal` 跳板间接依赖 `hotfix`（`E_STATE_DEPENDS_ON_HOTFIX`）；
   - `hotfix` 层严禁声明/构造/按值持有冷态或状态机或调用 `.step()`（须通过 `StateView<S>` 只读观测并返回事件），且严禁直接/别名/传递调用高危效应 `Fs`/`Process`/`Net`/`RawSocket`/`UnsafeHost`（`E_HOTFIX_FORBIDDEN_EFFECT`）。
 
-### 4. 控制流与默认 Move 规则
+### 4. 控制流、默认 Move、无栈协程与词法 `with` 处理器
 
 - 表达式 `if / else if / else`、穷尽 `match`（全 Copy 字段解构 Move 值为只读借用不消费；含 Move 绑定则消费）、有界 `for`（`start..end`、`start..=end`、`item in coll`）。
 - Move 类型按值使用即转移；`let mut` 裸变量可整体重赋复活（部分字段赋值不复活）；禁止部分移出 Move 字段（`E_PARTIAL_MOVE_FORBIDDEN`）、禁止容器移出/隐式克隆 Move 元素（`E_MOVE_OUT_OF_CONTAINER`）、禁止 `[expr; N >= 2]` 重复 Move（`E_MOVE_IN_ARRAY_REPEAT`）、禁止借用期移动（`E_MOVE_WHILE_BORROWED`）、禁止在 `requires`/`ensures`/`when` 守卫消费 Move 变量；`let _: MoveTy = x;` 显式消费销毁。
+- **有界无栈协程（`async fn` / `await`）**：
+  - 仅在普通/`hotfix` 模块声明 `async fn` 及 `effect` 内的 `async fn` 方法；`state module` 与 `state machine` 内严禁 `async fn`/`await`（`E_ASYNC_IN_STATE_MODULE`）；
+  - 同步函数及 `requires`/`ensures`/`when` 中严禁 `await`（`E_AWAIT_IN_SYNC_FN`）；调用异步函数或异步效应方法必须紧邻 `await`（`E_ASYNC_CALL_MUST_AWAIT`，无一等 `Future` 值），对同步调用写 `await` 报 `E_AWAIT_NON_ASYNC`；
+  - 静态封杀业务 `await *.sleep(...)` / `async fn sleep`（`E_ASYNC_FORBIDDEN_SLEEP`，统一改用 `std::host::Timer` 事件调度）；
+  - 非逃逸 `StateView<S>` / `Slice<T>` 严禁作为 `async fn` 形参或跨 `await` 挂起点保持活跃（`E_AWAIT_HOLDING_VIEW_OR_SLICE`）；`async fn` 内严禁声明、构造或持有 `StateBlock` / `state machine`（`E_ASYNC_FORBIDDEN_STATE_OR_SM`）。
+- **词法效应处理器（`with <Effect> { ... } in { ... }`）**：
+  - 在作用域内局部拦截并消除目标效应依赖，处理器方法必须与效应声明 1:1 匹配（`E_WITH_MISSING_METHOD` / `E_WITH_UNKNOWN_METHOD` / `E_WITH_SIG_MISMATCH`）；
+  - 处理器方法**仅允许捕获外层不可变标量原语或 `Str`**，严禁捕获 `let mut`、聚合类型、Move 类型或视图/切片（`E_WITH_CAPTURE_FORBIDDEN`）；
+  - `hotfix module` 同样受高危效应防火墙约束，禁止 `with` 拦截或调用 `Process`/`Fs`/`Net`/`RawSocket`/`UnsafeHost`。
+- **零文件内置虚拟宿主包 `std::host`**：
+  - 仅当显式 `import std::host [as h];`、`import std::host::Sym [as A];` 或 `import std::host::{ Http, HttpReq, Timer };` 时按需激活（与用户自定义同名 `effect` 零冲突）；
+  - 提供 `Console`、`Clock`、`Log`、`Timer`（`schedule_ms` / `cancel` / `async next_expired`）、`Process`（`spawn`，`hotfix` 禁入）、`Http`（`listen` / `local_port` / `async next_req` / `respond` / `close`）与结构体 `HttpReq { req_id: U64, method: Str, path: Str, body: Str }`。
 
 ---
 
@@ -65,17 +77,20 @@ description: 简律 (Jian) v0.2.0 (Step 1B) 语言编写、多文件工程、冷
 # 1. 静态检查（支持单文件、工程目录或 Jian.toml）
 cargo run --quiet -- check --format json <file.jian|dir|Jian.toml> [--lang zh|en] [--offline] [--frozen]
 
-# 2. 编译为安全 Rust 源码或跨平台 .jbc 字节码
-cargo run --quiet -- compile [--emit rust|jbc] <file.jian|dir|Jian.toml> -o <out.rs|out.jbc> [-p <pkg>]
+# 2. 编译为安全 Rust 源码或跨平台 .jbc v0.2 字节码（支持全局 ~/.jian/cache 与 --no-cache）
+cargo run --quiet -- compile [--emit rust|jbc] [--no-cache] <file.jian|dir|Jian.toml> -o <out.rs|out.jbc> [-p <pkg>]
 
-# 3. 直接运行（默认使用纯 Rust Tier-0 虚拟机 jian-vm，可选 --backend rust 与 --fuel N）
-cargo run --quiet -- run [--backend vm|rust] [--fuel N] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
+# 3. 零 rustc/链接器打包单文件可执行体（JIAN_EXE_V1 52B 尾标 + SHA-256 自校验）
+cargo run --quiet -- build --exe [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out_exe> [-p <pkg>] [--offline] [--frozen]
 
-# 4. 字节码独立强制校验与人类可读反汇编
+# 4. 直接运行（默认纯 Rust Tier-0 虚拟机 jian-vm + StdHost/HostLoop；支持 --fuel、--wal-record/--wal-replay 与 --backend vm|rust|jit）
+cargo run --quiet -- run [--backend vm|rust|jit] [--fuel N] [--wal-record <f.jwal>|--wal-replay <f.jwal>] [--no-cache] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
+
+# 5. 字节码独立强制校验与人类可读反汇编
 cargo run --quiet -- verify [--format json|text] [--lang zh|en] <file.jbc>
 cargo run --quiet -- disasm <file.jbc>
 
-# 5. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
+# 6. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
 cargo run --quiet -- lock [dir|Jian.toml]
 cargo run --quiet -- tree [dir|Jian.toml] [--duplicates]
 cargo run --quiet -- audit [dir|Jian.toml]
@@ -85,13 +100,15 @@ cargo run --quiet -- lsp --lang zh
 
 ---
 
-## 五、编译器演进与文档同步铁律（改 `src/*.rs` 时必守）
+## 五、编译器与虚拟机演进铁律（改 `crates/*/src/*.rs` / `src/*.rs` 时必守）
 
-1. **零硬编码诊断文案**：所有诊断与修复提示必须成对登记至 `locales/zh.messages` 与 `locales/en.messages`。
-2. **零外部依赖与 `#![forbid(unsafe_code)]`**：保持 `Cargo.toml` 零第三方依赖，生成 Rust 源码必须通过 `#![forbid(unsafe_code)]` 与 `rustc -D warnings`。
-3. **双阶段独立审卷门禁**：严格遵守 `AGENTS.md` §5（设计与测试规格 + 代码与测试均须过 `Gemini Carbon (High)` 独立评审）。
+1. **零硬编码诊断文案**：所有诊断与修复提示必须成对登记至 `locales/zh.messages` 与 `locales/en.messages`（英文目录零 CJK 泄露）。
+2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，Cranelift `0.138`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块附 `// SAFETY:` 注释。
+3. **双阶段独立审卷门禁**：严格遵守 `AGENTS.md` §5（设计与测试规格 + 代码与测试均须过 `Gemini Carbon (High)` 独立对抗评审）。
 4. **提交前硬门禁**：
    ```powershell
-   cargo test
-   cargo clippy --all-targets -- -D warnings
+   cargo test --workspace --all-targets
+   cargo test --workspace --all-targets --features jit
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo clippy --workspace --all-targets --features jit -- -D warnings
    ```

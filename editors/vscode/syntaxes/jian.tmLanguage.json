@@ -41,10 +41,11 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(?:(async)\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
-            "1": { "name": "keyword.declaration.function.jian" },
-            "2": { "name": "entity.name.function.jian" }
+            "1": { "name": "storage.modifier.async.jian" },
+            "2": { "name": "keyword.declaration.function.jian" },
+            "3": { "name": "entity.name.function.jian" }
           }
         },
         {
@@ -83,7 +84,7 @@
       "patterns": [
         {
           "name": "keyword.control.jian",
-          "match": "\\b(if|else|match|for|in|break|continue|return|on|when|deny)\\b"
+          "match": "\\b(if|else|match|for|in|break|continue|return|on|when|deny|await|with)\\b"
         },
         {
           "name": "keyword.other.contract.jian",
@@ -95,7 +96,7 @@
         },
         {
           "name": "storage.modifier.jian",
-          "match": "\\b(pub|mut|initial|terminal)\\b"
+          "match": "\\b(pub|mut|async|initial|terminal)\\b"
         },
         {
           "name": "keyword.declaration.jian",
@@ -115,7 +116,7 @@
         },
         {
           "name": "support.class.builtin.jian",
-          "match": "\\b(Console)\\b"
+          "match": "\\b(Console|Clock|Log|Timer|Process|Http|HttpReq)\\b"
         }
       ]
     },
