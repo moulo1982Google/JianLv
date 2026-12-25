@@ -400,7 +400,7 @@ pub fn compile_to_jbc_with_cache_dir(
     src: &str,
     cache_dir: Option<&Path>,
 ) -> Result<(Vec<u8>, Vec<Diagnostic>, bool), Vec<Diagnostic>> {
-    let cache_key = cache_dir.map(|_| cache::compute_single_file_cache_key(src.as_bytes()));
+    let cache_key = cache_dir.map(|_| cache::compute_single_file_cache_key(file, src.as_bytes()));
     if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
         if let Some(bytes) = cache::read_verified_cache(dir, key, file) {
             return Ok((bytes, Vec::new(), true));

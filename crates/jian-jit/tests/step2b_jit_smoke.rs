@@ -699,9 +699,80 @@ pub fn inspect_seq(v: StateView<Book>) -> U64 reads [Book] uses [] {
     assert_eq!(v0_stk, HostVal::I64(250));
     assert_eq!(v1_stk, v0_stk);
 
-    // 3. 越界指针（REGION_STACK / REGION_COLD）、非法区域标签（region=2/3）与非法 Bool=2 均统一返 VmTrap::Unreachable
+    // 3. 闭环 Major-01：execute_by_name 必须与 Tier-0 Vm::call_by_name 一致校验精化区间、非法 Bool=2 与错误长度
     let mut bad_bool_bytes = book_bytes.clone();
     bad_bool_bytes[bool_off] = 2u8;
+    let bad_bool_v0 = vm
+        .call_by_name(
+            "inspect_seq",
+            &[VmArg::Val(HostVal::Bytes(bad_bool_bytes.clone()))],
+            &mut host,
+        )
+        .unwrap_err();
+    let bad_bool_v1 = engine
+        .execute_by_name(
+            "inspect_seq",
+            &[VmArg::Val(HostVal::Bytes(bad_bool_bytes.clone()))],
+            &[],
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(bad_bool_v0.trap, VmTrap::HostError(_)));
+    assert!(matches!(bad_bool_v1.trap, VmTrap::HostError(_)));
+
+    for bad_len_bytes in [vec![0u8; 4], vec![0u8; 64]] {
+        let e0 = vm
+            .call_by_name(
+                "inspect_seq",
+                &[VmArg::Val(HostVal::Bytes(bad_len_bytes.clone()))],
+                &mut host,
+            )
+            .unwrap_err();
+        let e1 = engine
+            .execute_by_name(
+                "inspect_seq",
+                &[VmArg::Val(HostVal::Bytes(bad_len_bytes))],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(e0.trap, VmTrap::HostError(_)));
+        assert!(matches!(e1.trap, VmTrap::HostError(_)));
+    }
+
+    // 含精化区间字段的 StateBlock：越界 Bytes 必须同时在 Tier-0 与 Tier-1 报 RefinementViolation，合法 Record 同返成功
+    let ref_verified = compile_and_verify(
+        "t5_04_ref.jian",
+        r#"state RiskCfg {
+    max_lot: I64<1..=100>,
+}
+pub fn get_lot(v: StateView<RiskCfg>) -> I64 reads [RiskCfg] uses [] {
+    return v.max_lot;
+}
+"#,
+    );
+    let ref_engine = JitSmokeEngine::compile_module(&ref_verified).expect("compile RiskCfg");
+    let bad_lot = 999_i64.to_le_bytes().to_vec();
+    let e_ref = assert_tier0_tier1_parity(
+        &ref_verified,
+        &ref_engine,
+        "get_lot",
+        &[VmArg::Val(HostVal::Bytes(bad_lot))],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(e_ref.trap, VmTrap::RefinementViolation);
+    let ok_rec = assert_tier0_tier1_parity(
+        &ref_verified,
+        &ref_engine,
+        "get_lot",
+        &[VmArg::Val(HostVal::Record(vec![HostVal::I64(50)]))],
+        None,
+    )
+    .expect("valid RiskCfg Record");
+    assert_eq!(ok_rec, HostVal::I64(50));
+
+    // 4. 底层 execute_raw 验证越界指针（REGION_STACK / REGION_COLD）、非法区域标签（region=2）与非法 Bool=2 均统一返 VmTrap::Unreachable
     let e_bad_bool = engine
         .execute_raw(
             inspect_fid,

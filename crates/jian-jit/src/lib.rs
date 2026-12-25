@@ -21,8 +21,11 @@ use jian_vm::jbc::{
     dec_br, dec_ptr_off, dec_ri, dec_rrr, fn_flags, JbcFunc, JbcModule, Opcode, RegTy, TrapKind,
 };
 use jian_vm::jbc_verify::VerifiedModule;
-use jian_vm::layout::LayoutId;
-use jian_vm::vm::{HostVal, TrapFrame, VmArg, VmTrap, VmTrapError};
+use jian_vm::layout::{LayoutId, TypeLayout};
+use jian_vm::vm::{
+    marshal_cold_host_val_for_layouts, HostVal, TrapFrame, VmArg, VmTrap, VmTrapError,
+    MAX_VM_ARENA_BYTES,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::mem::offset_of;
 
@@ -297,7 +300,7 @@ pub struct JitSmokeEngine {
     compiled: HashMap<usize, CompiledFn>,
     name_to_fn_id: HashMap<String, usize>,
     cold_schema_by_layout: HashMap<LayoutId, (String, [u8; 32])>,
-    layout_aligns: HashMap<LayoutId, usize>,
+    layouts: Vec<TypeLayout>,
 }
 
 impl Drop for JitSmokeEngine {
@@ -428,17 +431,13 @@ impl JitSmokeEngine {
         for cs in &m.cold_schemas {
             cold_schema_by_layout.insert(cs.layout_id, (cs.canonical_name.clone(), cs.schema_hash));
         }
-        let mut layout_aligns = HashMap::new();
-        for (idx, lay) in m.layouts.iter().enumerate() {
-            layout_aligns.insert(idx as LayoutId, (lay.align as usize).max(1));
-        }
 
         Ok(Self {
             module: Some(jit_module),
             compiled,
             name_to_fn_id,
             cold_schema_by_layout,
-            layout_aligns,
+            layouts: m.layouts.clone(),
         })
     }
 
@@ -501,6 +500,18 @@ impl JitSmokeEngine {
             });
         }
 
+        if cold_mem.len() > MAX_VM_ARENA_BYTES {
+            return Err(VmTrapError {
+                trap: VmTrap::HostError(format!(
+                    "cold_mem len {} exceeds MAX_VM_ARENA_BYTES ({MAX_VM_ARENA_BYTES})",
+                    cold_mem.len()
+                )),
+                backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
+            });
+        }
+
         let mut stack_buf: Vec<u8> = Vec::new();
         let mut raw_args: Vec<u64> = Vec::with_capacity(args.len());
 
@@ -541,14 +552,47 @@ impl JitSmokeEngine {
                     }
                     raw_args.push(encode_ptr(REGION_COLD, ch.offset));
                 }
-                (RegTy::StateView(lid), VmArg::Val(HostVal::Bytes(b))) => {
-                    let align = self.layout_aligns.get(&lid).copied().unwrap_or(8);
+                (RegTy::StateView(lid), VmArg::Val(hv)) => {
+                    // 与 Tier-0 `Vm::call` 共用同一无状态封送与精化校验函数（支持 Bytes 与结构化 Record）
+                    let b = marshal_cold_host_val_for_layouts(&self.layouts, lid, hv).map_err(
+                        |t| VmTrapError {
+                            trap: t,
+                            backtrace: Vec::new(),
+                            index_oob: None,
+                            fuel_limit: None,
+                        },
+                    )?;
+                    let align = self
+                        .layouts
+                        .get(lid as usize)
+                        .map_or(8, |l| (l.align as usize).max(1));
                     let rem = stack_buf.len() % align;
-                    if rem != 0 {
-                        stack_buf.resize(stack_buf.len() + (align - rem), 0);
+                    let pad = if rem == 0 { 0 } else { align - rem };
+                    let new_len = stack_buf
+                        .len()
+                        .checked_add(pad)
+                        .and_then(|v| v.checked_add(b.len()))
+                        .ok_or_else(|| VmTrapError {
+                            trap: VmTrap::HostError("stack_buf size overflow".to_string()),
+                            backtrace: Vec::new(),
+                            index_oob: None,
+                            fuel_limit: None,
+                        })?;
+                    if new_len > MAX_VM_ARENA_BYTES {
+                        return Err(VmTrapError {
+                            trap: VmTrap::HostError(format!(
+                                "stack_buf len {new_len} exceeds MAX_VM_ARENA_BYTES ({MAX_VM_ARENA_BYTES})"
+                            )),
+                            backtrace: Vec::new(),
+                            index_oob: None,
+                            fuel_limit: None,
+                        });
+                    }
+                    if pad != 0 {
+                        stack_buf.resize(stack_buf.len() + pad, 0);
                     }
                     let off = stack_buf.len();
-                    stack_buf.extend_from_slice(b);
+                    stack_buf.extend_from_slice(&b);
                     raw_args.push(encode_ptr(REGION_STACK, off));
                 }
                 _ => {
@@ -601,6 +645,16 @@ impl JitSmokeEngine {
                     "F{fn_id}: expected {} raw args, got {}",
                     cf.param_tys.len(),
                     raw_args.len()
+                )),
+                backtrace: Vec::new(),
+                index_oob: None,
+                fuel_limit: None,
+            });
+        }
+        if cold_mem.len() > MAX_VM_ARENA_BYTES || stack_mem.len() > MAX_VM_ARENA_BYTES {
+            return Err(VmTrapError {
+                trap: VmTrap::HostError(format!(
+                    "arena buffer exceeds MAX_VM_ARENA_BYTES ({MAX_VM_ARENA_BYTES})"
                 )),
                 backtrace: Vec::new(),
                 index_oob: None,

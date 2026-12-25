@@ -1169,3 +1169,199 @@ fn main() -> I64 uses [Clock] {
     let e_tail: WalError = rep_extra.finish().unwrap_err();
     assert_eq!(e_tail.code(), "E_WAL_TRUNCATED");
 }
+
+#[test]
+fn t3_18_with_loop_reclaims_handler_nodes_and_full_capture_scan() {
+    // 1. 闭环 Major-02：单帧循环内反复执行 10,000 次带捕获 with，PopHandler 必须实时弹出避免堆膨胀
+    let sync_loop_src = r#"
+effect Clock { fn tick() -> I64; }
+fn run_sync() -> I64 uses [] {
+    let mut sum: I64 = 0;
+    for i in 0..10000 {
+        let base: I64 = i;
+        let v: I64 = with Clock {
+            fn tick() -> I64 { return base + 1; }
+        } in {
+            Clock.tick()
+        };
+        sum = sum + v;
+    }
+    return sum;
+}
+fn main() -> I64 uses [] { return run_sync(); }
+"#;
+    let (_, verified_sync) = compile_and_verify("t3_18_sync.jian", sync_loop_src);
+    let mut vm_sync = Vm::new(verified_sync, VmConfig::default()).unwrap();
+    let mut host = StdHost::new_capturing();
+    let res = vm_sync.run_main(&mut host).unwrap();
+    assert_eq!(res, 10000 * 10001 / 2);
+    assert_eq!(
+        vm_sync.active_handler_node_count(),
+        0,
+        "handler_nodes must be reclaimed on PopHandler"
+    );
+
+    // 协程单帧循环内反复执行带捕获 with 并跨 await 挂起：挂起期间 handler_nodes 必须保持 0（不随循环膨胀）
+    let async_loop_src = r#"
+effect Clock { fn tick() -> I64; }
+effect Yield { async fn step(v: I64) -> I64; }
+async fn run_async() -> I64 uses [Yield] {
+    let mut acc: I64 = 0;
+    for i in 0..200 {
+        let base: I64 = i;
+        let v: I64 = with Clock {
+            fn tick() -> I64 { return base + 1; }
+        } in {
+            Clock.tick()
+        };
+        acc = acc + await Yield.step(v);
+    }
+    return acc;
+}
+"#;
+    struct PendingEachHost(u64);
+    impl HostHandler for PendingEachHost {
+        fn call_effect(&mut self, _: &str, _: &str, _: &[HostVal]) -> Result<HostVal, String> {
+            Ok(HostVal::I64(0))
+        }
+    }
+    impl AsyncHost for PendingEachHost {
+        fn call_async_effect(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &[HostVal],
+        ) -> Result<AsyncEffectOutcome, String> {
+            self.0 += 1;
+            Ok(AsyncEffectOutcome::Pending(self.0))
+        }
+    }
+    let (_, verified_async) = compile_and_verify("t3_18_async.jian", async_loop_src);
+    let mut vm_async = Vm::new(verified_async, VmConfig::default()).unwrap();
+    let mut ahost = PendingEachHost(0);
+    let mut step = vm_async
+        .spawn_coro_by_name("run_async", &[], &mut ahost)
+        .unwrap();
+    let mut ticks = 0i64;
+    let final_val = loop {
+        match step {
+            CoroStep::Ready(HostVal::I64(v)) => break v,
+            CoroStep::Pending { coro, .. } => {
+                // 每轮 with 已 PopHandler，挂起时 handler_nodes 必须为 0
+                assert_eq!(vm_async.active_handler_node_count(), 0);
+                ticks += 1;
+                step = vm_async
+                    .resume_coro(coro, Ok(HostVal::I64(ticks)), &mut ahost)
+                    .unwrap();
+            }
+            other => panic!("unexpected step: {other:?}"),
+        }
+    };
+    assert_eq!(final_val, 200 * 201 / 2);
+    assert_eq!(vm_async.active_handler_node_count(), 0);
+
+    // 2. 闭环 Major-04：else if 链尾分支与表达式内嵌块捕获 outer_mut 均须报 E_WITH_CAPTURE_FORBIDDEN，
+    //    且 match 模式遮蔽同名变量不误报
+    let bad_else_if = r#"
+effect Clock { fn now() -> I64; }
+fn bad(c1: Bool, c2: Bool) -> I64 uses [] {
+    let mut outer_mut: I64 = 1;
+    let v: I64 = with Clock {
+        fn now() -> I64 {
+            if c1 {
+                return 0;
+            } else if c2 {
+                return 0;
+            } else {
+                outer_mut = 2;
+                return 1;
+            }
+        }
+    } in {
+        Clock.now()
+    };
+    return v + outer_mut;
+}
+"#;
+    let c_ei = check_err_codes("t3_18_elseif.jian", bad_else_if);
+    assert!(
+        c_ei.contains(&"E_WITH_CAPTURE_FORBIDDEN".to_string()),
+        "else-if trailing else assigning outer_mut must report E_WITH_CAPTURE_FORBIDDEN, got: {c_ei:?}"
+    );
+
+    let bad_expr_blk = r#"
+effect Clock { fn now() -> I64; }
+fn bad(flag: Bool) -> I64 uses [] {
+    let mut outer_mut: I64 = 1;
+    let v: I64 = with Clock {
+        fn now() -> I64 {
+            let y: I64 = if flag {
+                outer_mut = 2;
+                1
+            } else {
+                0
+            };
+            return y;
+        }
+    } in {
+        Clock.now()
+    };
+    return v + outer_mut;
+}
+"#;
+    let c_eb = check_err_codes("t3_18_exprblk.jian", bad_expr_blk);
+    assert!(
+        c_eb.contains(&"E_WITH_CAPTURE_FORBIDDEN".to_string()),
+        "value if-block assigning outer_mut must report E_WITH_CAPTURE_FORBIDDEN, got: {c_eb:?}"
+    );
+
+    let bad_match_expr_blk = r#"
+effect Clock { fn now() -> I64; }
+fn bad(x: I64) -> I64 uses [] {
+    let mut outer_mut: I64 = 1;
+    let v: I64 = with Clock {
+        fn now() -> I64 {
+            return match x {
+                0 => {
+                    outer_mut = 2;
+                    1
+                }
+                _ => 0,
+            };
+        }
+    } in {
+        Clock.now()
+    };
+    return v + outer_mut;
+}
+"#;
+    let c_mb = check_err_codes("t3_18_matchblk.jian", bad_match_expr_blk);
+    assert!(
+        c_mb.contains(&"E_WITH_CAPTURE_FORBIDDEN".to_string()),
+        "match expression block assigning outer_mut must report E_WITH_CAPTURE_FORBIDDEN, got: {c_mb:?}"
+    );
+
+    let ok_shadow = r#"
+effect Clock { fn now(x: Option<I64>) -> I64; }
+fn ok(v: Option<I64>) -> I64 uses [] {
+    let mut outer_mut: I64 = 10;
+    outer_mut = outer_mut + 1;
+    let r: I64 = with Clock {
+        fn now(x: Option<I64>) -> I64 {
+            match x {
+                Option::Some(outer_mut) => { return outer_mut + 1; }
+                Option::None => { return 0; }
+            }
+        }
+    } in {
+        Clock.now(v)
+    };
+    return r + outer_mut;
+}
+"#;
+    let c_sh = check_err_codes("t3_18_shadow.jian", ok_shadow);
+    assert!(
+        c_sh.is_empty(),
+        "match pattern shadowing outer_mut must not trigger false E_WITH_CAPTURE_FORBIDDEN: {c_sh:?}"
+    );
+}

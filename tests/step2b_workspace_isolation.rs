@@ -4,7 +4,53 @@ use jian_vm::i18n::{Locale, MessageCatalog};
 use jian_vm::jbc_verify::verify_jbc_bytes;
 use jian_vm::vm::{CaptureHost, Vm, VmConfig};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for ent in fs::read_dir(dir).unwrap() {
+        let p = ent.unwrap().path();
+        if p.is_dir() {
+            collect_rs_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// 剥离行注释与普通字符串字面量，再按 Rust 标识符边界检测独立 `unsafe` 关键字。
+fn line_contains_unsafe_keyword(line: &str) -> bool {
+    let mut code = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if c == '"' {
+            in_str = true;
+            code.push(' ');
+            i += 1;
+            continue;
+        }
+        code.push(c);
+        i += 1;
+    }
+    code.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .any(|tok| tok == "unsafe")
+}
 
 fn parse_deps_lines(cargo_toml: &str) -> Vec<String> {
     let Some(pos) = cargo_toml.find("[dependencies]") else {
@@ -71,11 +117,10 @@ fn t1_02_safe_crates_forbid_unsafe_code() {
     }
 
     for dir in ["src", "crates/jian-vm/src", "crates/jian-core/src"] {
-        for ent in fs::read_dir(root.join(dir)).unwrap() {
-            let p = ent.unwrap().path();
-            if p.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(dir), &mut files);
+        assert!(!files.is_empty());
+        for p in files {
             let txt = fs::read_to_string(&p).unwrap();
             for (idx, line) in txt.lines().enumerate() {
                 let t = line.trim();
@@ -83,8 +128,8 @@ fn t1_02_safe_crates_forbid_unsafe_code() {
                     continue;
                 }
                 assert!(
-                    !t.starts_with("unsafe ") && !t.contains(" unsafe {"),
-                    "forbidden unsafe block at {}:{}: {t}",
+                    !line_contains_unsafe_keyword(t),
+                    "forbidden unsafe keyword at {}:{}: {t}",
                     p.display(),
                     idx + 1
                 );
@@ -102,12 +147,11 @@ fn t1_03_jian_jit_unsafe_audit_guardrails() {
         "jian-jit must enforce #![deny(unsafe_op_in_unsafe_fn)]"
     );
 
-    // 扫描 crates/jian-jit/src 内所有 unsafe { 块必须有紧邻前序 // SAFETY: 审计注释
-    for ent in fs::read_dir(root.join("crates/jian-jit/src")).unwrap() {
-        let p = ent.unwrap().path();
-        if p.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
+    // 递归扫描 crates/jian-jit/src 内所有 unsafe { 块必须有紧邻前序 // SAFETY: 审计注释
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/jian-jit/src"), &mut files);
+    assert!(!files.is_empty());
+    for p in files {
         let lines: Vec<String> = fs::read_to_string(&p)
             .unwrap()
             .lines()
@@ -141,14 +185,78 @@ fn t1_04_bilingual_catalog_parity_and_jian_vm_embed() {
     for k in zh.keys() {
         assert!(en.contains_key(k), "missing key in en.messages: {k}");
     }
-    // 校验 jian-vm 内嵌双语目录正常工作且英文不含中文
+
+    // 校验 Step 2B 全部 20 个新增诊断码与 3 个 UI 模板键均在双语目录中成对登记，且英文零中文泄露
     let en_builtin = MessageCatalog::builtin(Locale::En);
-    let rendered = en_builtin.render("E_JBC_BAD_MAGIC.msg", &[]);
-    assert!(!rendered.contains("<missing-i18n-key"));
-    assert!(
-        !rendered.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-        "en message leaked CJK: {rendered}"
-    );
+    let step2b_keys = [
+        "E_ASYNC_IN_STATE_MODULE.msg",
+        "E_AWAIT_IN_SYNC_FN.msg",
+        "E_ASYNC_CALL_MUST_AWAIT.msg",
+        "E_AWAIT_NON_ASYNC.msg",
+        "E_ASYNC_FORBIDDEN_SLEEP.msg",
+        "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+        "E_ASYNC_FORBIDDEN_STATE_OR_SM.msg",
+        "E_WITH_MISSING_METHOD.msg",
+        "E_WITH_UNKNOWN_METHOD.msg",
+        "E_WITH_SIG_MISMATCH.msg",
+        "E_WITH_CAPTURE_FORBIDDEN.msg",
+        "E_RUST_BACKEND_UNSUPPORTED.msg",
+        "E_JBC_ASYNC_VIOLATION.msg",
+        "E_JBC_HANDLER_BALANCE.msg",
+        "E_VM_CORO_POOL_EXHAUSTED.msg",
+        "E_VM_INVALID_CORO_HANDLE.msg",
+        "E_WAL_BAD_FORMAT.msg",
+        "E_WAL_MISMATCH.msg",
+        "E_WAL_TRUNCATED.msg",
+        "E_EXE_PACK_INVALID.msg",
+        "ui.err_wal_conflict",
+        "ui.err_build_missing_exe_flag",
+        "ui.err_jit_feature_disabled",
+    ];
+    for key in step2b_keys {
+        assert!(zh.contains_key(key), "missing key in zh.messages: {key}");
+        assert!(en.contains_key(key), "missing key in en.messages: {key}");
+        let rendered = en_builtin.render(key, &[]);
+        assert!(
+            !rendered.contains("<missing-i18n-key"),
+            "missing embedded en key: {key}"
+        );
+        assert!(
+            !rendered.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "en message leaked CJK for {key}: {rendered}"
+        );
+    }
+
+    // 全量扫描 en.messages 中所有诊断与错误模板，确保零中文泄露
+    for key in en.keys() {
+        if key.starts_with("E_") || key.starts_with("W_") || key.starts_with("ui.err_") {
+            let rendered = en_builtin.render(key, &[]);
+            assert!(
+                !rendered.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "en catalog leaked CJK for {key}: {rendered}"
+            );
+        }
+    }
+
+    // 默认构建（未启用 jit 特性）传 `--backend jit` 时必须输出本地化 `ui.err_jit_feature_disabled` 并退出码 2
+    #[cfg(not(feature = "jit"))]
+    {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_jian"))
+            .arg("run")
+            .arg("--backend")
+            .arg("jit")
+            .arg("--lang")
+            .arg("en")
+            .arg(root.join("examples/hello.jian"))
+            .output()
+            .expect("run jian --backend jit");
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--features jit"),
+            "expected ui.err_jit_feature_disabled, got: {stderr}"
+        );
+    }
 }
 
 #[test]

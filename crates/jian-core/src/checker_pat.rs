@@ -470,12 +470,31 @@ pub fn collect_read_var_ids_in_stmts_and_tail(
     visible: &HashMap<String, usize>,
     out: &mut HashSet<usize>,
 ) {
+    collect_var_ids_in_stmts_and_tail_impl::<false>(stmts, tail, visible, out);
+}
+
+/// 收集语句序列中所有引用外层变量的 `VarId`（含对裸外层变量及其字段/下标赋值左值根），
+/// 专供 `with` 处理器方法捕获审计，完整覆盖 `else if` 链、表达式内嵌块、`match` 模式遮蔽与嵌套 `with`。
+pub fn collect_outer_var_refs_incl_assigns_in_stmts(
+    stmts: &[Stmt],
+    visible: &HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
+    collect_var_ids_in_stmts_and_tail_impl::<true>(stmts, None, visible, out);
+}
+
+fn collect_var_ids_in_stmts_and_tail_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
+    stmts: &[Stmt],
+    tail: Option<&Expr>,
+    visible: &HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
     let mut cur = visible.clone();
     for s in stmts {
-        collect_read_var_ids_in_stmt(s, &mut cur, out);
+        collect_var_ids_in_stmt_impl::<INCLUDE_ASSIGN_ROOTS>(s, &mut cur, out);
     }
     if let Some(t) = tail {
-        collect_read_var_ids_in_expr(t, &cur, out);
+        collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(t, &cur, out);
     }
 }
 
@@ -520,12 +539,20 @@ pub fn collect_read_var_ids_in_block(
     visible: &HashMap<String, usize>,
     out: &mut HashSet<usize>,
 ) {
+    collect_var_ids_in_block_impl::<false>(block, visible, out);
+}
+
+fn collect_var_ids_in_block_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
+    block: &Block,
+    visible: &HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
     let mut cur = visible.clone();
     for s in &block.stmts {
-        collect_read_var_ids_in_stmt(s, &mut cur, out);
+        collect_var_ids_in_stmt_impl::<INCLUDE_ASSIGN_ROOTS>(s, &mut cur, out);
     }
     if let Some(ref tail) = block.tail {
-        collect_read_var_ids_in_expr(tail, &cur, out);
+        collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(tail, &cur, out);
     }
 }
 
@@ -534,29 +561,37 @@ pub fn collect_read_var_ids_in_stmt(
     visible: &mut HashMap<String, usize>,
     out: &mut HashSet<usize>,
 ) {
+    collect_var_ids_in_stmt_impl::<false>(stmt, visible, out);
+}
+
+fn collect_var_ids_in_stmt_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
+    stmt: &Stmt,
+    visible: &mut HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
     match stmt {
         Stmt::Let { name, value, .. } => {
-            collect_read_var_ids_in_expr(value, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(value, visible, out);
             // 内层同名 `let` 遮蔽后续语句对该名字的外层绑定引用
             if let Some(n) = name {
                 visible.remove(n);
             }
         }
         Stmt::Assign { target, value, .. } => {
-            collect_read_var_ids_in_assign_target_indices(target, visible, out);
-            collect_read_var_ids_in_expr(value, visible, out);
+            collect_var_ids_in_assign_target_impl::<INCLUDE_ASSIGN_ROOTS>(target, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(value, visible, out);
         }
-        Stmt::If(node) => collect_read_var_ids_in_if(node, visible, out),
+        Stmt::If(node) => collect_var_ids_in_if_impl::<INCLUDE_ASSIGN_ROOTS>(node, visible, out),
         Stmt::Match {
             scrutinee, arms, ..
         } => {
-            collect_read_var_ids_in_expr(scrutinee, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(scrutinee, visible, out);
             for arm in arms {
                 let mut arm_vis = visible.clone();
                 for p in &arm.patterns {
                     remove_pattern_bindings(p, &mut arm_vis);
                 }
-                collect_read_var_ids_in_expr(&arm.body, &arm_vis, out);
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(&arm.body, &arm_vis, out);
             }
         }
         Stmt::ForRange {
@@ -566,27 +601,27 @@ pub fn collect_read_var_ids_in_stmt(
             body,
             ..
         } => {
-            collect_read_var_ids_in_expr(start, visible, out);
-            collect_read_var_ids_in_expr(end, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(start, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(end, visible, out);
             let mut loop_vis = visible.clone();
             if let Some(v) = var {
                 loop_vis.remove(v);
             }
-            collect_read_var_ids_in_block(body, &loop_vis, out);
+            collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(body, &loop_vis, out);
         }
         Stmt::ForIter {
             var, iter, body, ..
         } => {
-            collect_read_var_ids_in_expr(iter, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(iter, visible, out);
             let mut loop_vis = visible.clone();
             if let Some(v) = var {
                 loop_vis.remove(v);
             }
-            collect_read_var_ids_in_block(body, &loop_vis, out);
+            collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(body, &loop_vis, out);
         }
         Stmt::Break { .. } | Stmt::Continue { .. } => {}
         Stmt::Return { value, .. } | Stmt::Expr { value, .. } => {
-            collect_read_var_ids_in_expr(value, visible, out)
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(value, visible, out)
         }
     }
 }
@@ -615,13 +650,26 @@ pub fn collect_read_var_ids_in_assign_target_indices(
     visible: &HashMap<String, usize>,
     out: &mut HashSet<usize>,
 ) {
+    collect_var_ids_in_assign_target_impl::<false>(target, visible, out);
+}
+
+fn collect_var_ids_in_assign_target_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
+    target: &Expr,
+    visible: &HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
     match &target.kind {
+        ExprKind::Ident(n) if INCLUDE_ASSIGN_ROOTS => {
+            if let Some(&vid) = visible.get(n) {
+                out.insert(vid);
+            }
+        }
         ExprKind::FieldAccess { base, .. } => {
-            collect_read_var_ids_in_assign_target_indices(base, visible, out)
+            collect_var_ids_in_assign_target_impl::<INCLUDE_ASSIGN_ROOTS>(base, visible, out)
         }
         ExprKind::Index { base, index } => {
-            collect_read_var_ids_in_assign_target_indices(base, visible, out);
-            collect_read_var_ids_in_expr(index, visible, out);
+            collect_var_ids_in_assign_target_impl::<INCLUDE_ASSIGN_ROOTS>(base, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(index, visible, out);
         }
         _ => {}
     }
@@ -632,17 +680,37 @@ fn collect_read_var_ids_in_if(
     visible: &HashMap<String, usize>,
     out: &mut HashSet<usize>,
 ) {
-    collect_read_var_ids_in_expr(&node.cond, visible, out);
-    collect_read_var_ids_in_block(&node.then_block, visible, out);
+    collect_var_ids_in_if_impl::<false>(node, visible, out);
+}
+
+fn collect_var_ids_in_if_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
+    node: &IfNode,
+    visible: &HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
+    collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(&node.cond, visible, out);
+    collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(&node.then_block, visible, out);
     if let Some(ref eb) = node.else_branch {
         match eb.as_ref() {
-            ElseBranch::Block(b) => collect_read_var_ids_in_block(b, visible, out),
-            ElseBranch::ElseIf(inner) => collect_read_var_ids_in_if(inner, visible, out),
+            ElseBranch::Block(b) => {
+                collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(b, visible, out)
+            }
+            ElseBranch::ElseIf(inner) => {
+                collect_var_ids_in_if_impl::<INCLUDE_ASSIGN_ROOTS>(inner, visible, out)
+            }
         }
     }
 }
 
 pub fn collect_read_var_ids_in_expr(
+    expr: &Expr,
+    visible: &HashMap<String, usize>,
+    out: &mut HashSet<usize>,
+) {
+    collect_var_ids_in_expr_impl::<false>(expr, visible, out);
+}
+
+fn collect_var_ids_in_expr_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
     expr: &Expr,
     visible: &HashMap<String, usize>,
     out: &mut HashSet<usize>,
@@ -656,60 +724,68 @@ pub fn collect_read_var_ids_in_expr(
         ExprKind::FieldAccess { base, .. }
         | ExprKind::Unary { expr: base, .. }
         | ExprKind::Try { expr: base } => {
-            collect_read_var_ids_in_expr(base, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(base, visible, out);
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            collect_read_var_ids_in_expr(receiver, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(receiver, visible, out);
             for a in args {
-                collect_read_var_ids_in_expr(a, visible, out);
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(a, visible, out);
             }
         }
         ExprKind::Index { base, index } => {
-            collect_read_var_ids_in_expr(base, visible, out);
-            collect_read_var_ids_in_expr(index, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(base, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(index, visible, out);
         }
         ExprKind::FnCall { args, .. } | ExprKind::PathCall { args, .. } => {
             for a in args {
-                collect_read_var_ids_in_expr(a, visible, out);
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(a, visible, out);
             }
         }
         ExprKind::PathStruct { fields, .. } | ExprKind::StructLit { fields, .. } => {
             for (_, e, _) in fields {
-                collect_read_var_ids_in_expr(e, visible, out);
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(e, visible, out);
             }
         }
         ExprKind::ArrayLit { elems } => {
             for e in elems {
-                collect_read_var_ids_in_expr(e, visible, out);
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(e, visible, out);
             }
         }
-        ExprKind::ArrayRepeat { init, .. } => collect_read_var_ids_in_expr(init, visible, out),
-        ExprKind::Binary { left, right, .. } => {
-            collect_read_var_ids_in_expr(left, visible, out);
-            collect_read_var_ids_in_expr(right, visible, out);
+        ExprKind::ArrayRepeat { init, .. } => {
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(init, visible, out)
         }
-        ExprKind::If(node) => collect_read_var_ids_in_if(node, visible, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(left, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(right, visible, out);
+        }
+        ExprKind::If(node) => collect_var_ids_in_if_impl::<INCLUDE_ASSIGN_ROOTS>(node, visible, out),
         ExprKind::Match { scrutinee, arms } => {
-            collect_read_var_ids_in_expr(scrutinee, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(scrutinee, visible, out);
             for arm in arms {
                 let mut arm_vis = visible.clone();
                 for p in &arm.patterns {
                     remove_pattern_bindings(p, &mut arm_vis);
                 }
-                collect_read_var_ids_in_expr(&arm.body, &arm_vis, out);
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(&arm.body, &arm_vis, out);
             }
         }
-        ExprKind::Block(b) => collect_read_var_ids_in_block(b, visible, out),
-        ExprKind::Await { call } => collect_read_var_ids_in_expr(call, visible, out),
+        ExprKind::Block(b) => {
+            collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(b, visible, out)
+        }
+        ExprKind::Await { call } => {
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(call, visible, out)
+        }
         ExprKind::With(w) => {
             for m in &w.methods {
                 let mut m_vis = visible.clone();
                 for p in &m.params {
                     m_vis.remove(&p.name);
                 }
-                collect_read_var_ids_in_stmts_and_tail(&m.body, None, &m_vis, out);
+                collect_var_ids_in_stmts_and_tail_impl::<INCLUDE_ASSIGN_ROOTS>(
+                    &m.body, None, &m_vis, out,
+                );
             }
-            collect_read_var_ids_in_block(&w.body, visible, out);
+            collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(&w.body, visible, out);
         }
         ExprKind::UnitLit
         | ExprKind::IntLit { .. }

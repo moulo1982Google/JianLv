@@ -905,11 +905,14 @@ impl Vm {
                     }
                 }
                 0xAA => {
-                    match active_handler.and_then(|idx| self.handler_nodes.get(idx)) {
-                        Some(node) => {
-                            let parent = node.parent;
+                    match active_handler.and_then(|idx| self.handler_nodes.get(idx).map(|n| (idx, n.parent))) {
+                        Some((idx, parent)) => {
                             inst.frames[top_idx].active_handler = parent;
                             self.active_handler = parent;
+                            // 严格 LIFO 回收顶层 HandlerNode，杜绝协程单帧循环内 `with` 绕过协程池内存配额
+                            if idx + 1 == self.handler_nodes.len() {
+                                self.handler_nodes.pop();
+                            }
                             inst.frames[top_idx].pc = pc + 1;
                         }
                         None => break Err(self.build_coro_trap(&inst.frames, VmTrap::Unreachable)),

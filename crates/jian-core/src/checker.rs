@@ -7296,71 +7296,7 @@ impl Checker {
         outer_visible: &HashMap<String, usize>,
         out: &mut HashSet<usize>,
     ) {
-        collect_read_var_ids_in_stmts_and_tail(stmts, None, outer_visible, out);
-        fn walk_stmts(
-            stmts: &[Stmt],
-            vis: &mut HashMap<String, usize>,
-            out: &mut HashSet<usize>,
-        ) {
-            for s in stmts {
-                match s {
-                    Stmt::Let { name: Some(n), .. } => {
-                        vis.remove(n);
-                    }
-                    Stmt::Let { name: None, .. } => {}
-                    Stmt::Assign { target, .. } => {
-                        let mut cur = target;
-                        loop {
-                            match &cur.kind {
-                                ExprKind::Ident(n) => {
-                                    if let Some(&vid) = vis.get(n) {
-                                        out.insert(vid);
-                                    }
-                                    break;
-                                }
-                                ExprKind::FieldAccess { base, .. }
-                                | ExprKind::Index { base, .. } => cur = base,
-                                _ => break,
-                            }
-                        }
-                    }
-                    Stmt::If(node) => {
-                        let mut tv = vis.clone();
-                        walk_stmts(&node.then_block.stmts, &mut tv, out);
-                        if let Some(eb) = node.else_branch.as_deref() {
-                            match eb {
-                                ElseBranch::Block(b) => {
-                                    let mut ev = vis.clone();
-                                    walk_stmts(&b.stmts, &mut ev, out);
-                                }
-                                ElseBranch::ElseIf(inner) => {
-                                    let mut ev = vis.clone();
-                                    walk_stmts(&inner.then_block.stmts, &mut ev, out);
-                                }
-                            }
-                        }
-                    }
-                    Stmt::Match { arms, .. } => {
-                        for a in arms {
-                            if let ExprKind::Block(b) = &a.body.kind {
-                                let mut av = vis.clone();
-                                walk_stmts(&b.stmts, &mut av, out);
-                            }
-                        }
-                    }
-                    Stmt::ForRange { var, body, .. } | Stmt::ForIter { var, body, .. } => {
-                        let mut lv = vis.clone();
-                        if let Some(n) = var {
-                            lv.remove(n);
-                        }
-                        walk_stmts(&body.stmts, &mut lv, out);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut vis = outer_visible.clone();
-        walk_stmts(stmts, &mut vis, out);
+        crate::checker_pat::collect_outer_var_refs_incl_assigns_in_stmts(stmts, outer_visible, out);
     }
 
     #[allow(clippy::too_many_arguments)]

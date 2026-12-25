@@ -7,8 +7,10 @@
 //!   并逐字段严格校核 `Bool <= 1`、UTF-8、`FixedStr` 容量、`RingBuf` 上限、和类型 `tag` 及全部 `FieldDesc.refinement`。
 
 use crate::abi::IntWidth;
-use crate::layout::{FieldDesc, LayoutId, LayoutKind};
-use crate::vm::{combine_i128, read_u64_le, HostVal, Vm, VmTrap};
+use crate::layout::{FieldDesc, LayoutId, LayoutKind, TypeLayout};
+use crate::vm::{
+    combine_i128, read_u64_le, validate_external_bytes_for_layouts, HostVal, Vm, VmTrap,
+};
 
 impl Vm {
     /// 将指定布局的扁平字节按需解封为 `HostVal`：含 `Str` 走结构化递归解封，纯 POD 沿用 `HostVal::Bytes`。
@@ -588,5 +590,290 @@ impl Vm {
                 lay.canonical_name
             ))),
         }
+    }
+}
+
+/// 无状态冷态/无 `Str` 布局封送与完整校验（供 Tier-1 `JitSmokeEngine::execute` 复用，与 `Vm::call` 严格同源）。
+///
+/// 支持 `HostVal::Bytes` 与零 `Str` 的结构化 `HostVal`（`Record`/`Sum`/`Array`/`FixedStr`/`RingBuf`/标量），
+/// 完整校验字节长度、`Bool <= 1`、UTF-8、和类型 `tag` 及每个 `FieldDesc.refinement` 精化区间。
+pub fn marshal_cold_host_val_for_layouts(
+    layouts: &[TypeLayout],
+    lid: LayoutId,
+    hv: &HostVal,
+) -> Result<Vec<u8>, VmTrap> {
+    if let HostVal::Bytes(b) = hv {
+        validate_external_bytes_for_layouts(layouts, 0, lid, b)?;
+        return Ok(b.clone());
+    }
+    let lay = layouts
+        .get(lid as usize)
+        .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
+    let mut buf = vec![0u8; lay.size as usize];
+    marshal_cold_at(layouts, lid, hv, &mut buf, 0)?;
+    validate_external_bytes_for_layouts(layouts, 0, lid, &buf)?;
+    Ok(buf)
+}
+
+fn marshal_cold_at(
+    layouts: &[TypeLayout],
+    lid: LayoutId,
+    hv: &HostVal,
+    buf: &mut [u8],
+    base: usize,
+) -> Result<(), VmTrap> {
+    let lay = layouts
+        .get(lid as usize)
+        .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
+    let sz = lay.size as usize;
+    let end = base
+        .checked_add(sz)
+        .ok_or_else(|| VmTrap::HostError("marshal offset overflow".to_string()))?;
+    if end > buf.len() {
+        return Err(VmTrap::HostError(format!("marshal L{lid} OOB")));
+    }
+    if let HostVal::Bytes(b) = hv {
+        validate_external_bytes_for_layouts(layouts, 0, lid, b)?;
+        buf[base..end].copy_from_slice(b);
+        return Ok(());
+    }
+    match (&lay.kind, hv) {
+        (LayoutKind::Unit, HostVal::Unit) => Ok(()),
+        (LayoutKind::Bool, HostVal::Bool(b)) => {
+            buf[base] = u8::from(*b);
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::I8), HostVal::I8(v)) => {
+            buf[base] = *v as u8;
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::I16), HostVal::I16(v)) => {
+            buf[base..base + 2].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::I32), HostVal::I32(v)) => {
+            buf[base..base + 4].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (
+            LayoutKind::Int(IntWidth::I64) | LayoutKind::Fixed { .. } | LayoutKind::Bps,
+            HostVal::I64(v),
+        ) => {
+            buf[base..base + 8].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::U8), HostVal::U8(v)) => {
+            buf[base] = *v;
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::U16), HostVal::U16(v)) => {
+            buf[base..base + 2].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::U32), HostVal::U32(v)) => {
+            buf[base..base + 4].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::U64), HostVal::U64(v)) => {
+            buf[base..base + 8].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (LayoutKind::Int(IntWidth::I128), HostVal::I128(v)) => {
+            buf[base..base + 16].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (LayoutKind::FixedStr { cap }, HostVal::FixedStr(s) | HostVal::Str(s)) => {
+            let b = s.as_bytes();
+            if b.len() > *cap as usize || 8 + b.len() > sz {
+                return Err(VmTrap::HostError(format!(
+                    "FixedStr len {} exceeds cap {cap}",
+                    b.len()
+                )));
+            }
+            buf[base..end].fill(0);
+            buf[base..base + 8].copy_from_slice(&(b.len() as u64).to_le_bytes());
+            buf[base + 8..base + 8 + b.len()].copy_from_slice(b);
+            Ok(())
+        }
+        (
+            LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields },
+            HostVal::Record(vals),
+        ) => {
+            if vals.len() != fields.len() {
+                return Err(VmTrap::HostError(format!(
+                    "Record field count {} != expected {}",
+                    vals.len(),
+                    fields.len()
+                )));
+            }
+            for (f, fv) in fields.iter().zip(vals) {
+                let foff = base
+                    .checked_add(f.offset as usize)
+                    .ok_or_else(|| VmTrap::HostError("field offset overflow".to_string()))?;
+                marshal_cold_at(layouts, f.layout_id, fv, buf, foff)?;
+            }
+            Ok(())
+        }
+        (
+            LayoutKind::Array {
+                elem_layout,
+                cap,
+                stride,
+            },
+            HostVal::Array(items),
+        ) => {
+            if items.len() != *cap as usize {
+                return Err(VmTrap::HostError(format!(
+                    "Array len {} != cap {cap}",
+                    items.len()
+                )));
+            }
+            let st = *stride as usize;
+            for (i, iv) in items.iter().enumerate() {
+                let eoff = base
+                    .checked_add(i.saturating_mul(st))
+                    .ok_or_else(|| VmTrap::HostError("array offset overflow".to_string()))?;
+                marshal_cold_at(layouts, *elem_layout, iv, buf, eoff)?;
+            }
+            Ok(())
+        }
+        (
+            LayoutKind::RingBuf {
+                elem_layout,
+                cap,
+                stride,
+                slots_off,
+            },
+            HostVal::RingBuf(items),
+        ) => {
+            let cap_u = *cap as usize;
+            if items.len() > cap_u {
+                return Err(VmTrap::HostError(format!(
+                    "RingBuf len {} > cap {cap_u}",
+                    items.len()
+                )));
+            }
+            buf[base..base + 8].copy_from_slice(&0u64.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&(items.len() as u64).to_le_bytes());
+            let st = *stride as usize;
+            let so = *slots_off as usize;
+            for (k, iv) in items.iter().enumerate() {
+                let eoff = base
+                    .checked_add(so)
+                    .and_then(|v| v.checked_add(k.checked_mul(st)?))
+                    .ok_or_else(|| VmTrap::HostError("RingBuf offset overflow".to_string()))?;
+                marshal_cold_at(layouts, *elem_layout, iv, buf, eoff)?;
+            }
+            Ok(())
+        }
+        (
+            LayoutKind::Option {
+                payload_off,
+                some_layout,
+            },
+            HostVal::Sum { tag, fields },
+        ) => match *tag {
+            0 => {
+                if !fields.is_empty() {
+                    return Err(VmTrap::HostError(
+                        "Option::None expects 0 fields".to_string(),
+                    ));
+                }
+                buf[base] = 0;
+                Ok(())
+            }
+            1 => {
+                if fields.len() != 1 {
+                    return Err(VmTrap::HostError(
+                        "Option::Some expects 1 field".to_string(),
+                    ));
+                }
+                buf[base] = 1;
+                let poff = base
+                    .checked_add(*payload_off as usize)
+                    .ok_or_else(|| VmTrap::HostError("Option offset overflow".to_string()))?;
+                marshal_cold_at(layouts, *some_layout, &fields[0], buf, poff)
+            }
+            other => Err(VmTrap::HostError(format!("invalid Option tag {other}"))),
+        },
+        (
+            LayoutKind::Result {
+                payload_off,
+                ok_layout,
+                err_layout,
+            },
+            HostVal::Sum { tag, fields },
+        ) => {
+            if fields.len() != 1 {
+                return Err(VmTrap::HostError(
+                    "Result expects 1 payload field".to_string(),
+                ));
+            }
+            let poff = base
+                .checked_add(*payload_off as usize)
+                .ok_or_else(|| VmTrap::HostError("Result offset overflow".to_string()))?;
+            match *tag {
+                0 => {
+                    buf[base] = 0;
+                    marshal_cold_at(layouts, *ok_layout, &fields[0], buf, poff)
+                }
+                1 => {
+                    buf[base] = 1;
+                    marshal_cold_at(layouts, *err_layout, &fields[0], buf, poff)
+                }
+                other => Err(VmTrap::HostError(format!("invalid Result tag {other}"))),
+            }
+        }
+        (
+            LayoutKind::Enum {
+                tag_bytes,
+                payload_off,
+                variants,
+            }
+            | LayoutKind::StateMachine {
+                tag_bytes,
+                payload_off,
+                variants,
+                ..
+            }
+            | LayoutKind::StateMachineEvent {
+                tag_bytes,
+                payload_off,
+                variants,
+            },
+            HostVal::Sum { tag, fields },
+        ) => {
+            let Some(v) = variants.get(*tag as usize) else {
+                return Err(VmTrap::HostError(format!("sum tag {tag} out of bounds")));
+            };
+            if fields.len() != v.fields.len() {
+                return Err(VmTrap::HostError(format!(
+                    "variant '{}' field count {} != expected {}",
+                    v.name,
+                    fields.len(),
+                    v.fields.len()
+                )));
+            }
+            match *tag_bytes {
+                0 => {}
+                1 => buf[base] = *tag as u8,
+                2 => buf[base..base + 2].copy_from_slice(&tag.to_le_bytes()),
+                other => return Err(VmTrap::HostError(format!("invalid tag_bytes {other}"))),
+            }
+            let pbase = base
+                .checked_add(*payload_off as usize)
+                .ok_or_else(|| VmTrap::HostError("sum payload offset overflow".to_string()))?;
+            for (f, fv) in v.fields.iter().zip(fields) {
+                let foff = pbase
+                    .checked_add(f.offset as usize)
+                    .ok_or_else(|| VmTrap::HostError("variant field offset overflow".to_string()))?;
+                marshal_cold_at(layouts, f.layout_id, fv, buf, foff)?;
+            }
+            Ok(())
+        }
+        _ => Err(VmTrap::HostError(format!(
+            "HostVal mismatch or unsupported Str in cold layout L{lid} ({:?})",
+            lay.canonical_name
+        ))),
     }
 }

@@ -1111,3 +1111,36 @@ async fn g() -> I64 uses [] { return await (f()); }
     let codes = check_err_codes("t2_19_bad.jian", bad_src);
     assert!(!codes.is_empty(), "await (f()) must fail parsing");
 }
+
+#[test]
+fn t2_20_sync_call_rejects_async_and_max_coroutines_hard_limit() {
+    // 1. 同步 Vm::call / Vm::run_main 必须前置拒绝 IS_ASYNC 函数且不执行任何副作用
+    let src = r#"
+effect Io { async fn ping() -> I64; }
+async fn main() -> I64 uses [Console, Io] {
+    let _: I64 = Console.println("SHOULD_NOT_RUN");
+    return await Io.ping();
+}
+"#;
+    let verified = compile_and_verify("t2_20.jian", src);
+    let mut vm = Vm::new(verified.clone(), VmConfig::default()).unwrap();
+    let mut host = jian::vm::CaptureHost::new();
+    let err = vm.run_main(&mut host).unwrap_err();
+    assert!(
+        matches!(err.trap, VmTrap::HostError(_)),
+        "expected HostError on sync run_main for async fn, got {:?}",
+        err.trap
+    );
+    assert!(
+        host.stdout.is_empty(),
+        "sync call on async fn must fail before executing any side effects"
+    );
+
+    // 2. VmConfig::max_coroutines 超出硬上限 65_536 时 Vm::new 必须返回 E_VM_CORO_POOL_EXHAUSTED
+    let bad_cfg = VmConfig {
+        max_coroutines: jian::vm::MAX_COROUTINES_HARD_LIMIT + 1,
+        ..VmConfig::default()
+    };
+    let diag = Vm::new(verified, bad_cfg).err().expect("exceeding hard limit must fail");
+    assert_eq!(diag.code, "E_VM_CORO_POOL_EXHAUSTED");
+}

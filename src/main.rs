@@ -309,6 +309,17 @@ fn main() {
         None => "vm",
         Some("vm") => "vm",
         Some("rust") => "rust",
+        Some("jit") => {
+            #[cfg(not(feature = "jit"))]
+            {
+                eprintln!("{}", catalog.render("ui.err_jit_feature_disabled", &[]));
+                process::exit(2);
+            }
+            #[cfg(feature = "jit")]
+            {
+                "jit"
+            }
+        }
         Some(other) => {
             eprintln!("{}", catalog.render("ui.err_invalid_backend", &[("val", other)]));
             process::exit(2);
@@ -716,11 +727,39 @@ fn main() {
         }
         "run" => {
             let is_jbc_input = !project_mode && file.ends_with(".jbc");
-            if is_jbc_input || backend == "vm" {
+            if is_jbc_input || backend == "vm" || backend == "jit" {
                 let vm_cfg = VmConfig {
                     fuel_limit,
                     max_cold_bytes: 0,
                     ..VmConfig::default()
+                };
+                let run_jbc = |label: &str, bytes: &[u8]| -> Result<i64, VmRunError> {
+                    #[cfg(feature = "jit")]
+                    if backend == "jit" && matches!(wal_mode, WalMode::None) {
+                        let verified = jian::jbc_verify::verify_jbc_bytes(label, bytes)
+                            .map_err(VmRunError::Diagnostics)?;
+                        jian::validate_jbc_runnable_main(label, &verified, true)
+                            .map_err(VmRunError::Diagnostics)?;
+                        let entry_id = verified.module().entry_fn_id as usize;
+                        if jian_jit::is_smoke_jit_eligible(verified.module(), entry_id) {
+                            let engine = jian_jit::JitSmokeEngine::compile_module(&verified)
+                                .map_err(|e| {
+                                    VmRunError::Trap(jian::vm::VmTrapError {
+                                        trap: jian::vm::VmTrap::HostError(e.to_string()),
+                                        backtrace: Vec::new(),
+                                        index_oob: None,
+                                        fuel_limit: None,
+                                    })
+                                })?;
+                            let hv = engine
+                                .execute(entry_id, &[], &[], vm_cfg.fuel_limit)
+                                .map_err(VmRunError::Trap)?;
+                            if let jian::vm::HostVal::I64(code) = hv {
+                                return Ok(code);
+                            }
+                        }
+                    }
+                    run_jbc_bytes_with_std_host(label, bytes, vm_cfg.clone(), &wal_mode, true)
                 };
                 let res = if is_jbc_input {
                     let bytes = match fs::read(&file) {
@@ -730,7 +769,7 @@ fn main() {
                             process::exit(1);
                         }
                     };
-                    run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
+                    run_jbc(&file, &bytes)
                 } else if project_mode {
                     match jian::compile_project_to_jbc_with_cache(
                         path,
@@ -742,7 +781,7 @@ fn main() {
                             for w in &warnings {
                                 eprintln!("{}", w.format_text(&catalog));
                             }
-                            run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
+                            run_jbc(&file, &bytes)
                         }
                         Err(diags) => Err(VmRunError::Diagnostics(diags)),
                     }
@@ -759,7 +798,7 @@ fn main() {
                             for w in &warnings {
                                 eprintln!("{}", w.format_text(&catalog));
                             }
-                            run_jbc_bytes_with_std_host(&file, &bytes, vm_cfg, &wal_mode, true)
+                            run_jbc(&file, &bytes)
                         }
                         Err(diags) => Err(VmRunError::Diagnostics(diags)),
                     }

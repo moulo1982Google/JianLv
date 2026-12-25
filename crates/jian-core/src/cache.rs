@@ -40,10 +40,11 @@ fn feed_str(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-/// 计算单文件源码的内容寻址缓存键。
-pub fn compute_single_file_cache_key(src_bytes: &[u8]) -> String {
+/// 计算单文件源码的内容寻址缓存键（纳入写入 `JbcFunc.file` 的文件名 `file`，防止跨文件回溯/WAL 哈希串台）。
+pub fn compute_single_file_cache_key(file: &str, src_bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(CACHE_DOMAIN_SINGLE);
+    feed_str(&mut h, file);
     h.update(&sha256_bytes(src_bytes));
     h.finalize_hex()
 }
@@ -59,6 +60,7 @@ pub fn compute_project_cache_key(
     feed_str(&mut h, target_kind);
     feed_str(&mut h, member_pkg.unwrap_or(""));
     feed_str(&mut h, &normalize_display_path(&graph.root_dir));
+    feed_str(&mut h, &graph.root_manifest_display);
     h.update(&[
         u8::from(graph.is_virtual_workspace),
         u8::from(graph.deny_duplicate_majors),
@@ -122,6 +124,7 @@ pub fn compute_project_cache_key(
         h.update(&(mods.len() as u64).to_le_bytes());
         for m in mods {
             feed_str(&mut h, &m.rel_path);
+            feed_str(&mut h, &m.display_path);
             h.update(&sha256_bytes(m.source.as_bytes()));
         }
     }

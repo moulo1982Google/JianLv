@@ -465,15 +465,38 @@ fn t4_06_single_file_cache_hit_invalidation_and_warning_fidelity() {
     assert!(!hit1);
     assert!(w1.is_empty());
 
-    let key_v1 = compute_single_file_cache_key(src_v1.as_bytes());
+    let key_v1 = compute_single_file_cache_key("calc.jian", src_v1.as_bytes());
     assert!(cache_entry_path(&cache_dir, &key_v1).is_file());
 
-    // 二次同源码编译必须命中缓存且字节一致
+    // 二次同源码同文件名编译必须命中缓存且字节一致
     let (b2, w2, hit2) =
         compile_to_jbc_with_cache_dir("calc.jian", src_v1, Some(&cache_dir)).expect("compile v1 hit");
     assert!(hit2);
     assert!(w2.is_empty());
     assert_eq!(b1, b2);
+
+    // 闭环 Major-03：同源码不同文件名不得串台（缓存键独立、JbcFunc.file 与 Trap 回溯文件名精确对齐 --no-cache）
+    let trap_same_src = r#"fn div_rt(a: I64, b: I64) -> I64 uses [] { return a / b; }
+fn main() -> I64 uses [] { return div_rt(10, 0); }
+"#;
+    let (ba, _, hit_a) =
+        compile_to_jbc_with_cache_dir("dir_a/foo.jian", trap_same_src, Some(&cache_dir))
+            .expect("compile dir_a");
+    assert!(!hit_a);
+    let (bb, _, hit_b) =
+        compile_to_jbc_with_cache_dir("dir_b/bar.jian", trap_same_src, Some(&cache_dir))
+            .expect("compile dir_b");
+    assert!(!hit_b, "different file path must not collide on single-file cache");
+    assert_ne!(ba, bb);
+    let (bb_nocache, _) = compile_to_jbc("dir_b/bar.jian", trap_same_src).expect("nocache dir_b");
+    assert_eq!(bb, bb_nocache, "cached jbc must be bit-identical to --no-cache");
+    let dec_b = decode_jbc("dir_b/bar.jian", &bb).expect("decode dir_b");
+    assert!(dec_b.functions.iter().all(|f| f.file == "dir_b/bar.jian"));
+    let ver_b = verify_jbc_bytes("dir_b/bar.jian", &bb).expect("verify dir_b");
+    let mut vm_b = Vm::new(ver_b, VmConfig::default()).expect("vm dir_b");
+    let mut host_b = DummyHost { printed: Vec::new() };
+    let trap_b = vm_b.run_main(&mut host_b).unwrap_err();
+    assert_eq!(trap_b.backtrace[0].file, "dir_b/bar.jian");
 
     // 源码改动 1 字符立即失效重编
     let src_v2 = "fn main() -> I64 uses [] { return 10 + 21; }\n";
@@ -503,7 +526,7 @@ fn main() -> I64 uses [] {
         "expected W_MATCH_UNREACHABLE_ARM, got {:?}",
         ww1
     );
-    let warn_key = compute_single_file_cache_key(warn_src.as_bytes());
+    let warn_key = compute_single_file_cache_key("warn.jian", warn_src.as_bytes());
     assert!(
         !cache_entry_path(&cache_dir, &warn_key).exists(),
         "warning-emitting compile must not populate cache"
@@ -643,7 +666,7 @@ fn t4_08_corrupt_cache_self_heals_and_concurrent_writes_are_safe() {
     let (good_bytes, _, hit0) =
         compile_to_jbc_with_cache_dir("heal.jian", src, Some(&cache_dir)).expect("compile good");
     assert!(!hit0);
-    let key = compute_single_file_cache_key(src.as_bytes());
+    let key = compute_single_file_cache_key("heal.jian", src.as_bytes());
     let entry = cache_entry_path(&cache_dir, &key);
     assert!(entry.is_file());
     fs::write(&entry, b"CORRUPTED_JBC_GARBAGE_BYTES").expect("corrupt cache file");
@@ -683,7 +706,7 @@ fn t4_08_corrupt_cache_self_heals_and_concurrent_writes_are_safe() {
             first = Some(b);
         }
     }
-    let conc_key = compute_single_file_cache_key(conc_src.as_bytes());
+    let conc_key = compute_single_file_cache_key("conc.jian", conc_src.as_bytes());
     let conc_entry = cache_entry_path(&conc_cache, &conc_key);
     assert!(conc_entry.is_file());
     let bucket_dir = conc_entry.parent().expect("bucket parent");

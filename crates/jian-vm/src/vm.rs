@@ -21,11 +21,14 @@ use crate::layout::{
 use crate::abi::{decode_ptr_raw, encode_ptr, IntWidth, REGION_COLD, REGION_STACK};
 pub use crate::vm_coro::{AsyncEffectOutcome, AsyncHost, CoroHandle, CoroStep};
 use crate::vm_coro::{CoroSlot, PendingAwaitTarget};
+pub use crate::vm_marshal::marshal_cold_host_val_for_layouts;
 use std::collections::HashMap;
 use std::io::Write;
 
 /// 固定内存区硬上限：1 GiB（严格小于 `u32::MAX`，确保 32 位偏移编码与未来 JIT 基址绝对安全）。
 pub const MAX_VM_ARENA_BYTES: usize = 1024 * 1024 * 1024;
+/// 单线程有界无栈协程池最大并发槽位硬上限（与规格书 §3.5 对齐）。
+pub const MAX_COROUTINES_HARD_LIMIT: usize = 65_536;
 
 const OPT_SLICE_NONE: u64 = 3u64 << 62;
 
@@ -727,6 +730,23 @@ impl Vm {
                 ),
             ));
         }
+        if config.max_coroutines > MAX_COROUTINES_HARD_LIMIT {
+            return Err(Box::new(
+                Diagnostic::error_key(
+                    "E_VM_CORO_POOL_EXHAUSTED",
+                    "E_VM_CORO_POOL_EXHAUSTED.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg(
+                    "detail",
+                    format!(
+                        "max_coroutines={} exceeds hard limit {MAX_COROUTINES_HARD_LIMIT}",
+                        config.max_coroutines
+                    ),
+                ),
+            ));
+        }
 
         let m = module.module();
         let fast_fns = build_fast_fns(m);
@@ -797,6 +817,11 @@ impl Vm {
         &self.cold_mem
     }
 
+    /// 返回当前运行期活跃 `with` 处理器链表节点数（用于监控与防泄漏回归断言）。
+    pub fn active_handler_node_count(&self) -> usize {
+        self.handler_nodes.len()
+    }
+
     /// 重置剩余 Fuel 配额。
     pub fn reset_fuel(&mut self, fuel: Option<u64>) {
         self.config.fuel_limit = fuel;
@@ -805,265 +830,16 @@ impl Vm {
 
     /// 递归校核外部传入字节切片的布局不变量与内嵌字段精化区间（闭环 M-05）。
     pub(crate) fn validate_external_bytes(&self, lid: LayoutId, bytes: &[u8]) -> Result<(), VmTrap> {
-        let layouts = &self.module.module().layouts;
-        let lay = layouts
-            .get(lid as usize)
-            .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
-        if bytes.len() != lay.size as usize {
-            return Err(VmTrap::HostError(format!(
-                "bytes.len()={} != L{lid}.size={}",
-                bytes.len(),
-                lay.size
-            )));
-        }
-        self.validate_external_bytes_at(lid, bytes, 0)
+        validate_external_bytes_for_layouts(
+            &self.module.module().layouts,
+            self.strings.len(),
+            lid,
+            bytes,
+        )
     }
 
     pub(crate) fn read_scalar_i128_from_slice(kind: &LayoutKind, slice: &[u8]) -> Option<i128> {
-        match kind {
-            LayoutKind::Int(IntWidth::I8) => Some((slice[0] as i8) as i128),
-            LayoutKind::Int(IntWidth::I16) => {
-                Some(i16::from_le_bytes([slice[0], slice[1]]) as i128)
-            }
-            LayoutKind::Int(IntWidth::I32) => {
-                Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i128)
-            }
-            LayoutKind::Int(IntWidth::I64) | LayoutKind::Fixed { .. } | LayoutKind::Bps => {
-                Some(read_u64_le(slice) as i64 as i128)
-            }
-            LayoutKind::Int(IntWidth::U8) => Some(slice[0] as i128),
-            LayoutKind::Int(IntWidth::U16) => {
-                Some(u16::from_le_bytes([slice[0], slice[1]]) as i128)
-            }
-            LayoutKind::Int(IntWidth::U32) => {
-                Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i128)
-            }
-            LayoutKind::Int(IntWidth::U64) => Some(read_u64_le(slice) as i128),
-            LayoutKind::Int(IntWidth::I128) => {
-                let lo = read_u64_le(&slice[0..8]);
-                let hi = read_u64_le(&slice[8..16]);
-                Some(combine_i128(lo, hi))
-            }
-            _ => None,
-        }
-    }
-
-    fn validate_external_bytes_at(
-        &self,
-        lid: LayoutId,
-        buf: &[u8],
-        base: usize,
-    ) -> Result<(), VmTrap> {
-        let layouts = &self.module.module().layouts;
-        let lay = layouts
-            .get(lid as usize)
-            .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
-        let sz = lay.size as usize;
-        let slice = buf
-            .get(base..base.checked_add(sz).ok_or_else(|| VmTrap::HostError("offset overflow".to_string()))?)
-            .ok_or_else(|| VmTrap::HostError(format!("L{lid} slice OOB")))?;
-
-        match &lay.kind {
-            LayoutKind::Unit
-            | LayoutKind::Int(_)
-            | LayoutKind::Fixed { .. }
-            | LayoutKind::Bps => Ok(()),
-            LayoutKind::Bool => {
-                if slice[0] > 1 {
-                    return Err(VmTrap::HostError(format!("invalid Bool byte {}", slice[0])));
-                }
-                Ok(())
-            }
-            LayoutKind::Str => {
-                let h = usize::try_from(read_u64_le(slice))
-                    .map_err(|_| VmTrap::HostError("Str handle exceeds usize".to_string()))?;
-                if h >= self.strings.len() {
-                    return Err(VmTrap::HostError(format!(
-                        "invalid Str handle {h} >= {}",
-                        self.strings.len()
-                    )));
-                }
-                Ok(())
-            }
-            LayoutKind::FixedStr { cap } => {
-                let len = usize::try_from(read_u64_le(&slice[0..8]))
-                    .map_err(|_| VmTrap::HostError("FixedStr len exceeds usize".to_string()))?;
-                if len > *cap as usize || 8 + len > sz {
-                    return Err(VmTrap::HostError(format!(
-                        "FixedStr len={len} > cap={cap}"
-                    )));
-                }
-                if std::str::from_utf8(&slice[8..8 + len]).is_err() {
-                    return Err(VmTrap::HostError("FixedStr invalid UTF-8".to_string()));
-                }
-                if slice[8 + len..].iter().any(|&b| b != 0) {
-                    return Err(VmTrap::HostError(
-                        "FixedStr non-zero trailing bytes".to_string(),
-                    ));
-                }
-                Ok(())
-            }
-            LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
-                for f in fields {
-                    let foff = base
-                        .checked_add(f.offset as usize)
-                        .ok_or_else(|| VmTrap::HostError("field offset overflow".to_string()))?;
-                    self.validate_external_bytes_at(f.layout_id, buf, foff)?;
-                    if let Some((lo, hi)) = f.refinement {
-                        let flay = &layouts[f.layout_id as usize];
-                        let fslice = &buf[foff..foff + flay.size as usize];
-                        if let Some(val) = Self::read_scalar_i128_from_slice(&flay.kind, fslice) {
-                            if val < lo || val > hi {
-                                return Err(VmTrap::RefinementViolation);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            LayoutKind::Array {
-                elem_layout,
-                cap,
-                stride,
-            } => {
-                let st = *stride as usize;
-                for i in 0..(*cap as usize) {
-                    let eoff = base
-                        .checked_add(
-                            i.checked_mul(st)
-                                .ok_or_else(|| VmTrap::HostError("array stride overflow".to_string()))?,
-                        )
-                        .ok_or_else(|| VmTrap::HostError("array offset overflow".to_string()))?;
-                    self.validate_external_bytes_at(*elem_layout, buf, eoff)?;
-                }
-                Ok(())
-            }
-            LayoutKind::RingBuf {
-                elem_layout,
-                cap,
-                stride,
-                slots_off,
-            } => {
-                let cap_u = *cap as usize;
-                if cap_u == 0 {
-                    return Err(VmTrap::HostError("RingBuf cap == 0".to_string()));
-                }
-                let head = usize::try_from(read_u64_le(&slice[0..8]))
-                    .map_err(|_| VmTrap::HostError("RingBuf head exceeds usize".to_string()))?;
-                let len = usize::try_from(read_u64_le(&slice[8..16]))
-                    .map_err(|_| VmTrap::HostError("RingBuf len exceeds usize".to_string()))?;
-                if head >= cap_u || len > cap_u {
-                    return Err(VmTrap::HostError(format!(
-                        "RingBuf head={head}, len={len}, cap={cap_u}"
-                    )));
-                }
-                let st = *stride as usize;
-                let so = *slots_off as usize;
-                for k in 0..len {
-                    let slot = (head + k) % cap_u;
-                    let eoff = base
-                        .checked_add(so)
-                        .and_then(|v| v.checked_add(slot.checked_mul(st)?))
-                        .ok_or_else(|| VmTrap::HostError("RingBuf offset overflow".to_string()))?;
-                    self.validate_external_bytes_at(*elem_layout, buf, eoff)?;
-                }
-                Ok(())
-            }
-            LayoutKind::Option {
-                payload_off,
-                some_layout,
-            } => {
-                let tag = slice[0];
-                if tag > 1 {
-                    return Err(VmTrap::HostError(format!("Option invalid tag {tag}")));
-                }
-                if tag == 1 {
-                    let poff = base
-                        .checked_add(*payload_off as usize)
-                        .ok_or_else(|| VmTrap::HostError("Option payload overflow".to_string()))?;
-                    self.validate_external_bytes_at(*some_layout, buf, poff)?;
-                }
-                Ok(())
-            }
-            LayoutKind::Result {
-                payload_off,
-                ok_layout,
-                err_layout,
-            } => {
-                let tag = slice[0];
-                if tag > 1 {
-                    return Err(VmTrap::HostError(format!("Result invalid tag {tag}")));
-                }
-                let inner = if tag == 0 { *ok_layout } else { *err_layout };
-                let poff = base
-                    .checked_add(*payload_off as usize)
-                    .ok_or_else(|| VmTrap::HostError("Result payload overflow".to_string()))?;
-                self.validate_external_bytes_at(inner, buf, poff)
-            }
-            LayoutKind::Enum {
-                tag_bytes,
-                payload_off,
-                variants,
-            }
-            | LayoutKind::StateMachine {
-                tag_bytes,
-                payload_off,
-                variants,
-                ..
-            }
-            | LayoutKind::StateMachineEvent {
-                tag_bytes,
-                payload_off,
-                variants,
-            } => {
-                if variants.is_empty() || *tag_bytes == 0 {
-                    return Err(VmTrap::HostError("empty sum layout".to_string()));
-                }
-                let tag = match *tag_bytes {
-                    1 => slice[0] as usize,
-                    2 => u16::from_le_bytes([slice[0], slice[1]]) as usize,
-                    _ => return Err(VmTrap::HostError("invalid tag_bytes".to_string())),
-                };
-                if tag >= variants.len() {
-                    return Err(VmTrap::HostError(format!(
-                        "sum tag {tag} >= {}",
-                        variants.len()
-                    )));
-                }
-                let pbase = base
-                    .checked_add(*payload_off as usize)
-                    .ok_or_else(|| VmTrap::HostError("sum payload overflow".to_string()))?;
-                for f in &variants[tag].fields {
-                    let foff = pbase
-                        .checked_add(f.offset as usize)
-                        .ok_or_else(|| VmTrap::HostError("variant field overflow".to_string()))?;
-                    self.validate_external_bytes_at(f.layout_id, buf, foff)?;
-                    if let Some((lo, hi)) = f.refinement {
-                        let flay = &layouts[f.layout_id as usize];
-                        let fslice = &buf[foff..foff + flay.size as usize];
-                        if let Some(val) = Self::read_scalar_i128_from_slice(&flay.kind, fslice) {
-                            if val < lo || val > hi {
-                                return Err(VmTrap::RefinementViolation);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            LayoutKind::StateMachineError { str_layout } => {
-                let tag = slice[0];
-                if tag > 2 {
-                    return Err(VmTrap::HostError(format!(
-                        "StateMachineError invalid tag {tag}"
-                    )));
-                }
-                self.validate_external_bytes_at(*str_layout, buf, base + 8)?;
-                if tag == 0 || tag == 2 {
-                    self.validate_external_bytes_at(*str_layout, buf, base + 16)?;
-                }
-                Ok(())
-            }
-        }
+        read_scalar_i128_from_slice_pub(kind, slice)
     }
 
     /// 在固定不重迁 `cold_mem` 中按对齐分配一个冷态块并返回受保护 `ColdHandle`。
@@ -1288,6 +1064,15 @@ impl Vm {
                 Vec::new(),
             )
         })?;
+        if (f.fn_flags & crate::jbc::fn_flags::IS_ASYNC) != 0 {
+            return Err(VmTrapError::new(
+                VmTrap::HostError(format!(
+                    "async function '{}' (F{fn_id}) cannot be invoked via sync Vm::call; use spawn_coro",
+                    f.name
+                )),
+                Vec::new(),
+            ));
+        }
         let pslots = f.param_reg_slots as usize;
         let has_sret = f.has_sret;
         let sret_lid = f.sret_layout_id;
@@ -5342,12 +5127,20 @@ impl FrameCtx<'_> {
                 Ok(())
             }
             Opcode::PopHandler => {
-                let cur = self
+                let Some(idx) = self.vm.active_handler else {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                };
+                let parent = self
                     .vm
-                    .active_handler
-                    .and_then(|idx| self.vm.handler_nodes.get(idx))
-                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                self.vm.active_handler = cur.parent;
+                    .handler_nodes
+                    .get(idx)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                    .parent;
+                self.vm.active_handler = parent;
+                // Verifier P5A 保证同帧内严格 LIFO 配对，及时弹出顶层节点防止循环内 `with` 堆膨胀
+                if idx + 1 == self.vm.handler_nodes.len() {
+                    self.vm.handler_nodes.pop();
+                }
                 Ok(())
             }
             Opcode::Trap => {
@@ -6091,6 +5884,314 @@ pub(crate) const fn split_i128(v: i128) -> (u64, u64) {
 #[inline(always)]
 pub(crate) fn read_u64_le(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+pub(crate) fn read_scalar_i128_from_slice_pub(kind: &LayoutKind, slice: &[u8]) -> Option<i128> {
+    match kind {
+        LayoutKind::Int(IntWidth::I8) => Some((slice[0] as i8) as i128),
+        LayoutKind::Int(IntWidth::I16) => Some(i16::from_le_bytes([slice[0], slice[1]]) as i128),
+        LayoutKind::Int(IntWidth::I32) => {
+            Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i128)
+        }
+        LayoutKind::Int(IntWidth::I64) | LayoutKind::Fixed { .. } | LayoutKind::Bps => {
+            Some(read_u64_le(slice) as i64 as i128)
+        }
+        LayoutKind::Int(IntWidth::U8) => Some(slice[0] as i128),
+        LayoutKind::Int(IntWidth::U16) => Some(u16::from_le_bytes([slice[0], slice[1]]) as i128),
+        LayoutKind::Int(IntWidth::U32) => {
+            Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i128)
+        }
+        LayoutKind::Int(IntWidth::U64) => Some(read_u64_le(slice) as i128),
+        LayoutKind::Int(IntWidth::I128) => {
+            let lo = read_u64_le(&slice[0..8]);
+            let hi = read_u64_le(&slice[8..16]);
+            Some(combine_i128(lo, hi))
+        }
+        _ => None,
+    }
+}
+
+/// 无状态递归校核外部传入字节切片的布局不变量与全部 `FieldDesc.refinement` 精化区间。
+///
+/// 供 Tier-0 `Vm` 与 Tier-1 `JitSmokeEngine` 共用单一真源，彻底消除双端封送校验分歧。
+pub fn validate_external_bytes_for_layouts(
+    layouts: &[TypeLayout],
+    str_pool_len: usize,
+    lid: LayoutId,
+    bytes: &[u8],
+) -> Result<(), VmTrap> {
+    let lay = layouts
+        .get(lid as usize)
+        .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
+    if bytes.len() != lay.size as usize {
+        return Err(VmTrap::HostError(format!(
+            "bytes.len()={} != L{lid}.size={}",
+            bytes.len(),
+            lay.size
+        )));
+    }
+    validate_external_bytes_at_for_layouts(layouts, str_pool_len, lid, bytes, 0)
+}
+
+fn validate_external_bytes_at_for_layouts(
+    layouts: &[TypeLayout],
+    str_pool_len: usize,
+    lid: LayoutId,
+    buf: &[u8],
+    base: usize,
+) -> Result<(), VmTrap> {
+    let lay = layouts
+        .get(lid as usize)
+        .ok_or_else(|| VmTrap::HostError(format!("invalid layout L{lid}")))?;
+    let sz = lay.size as usize;
+    let slice = buf
+        .get(
+            base..base
+                .checked_add(sz)
+                .ok_or_else(|| VmTrap::HostError("offset overflow".to_string()))?,
+        )
+        .ok_or_else(|| VmTrap::HostError(format!("L{lid} slice OOB")))?;
+
+    match &lay.kind {
+        LayoutKind::Unit
+        | LayoutKind::Int(_)
+        | LayoutKind::Fixed { .. }
+        | LayoutKind::Bps => Ok(()),
+        LayoutKind::Bool => {
+            if slice[0] > 1 {
+                return Err(VmTrap::HostError(format!("invalid Bool byte {}", slice[0])));
+            }
+            Ok(())
+        }
+        LayoutKind::Str => {
+            let h = usize::try_from(read_u64_le(slice))
+                .map_err(|_| VmTrap::HostError("Str handle exceeds usize".to_string()))?;
+            if h >= str_pool_len {
+                return Err(VmTrap::HostError(format!(
+                    "invalid Str handle {h} >= {str_pool_len}"
+                )));
+            }
+            Ok(())
+        }
+        LayoutKind::FixedStr { cap } => {
+            let len = usize::try_from(read_u64_le(&slice[0..8]))
+                .map_err(|_| VmTrap::HostError("FixedStr len exceeds usize".to_string()))?;
+            if len > *cap as usize || 8 + len > sz {
+                return Err(VmTrap::HostError(format!("FixedStr len={len} > cap={cap}")));
+            }
+            if std::str::from_utf8(&slice[8..8 + len]).is_err() {
+                return Err(VmTrap::HostError("FixedStr invalid UTF-8".to_string()));
+            }
+            if slice[8 + len..].iter().any(|&b| b != 0) {
+                return Err(VmTrap::HostError(
+                    "FixedStr non-zero trailing bytes".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+            for f in fields {
+                let foff = base
+                    .checked_add(f.offset as usize)
+                    .ok_or_else(|| VmTrap::HostError("field offset overflow".to_string()))?;
+                validate_external_bytes_at_for_layouts(
+                    layouts,
+                    str_pool_len,
+                    f.layout_id,
+                    buf,
+                    foff,
+                )?;
+                if let Some((lo, hi)) = f.refinement {
+                    let flay = &layouts[f.layout_id as usize];
+                    let fslice = &buf[foff..foff + flay.size as usize];
+                    if let Some(val) = read_scalar_i128_from_slice_pub(&flay.kind, fslice) {
+                        if val < lo || val > hi {
+                            return Err(VmTrap::RefinementViolation);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        LayoutKind::Array {
+            elem_layout,
+            cap,
+            stride,
+        } => {
+            let st = *stride as usize;
+            for i in 0..(*cap as usize) {
+                let eoff = base
+                    .checked_add(
+                        i.checked_mul(st)
+                            .ok_or_else(|| VmTrap::HostError("array stride overflow".to_string()))?,
+                    )
+                    .ok_or_else(|| VmTrap::HostError("array offset overflow".to_string()))?;
+                validate_external_bytes_at_for_layouts(
+                    layouts,
+                    str_pool_len,
+                    *elem_layout,
+                    buf,
+                    eoff,
+                )?;
+            }
+            Ok(())
+        }
+        LayoutKind::RingBuf {
+            elem_layout,
+            cap,
+            stride,
+            slots_off,
+        } => {
+            let cap_u = *cap as usize;
+            if cap_u == 0 {
+                return Err(VmTrap::HostError("RingBuf cap == 0".to_string()));
+            }
+            let head = usize::try_from(read_u64_le(&slice[0..8]))
+                .map_err(|_| VmTrap::HostError("RingBuf head exceeds usize".to_string()))?;
+            let len = usize::try_from(read_u64_le(&slice[8..16]))
+                .map_err(|_| VmTrap::HostError("RingBuf len exceeds usize".to_string()))?;
+            if head >= cap_u || len > cap_u {
+                return Err(VmTrap::HostError(format!(
+                    "RingBuf head={head}, len={len}, cap={cap_u}"
+                )));
+            }
+            let st = *stride as usize;
+            let so = *slots_off as usize;
+            for k in 0..len {
+                let slot = (head + k) % cap_u;
+                let eoff = base
+                    .checked_add(so)
+                    .and_then(|v| v.checked_add(slot.checked_mul(st)?))
+                    .ok_or_else(|| VmTrap::HostError("RingBuf offset overflow".to_string()))?;
+                validate_external_bytes_at_for_layouts(
+                    layouts,
+                    str_pool_len,
+                    *elem_layout,
+                    buf,
+                    eoff,
+                )?;
+            }
+            Ok(())
+        }
+        LayoutKind::Option {
+            payload_off,
+            some_layout,
+        } => {
+            let tag = slice[0];
+            if tag > 1 {
+                return Err(VmTrap::HostError(format!("Option invalid tag {tag}")));
+            }
+            if tag == 1 {
+                let poff = base
+                    .checked_add(*payload_off as usize)
+                    .ok_or_else(|| VmTrap::HostError("Option payload overflow".to_string()))?;
+                validate_external_bytes_at_for_layouts(
+                    layouts,
+                    str_pool_len,
+                    *some_layout,
+                    buf,
+                    poff,
+                )?;
+            }
+            Ok(())
+        }
+        LayoutKind::Result {
+            payload_off,
+            ok_layout,
+            err_layout,
+        } => {
+            let tag = slice[0];
+            if tag > 1 {
+                return Err(VmTrap::HostError(format!("Result invalid tag {tag}")));
+            }
+            let inner = if tag == 0 { *ok_layout } else { *err_layout };
+            let poff = base
+                .checked_add(*payload_off as usize)
+                .ok_or_else(|| VmTrap::HostError("Result payload overflow".to_string()))?;
+            validate_external_bytes_at_for_layouts(layouts, str_pool_len, inner, buf, poff)
+        }
+        LayoutKind::Enum {
+            tag_bytes,
+            payload_off,
+            variants,
+        }
+        | LayoutKind::StateMachine {
+            tag_bytes,
+            payload_off,
+            variants,
+            ..
+        }
+        | LayoutKind::StateMachineEvent {
+            tag_bytes,
+            payload_off,
+            variants,
+        } => {
+            if variants.is_empty() || *tag_bytes == 0 {
+                return Err(VmTrap::HostError("empty sum layout".to_string()));
+            }
+            let tag = match *tag_bytes {
+                1 => slice[0] as usize,
+                2 => u16::from_le_bytes([slice[0], slice[1]]) as usize,
+                _ => return Err(VmTrap::HostError("invalid tag_bytes".to_string())),
+            };
+            if tag >= variants.len() {
+                return Err(VmTrap::HostError(format!(
+                    "sum tag {tag} >= {}",
+                    variants.len()
+                )));
+            }
+            let pbase = base
+                .checked_add(*payload_off as usize)
+                .ok_or_else(|| VmTrap::HostError("sum payload overflow".to_string()))?;
+            for f in &variants[tag].fields {
+                let foff = pbase
+                    .checked_add(f.offset as usize)
+                    .ok_or_else(|| VmTrap::HostError("variant field overflow".to_string()))?;
+                validate_external_bytes_at_for_layouts(
+                    layouts,
+                    str_pool_len,
+                    f.layout_id,
+                    buf,
+                    foff,
+                )?;
+                if let Some((lo, hi)) = f.refinement {
+                    let flay = &layouts[f.layout_id as usize];
+                    let fslice = &buf[foff..foff + flay.size as usize];
+                    if let Some(val) = read_scalar_i128_from_slice_pub(&flay.kind, fslice) {
+                        if val < lo || val > hi {
+                            return Err(VmTrap::RefinementViolation);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        LayoutKind::StateMachineError { str_layout } => {
+            let tag = slice[0];
+            if tag > 2 {
+                return Err(VmTrap::HostError(format!(
+                    "StateMachineError invalid tag {tag}"
+                )));
+            }
+            validate_external_bytes_at_for_layouts(
+                layouts,
+                str_pool_len,
+                *str_layout,
+                buf,
+                base + 8,
+            )?;
+            if tag == 0 || tag == 2 {
+                validate_external_bytes_at_for_layouts(
+                    layouts,
+                    str_pool_len,
+                    *str_layout,
+                    buf,
+                    base + 16,
+                )?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[inline(always)]
