@@ -14,11 +14,13 @@ pub mod layout;
 pub mod lexer;
 pub mod lsp;
 pub mod manifest;
+pub mod mir;
 pub mod parser;
 pub mod pkg;
 pub mod project_check;
 pub mod sha256;
 pub mod types;
+pub mod vm;
 
 use diag::{Diagnostic, Severity, Span};
 use pkg::{ResolveOptions, ResolvedGraph};
@@ -327,4 +329,195 @@ fn main() {{
 "#,
         call_args.join(", ")
     ));
+}
+
+// ==================== Step 2A: .jbc 编译、强制校验与 Tier-0 VM 运行 API ====================
+
+/// 虚拟机端到端执行错误分类（区分编译/校验诊断与运行时陷阱）。
+#[derive(Clone, Debug)]
+pub enum VmRunError {
+    Diagnostics(Vec<Diagnostic>),
+    Trap(vm::VmTrapError),
+}
+
+/// 将单文件简律源码编译为经 Bytecode Verifier 强制校验通过的 `.jbc` 字节流。
+pub fn compile_to_jbc(file: &str, src: &str) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let (out, info) = check_source_with_info(file, src);
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
+    let prog = out.program.expect("program must exist when no errors");
+    let info = info.expect("type info must exist when no errors");
+    let module = mir::lower_program_to_jbc(file, &prog, &info).map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_JBC_INVALID_FN",
+            "E_JBC_INVALID_FN.msg",
+            file,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let bytes = jbc::encode_jbc(&module).map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_JBC_INVALID_FN",
+            "E_JBC_INVALID_FN.msg",
+            file,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let _ = jbc_verify::verify_jbc_bytes(file, &bytes)?;
+    Ok((bytes, out.diagnostics))
+}
+
+/// 将多文件包或工作区编译为经 Bytecode Verifier 强制校验通过的 `.jbc` 字节流。
+pub fn compile_project_to_jbc(
+    input: &Path,
+    opts: &ResolveOptions,
+) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let out = check_project(input, opts)?;
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
+    let app_count = out
+        .graph
+        .workspace_member_ids
+        .iter()
+        .filter(|&&id| out.graph.packages[id].kind == manifest::PkgKind::App)
+        .count();
+    let entry_pkg_id = if out.graph.is_virtual_workspace
+        || opts.target_package.is_some()
+        || app_count >= 1
+    {
+        Some(pkg::select_target_app(
+            &out.graph,
+            opts.target_package.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    let disp = pkg::normalize_display_path(input);
+    let module = mir::lower_project_to_jbc(&out.graph, &out.modules, &out.info, entry_pkg_id, None)
+        .map_err(|msg| {
+            vec![Diagnostic::error_key(
+                "E_JBC_INVALID_FN",
+                "E_JBC_INVALID_FN.msg",
+                &disp,
+                Span::new(1, 1, 1),
+            )
+            .with_arg("detail", msg)]
+        })?;
+    let bytes = jbc::encode_jbc(&module).map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_JBC_INVALID_FN",
+            "E_JBC_INVALID_FN.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let _ = jbc_verify::verify_jbc_bytes(&disp, &bytes)?;
+    Ok((bytes, out.diagnostics))
+}
+
+/// 校核 `.jbc` 模块是否满足 `jian run` 的标准入口要求（`HAS_MAIN`、`() -> I64` 且仅允许 `Console` 效应）。
+pub fn validate_jbc_runnable_main(
+    file: &str,
+    verified: &jbc_verify::VerifiedModule,
+    strict_console_only: bool,
+) -> Result<(), Vec<Diagnostic>> {
+    let m = verified.module();
+    if (m.flags & jbc::jbc_flags::HAS_MAIN) == 0 {
+        let has_any_main = m
+            .functions
+            .iter()
+            .any(|f| f.name == "main" || f.name.ends_with("::main"));
+        if has_any_main {
+            return Err(vec![Diagnostic::error_key(
+                "E_INVALID_MAIN",
+                "E_INVALID_MAIN.msg",
+                file,
+                Span::new(1, 1, 1),
+            )]);
+        }
+        return Err(vec![Diagnostic::error_key(
+            "E_NO_MAIN",
+            "E_NO_MAIN.msg",
+            file,
+            Span::new(1, 1, 1),
+        )
+        .with_hint_key("E_NO_MAIN.hint")]);
+    }
+    let entry = &m.functions[m.entry_fn_id as usize];
+    if entry.has_sret || entry.param_reg_slots != 0 || entry.ret_reg_ty != jbc::RegTy::I64 {
+        return Err(vec![Diagnostic::error_key(
+            "E_INVALID_MAIN",
+            "E_INVALID_MAIN.msg",
+            file,
+            Span::new(1, 1, 1),
+        )]);
+    }
+    if strict_console_only {
+        for &eid in &entry.required_effects {
+            let eff = &m.effects[eid as usize];
+            let short = eff
+                .canonical_id
+                .rsplit("::")
+                .next()
+                .unwrap_or(&eff.canonical_id);
+            if short != "Console" {
+                return Err(vec![Diagnostic::error_key(
+                    "E_UNSUPPORTED_MAIN_EFFECT",
+                    "E_UNSUPPORTED_MAIN_EFFECT.msg",
+                    file,
+                    Span::new(1, 1, 1),
+                )
+                .with_arg("effect", &eff.canonical_id)]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验并直接运行原始 `.jbc` 字节流（强制走 `verify_jbc_bytes`，`strict_console_only` 控制是否仅允许 `Console` 效应）。
+pub fn run_jbc_bytes_on_vm(
+    file: &str,
+    bytes: &[u8],
+    config: vm::VmConfig,
+    host: &mut dyn vm::HostHandler,
+    strict_console_only: bool,
+) -> Result<i64, VmRunError> {
+    let verified = jbc_verify::verify_jbc_bytes(file, bytes).map_err(VmRunError::Diagnostics)?;
+    validate_jbc_runnable_main(file, &verified, strict_console_only)
+        .map_err(VmRunError::Diagnostics)?;
+    let mut engine = vm::Vm::new(verified, config)
+        .map_err(|d| VmRunError::Diagnostics(vec![*d]))?;
+    engine.run_main(host).map_err(VmRunError::Trap)
+}
+
+/// 编译单文件源码并在 Tier-0 `jian-vm` 上运行（返回 `(main_exit_code, warnings)`）。
+pub fn run_source_on_vm(
+    file: &str,
+    src: &str,
+    config: vm::VmConfig,
+    host: &mut dyn vm::HostHandler,
+) -> Result<(i64, Vec<Diagnostic>), VmRunError> {
+    let (bytes, warnings) = compile_to_jbc(file, src).map_err(VmRunError::Diagnostics)?;
+    let code = run_jbc_bytes_on_vm(file, &bytes, config, host, false)?;
+    Ok((code, warnings))
+}
+
+/// 编译多文件包/工作区并在 Tier-0 `jian-vm` 上运行（返回 `(main_exit_code, warnings)`）。
+pub fn run_project_on_vm(
+    input: &Path,
+    opts: &ResolveOptions,
+    config: vm::VmConfig,
+    host: &mut dyn vm::HostHandler,
+) -> Result<(i64, Vec<Diagnostic>), VmRunError> {
+    let (bytes, warnings) =
+        compile_project_to_jbc(input, opts).map_err(VmRunError::Diagnostics)?;
+    let disp = pkg::normalize_display_path(input);
+    let code = run_jbc_bytes_on_vm(&disp, &bytes, config, host, true)?;
+    Ok((code, warnings))
 }

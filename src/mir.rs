@@ -1,0 +1,6112 @@
+//! 简律 (Jian) Step 2A 类型化寄存器中端 `Jian-MIR` 降级器（`AST + TypeInfo -> JbcModule`）。
+//!
+//! 严格遵循 `docs/design/step-2a-mir-jbc-and-tier0-vm.md`（Rev.4 终审定稿）§3：
+//! - 支持单文件与多包工程确定性降级（按规范 `(pkg_name, bucket, mod_path)` 与函数规范名排序，零路径/哈希表随机漂移）；
+//! - 严格遵守 DPS 非别名返值（`sret`）、显式指针协变（`AsConstPtr`/`AsStateView`）与连续实参寄存器窗口；
+//! - 完整实现合成状态机 `__sm_step_<id>`、统一 `ensures` 尾声（含 `?` 与 `result` 遮蔽、发散函数零死块）、
+//!   `EffectCall` 精化返值守卫、满界无溢出 `ForRange`、`ForIter`、短路逻辑、单次求值 `[init; N]`、
+//!   全 19 类等值比较与原子受检和类型 `match`（含 `P1 | P2` 与 `Hotfix` 只读冷态嵌套投影）；
+//! - 局部窥孔优化将 `Cmp* + BrIf*` 融合为 `JmpIf*`，所有产物 100% 通过 `jbc_verify`。
+
+use crate::ast::{
+    BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, IfNode, Item, MatchArm, ModuleKind,
+    Pattern, PatternKind, Program, ScalarBound, ScalarBoundKind, StateMachineDecl, Stmt,
+    TransitionRule, UnaryOp,
+};
+use crate::jbc::{
+    dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, enc_br, enc_call,
+    enc_ptr_off, enc_ptr_var, enc_ri, enc_rrr, fn_flags, int_width_to_code, jbc_flags, ArithOp,
+    CmpCond, EffectCallSite, EffectDesc, EffectMethodDesc, FrameSlotDesc, IntMethodOp, JbcFunc,
+    JbcModule, Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
+};
+use crate::layout::{align_up_u32, LayoutBuilder, LayoutId, LayoutKind};
+use crate::pkg::ResolvedGraph;
+use crate::project_check::ParsedModule;
+use crate::types::{
+    fold_signed_u128, parse_fixed_scaled_i64, EnumVariantDefKind, FoldedConst, IntWidth,
+    ResolvedPathTarget, Ty, TypeInfo,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+// ==================== 公开入口 API ====================
+
+/// 将经 `check_program` 校验通过的单文件程序降级为规范 `.jbc` 模块。
+pub fn lower_program_to_jbc(
+    file: &str,
+    prog: &Program,
+    info: &TypeInfo,
+) -> Result<JbcModule, String> {
+    let mut mb = MirModuleBuilder::new(info, LayoutBuilder::for_single_file(info));
+    let (cold_schemas, cold_hash, export_hash) = mb.lb.build_single_file_metadata(prog)?;
+
+    let tasks = vec![ModuleTask {
+        file: file.to_string(),
+        key_prefix: String::new(),
+        module_kind: prog.module_kind,
+        program: prog,
+    }];
+    let entry_main_key = find_valid_main_key(&tasks, info, None);
+    let is_hotfix_pack = prog.module_kind == ModuleKind::Hotfix
+        && cold_schemas
+            .iter()
+            .all(|c| c.role == crate::layout::ColdSchemaRole::RequiredByHotfix);
+    mb.lower_all(&tasks, cold_schemas, cold_hash, export_hash, entry_main_key, is_hotfix_pack)
+}
+
+/// 将经 `check_project_graph` 校验通过的多包工程降级为规范 `.jbc` 模块。
+///
+/// - `entry_pkg_id`：指定二进制入口包（用于定位 `main` 设 `HAS_MAIN`）；
+/// - `hotfix_only_pkg_id`：若为 `Some(pid)`，仅导出该热更包函数并按条件置位 `HOTFIX_PACK`。
+pub fn lower_project_to_jbc(
+    graph: &ResolvedGraph,
+    modules: &[ParsedModule],
+    info: &TypeInfo,
+    entry_pkg_id: Option<usize>,
+    hotfix_only_pkg_id: Option<usize>,
+) -> Result<JbcModule, String> {
+    let mut mb = MirModuleBuilder::new(info, LayoutBuilder::for_project(graph, modules, info));
+    let (cold_schemas, cold_hash, export_hash) =
+        mb.lb.build_project_metadata(modules, hotfix_only_pkg_id)?;
+
+    // 按规范 `(pkg_name, bucket, mod_path)` 确定性排序，彻底消除路径/遍历顺序漂移（闭环 T1-12）
+    let mut sorted_mods: Vec<&ParsedModule> = modules
+        .iter()
+        .filter(|pm| hotfix_only_pkg_id.is_none_or(|pid| pm.pkg_id == pid))
+        .collect();
+    sorted_mods.sort_by(|a, b| {
+        let pa = &graph.packages[a.pkg_id];
+        let pb = &graph.packages[b.pkg_id];
+        (
+            pa.name.as_str(),
+            pa.bucket.to_string(),
+            a.mod_path.as_slice(),
+        )
+            .cmp(&(
+                pb.name.as_str(),
+                pb.bucket.to_string(),
+                b.mod_path.as_slice(),
+            ))
+    });
+
+    let tasks: Vec<ModuleTask<'_>> = sorted_mods
+        .iter()
+        .map(|pm| ModuleTask {
+            file: pm.display_path.clone(),
+            key_prefix: pm.key_prefix.clone(),
+            module_kind: pm.effective_kind,
+            program: &pm.program,
+        })
+        .collect();
+
+    let target_entry_prefix = entry_pkg_id.and_then(|pid| {
+        sorted_mods
+            .iter()
+            .find(|pm| pm.pkg_id == pid && pm.is_entry_main)
+            .map(|pm| pm.key_prefix.clone())
+    });
+    let entry_main_key = if hotfix_only_pkg_id.is_some() {
+        None
+    } else {
+        find_valid_main_key(&tasks, info, target_entry_prefix.as_deref())
+    };
+    let is_hotfix_pack = hotfix_only_pkg_id.is_some()
+        && tasks.iter().all(|t| t.module_kind == ModuleKind::Hotfix)
+        && cold_schemas
+            .iter()
+            .all(|c| c.role == crate::layout::ColdSchemaRole::RequiredByHotfix);
+    mb.lower_all(&tasks, cold_schemas, cold_hash, export_hash, entry_main_key, is_hotfix_pack)
+}
+
+struct ModuleTask<'a> {
+    file: String,
+    key_prefix: String,
+    module_kind: ModuleKind,
+    program: &'a Program,
+}
+
+fn find_valid_main_key(
+    tasks: &[ModuleTask<'_>],
+    info: &TypeInfo,
+    prefer_prefix: Option<&str>,
+) -> Option<String> {
+    for t in tasks {
+        if let Some(pref) = prefer_prefix {
+            if t.key_prefix != pref {
+                continue;
+            }
+        }
+        for item in &t.program.items {
+            if let Item::Fn(f) = item {
+                if f.name == "main" {
+                    let key = format!("{}{}", t.key_prefix, f.name);
+                    if let Some((params, ret, _)) = info.fn_sigs.get(&key) {
+                        if params.is_empty()
+                            && matches!(
+                                ret.strip_refinement(),
+                                Ty::Int {
+                                    width: IntWidth::I64,
+                                    ..
+                                }
+                            )
+                        {
+                            return Some(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+// ==================== 模块级降级构建器 ====================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValKind {
+    Unit,
+    Scalar(RegTy),
+    I128,
+    Agg(LayoutId),
+}
+
+#[derive(Clone, Debug)]
+struct LoweredFnSig {
+    fn_id: u32,
+    canonical_name: String,
+    has_sret: bool,
+    sret_layout_id: LayoutId,
+    param_reg_tys: Vec<RegTy>,
+    ret_reg_ty: RegTy,
+    required_effects: Vec<u16>,
+    reads_states: Vec<LayoutId>,
+    fn_flags: u32,
+}
+
+struct MirModuleBuilder<'a> {
+    info: &'a TypeInfo,
+    lb: LayoutBuilder<'a>,
+    string_pool: Vec<String>,
+    str_map: HashMap<String, u32>,
+    const64: Vec<u64>,
+    const64_map: HashMap<u64, u32>,
+    const128: Vec<i128>,
+    const128_map: HashMap<i128, u32>,
+    jump_tables: Vec<Vec<u32>>,
+    effects: Vec<EffectDesc>,
+    effect_id_by_key: HashMap<String, u16>,
+    effect_method_idx: HashMap<(u16, String), u16>,
+    effect_call_sites: Vec<EffectCallSite>,
+    effect_call_site_map: HashMap<(u16, u16), u32>,
+    fn_sigs: HashMap<String, LoweredFnSig>,
+    sm_step_fn_ids: HashMap<String, u32>,
+}
+
+impl<'a> MirModuleBuilder<'a> {
+    fn new(info: &'a TypeInfo, lb: LayoutBuilder<'a>) -> Self {
+        let mut str_map = HashMap::new();
+        str_map.insert(String::new(), 0);
+        Self {
+            info,
+            lb,
+            string_pool: vec![String::new()],
+            str_map,
+            const64: Vec::new(),
+            const64_map: HashMap::new(),
+            const128: Vec::new(),
+            const128_map: HashMap::new(),
+            jump_tables: Vec::new(),
+            effects: Vec::new(),
+            effect_id_by_key: HashMap::new(),
+            effect_method_idx: HashMap::new(),
+            effect_call_sites: Vec::new(),
+            effect_call_site_map: HashMap::new(),
+            fn_sigs: HashMap::new(),
+            sm_step_fn_ids: HashMap::new(),
+        }
+    }
+
+    fn intern_str(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.str_map.get(s) {
+            return id;
+        }
+        let id = self.string_pool.len() as u32;
+        self.string_pool.push(s.to_string());
+        self.str_map.insert(s.to_string(), id);
+        id
+    }
+
+    fn intern_const64(&mut self, v: u64) -> u32 {
+        if let Some(&id) = self.const64_map.get(&v) {
+            return id;
+        }
+        let id = self.const64.len() as u32;
+        self.const64.push(v);
+        self.const64_map.insert(v, id);
+        id
+    }
+
+    fn intern_const128(&mut self, v: i128) -> u32 {
+        if let Some(&id) = self.const128_map.get(&v) {
+            return id;
+        }
+        let id = self.const128.len() as u32;
+        self.const128.push(v);
+        self.const128_map.insert(v, id);
+        id
+    }
+
+    fn intern_effect_call_site(&mut self, eff_id: u16, method_idx: u16) -> u32 {
+        if let Some(&sid) = self.effect_call_site_map.get(&(eff_id, method_idx)) {
+            return sid;
+        }
+        let sid = self.effect_call_sites.len() as u32;
+        self.effect_call_sites
+            .push(EffectCallSite { eff_id, method_idx });
+        self.effect_call_site_map.insert((eff_id, method_idx), sid);
+        sid
+    }
+
+    fn val_kind_of(&mut self, ty: &Ty) -> Result<ValKind, String> {
+        let base = ty.strip_refinement();
+        match &base {
+            Ty::Unit | Ty::Never => Ok(ValKind::Unit),
+            Ty::Bool => Ok(ValKind::Scalar(RegTy::Bool)),
+            Ty::Str => Ok(ValKind::Scalar(RegTy::Str)),
+            Ty::Int {
+                width: IntWidth::I128,
+                ..
+            } => Ok(ValKind::I128),
+            Ty::Int { width, .. } => Ok(ValKind::Scalar(RegTy::from_int_width(*width))),
+            Ty::Fixed { .. } | Ty::Bps { .. } => Ok(ValKind::Scalar(RegTy::I64)),
+            Ty::StateView(key) => {
+                let lid = self.lb.intern_ty(&Ty::StateBlock(key.clone()))?;
+                Ok(ValKind::Scalar(RegTy::StateView(lid)))
+            }
+            Ty::Slice(elem) => {
+                let elid = self.lb.intern_ty(elem)?;
+                Ok(ValKind::Scalar(RegTy::Slice(elid)))
+            }
+            Ty::Option(inner) => {
+                if let Ty::Slice(elem) = inner.as_ref() {
+                    let elid = self.lb.intern_ty(elem)?;
+                    Ok(ValKind::Scalar(RegTy::OptSlice(elid)))
+                } else {
+                    let lid = self.lb.intern_ty(&base)?;
+                    Ok(ValKind::Agg(lid))
+                }
+            }
+            _ => {
+                let lid = self.lb.intern_ty(&base)?;
+                Ok(ValKind::Agg(lid))
+            }
+        }
+    }
+
+    fn push_param_reg_tys(&mut self, out: &mut Vec<RegTy>, ty: &Ty) -> Result<(), String> {
+        match self.val_kind_of(ty)? {
+            ValKind::Unit => out.push(RegTy::Void),
+            ValKind::Scalar(rt) => out.push(rt),
+            ValKind::I128 => {
+                out.push(RegTy::I128Lo);
+                out.push(RegTy::I128Hi);
+            }
+            ValKind::Agg(lid) => out.push(RegTy::ConstPtr(lid)),
+        }
+        Ok(())
+    }
+
+    fn lower_all(
+        &mut self,
+        tasks: &[ModuleTask<'_>],
+        cold_schemas: Vec<crate::layout::ColdSchemaEntry>,
+        cold_schema_hash: [u8; 32],
+        export_abi_hash: [u8; 32],
+        entry_main_key: Option<String>,
+        is_hotfix_pack: bool,
+    ) -> Result<JbcModule, String> {
+        // 1. 确定性注册所有用到的 Effect 与方法 ABI（按规范 canonical_id 排序）
+        let mut eff_keys_sorted: Vec<(String, String)> = self
+            .info
+            .effect_sigs
+            .keys()
+            .map(|k| (self.lb.canonical_name_for(k), k.clone()))
+            .collect();
+        eff_keys_sorted.sort();
+        for (canon, key) in eff_keys_sorted {
+            let eff_id = self.effects.len() as u16;
+            self.effect_id_by_key.insert(key.clone(), eff_id);
+            let mut methods_sorted: BTreeMap<String, (Vec<Ty>, Ty)> = BTreeMap::new();
+            if let Some(map) = self.info.effect_sigs.get(&key) {
+                for (mname, sig) in map {
+                    methods_sorted.insert(mname.clone(), sig.clone());
+                }
+            }
+            let mut mdescs = Vec::with_capacity(methods_sorted.len());
+            for (mname, (ptys, rty)) in methods_sorted {
+                let midx = mdescs.len() as u16;
+                self.effect_method_idx.insert((eff_id, mname.clone()), midx);
+                let mut param_reg_tys = Vec::new();
+                let (has_sret, sret_layout_id, ret_reg_ty) = match self.val_kind_of(&rty)? {
+                    ValKind::Unit => (false, 0, RegTy::Void),
+                    ValKind::Scalar(rt) => (false, 0, rt),
+                    ValKind::I128 => (false, 0, RegTy::I128Lo),
+                    ValKind::Agg(lid) => {
+                        param_reg_tys.push(RegTy::MutPtr(lid));
+                        (true, lid, RegTy::Void)
+                    }
+                };
+                for pt in &ptys {
+                    self.push_param_reg_tys(&mut param_reg_tys, pt)?;
+                }
+                mdescs.push(EffectMethodDesc {
+                    name: mname,
+                    has_sret,
+                    sret_layout_id,
+                    param_reg_tys,
+                    ret_reg_ty,
+                });
+            }
+            let short = canon.rsplit("::").next().unwrap_or(&canon);
+            let is_forbidden = matches!(
+                short,
+                "Fs" | "Process" | "Net" | "RawSocket" | "UnsafeHost"
+            );
+            self.effects.push(EffectDesc {
+                canonical_id: canon,
+                is_forbidden_hotfix: is_forbidden,
+                methods: mdescs,
+            });
+        }
+
+        // 2. 确定性收集全部普通函数与状态机，按规范名排序分配连续 FnId
+        enum PendingFn<'b> {
+            User {
+                key: String,
+                canon: String,
+                file: String,
+                key_prefix: String,
+                module_kind: ModuleKind,
+                decl: &'b FnDecl,
+            },
+            SmStep {
+                sm_key: String,
+                canon: String,
+                file: String,
+                key_prefix: String,
+                module_kind: ModuleKind,
+                decl: &'b StateMachineDecl,
+            },
+        }
+        let mut pending: Vec<PendingFn<'_>> = Vec::new();
+        for t in tasks {
+            for item in &t.program.items {
+                match item {
+                    Item::Fn(f) => {
+                        let key = format!("{}{}", t.key_prefix, f.name);
+                        let canon = self.lb.canonical_name_for(&key);
+                        pending.push(PendingFn::User {
+                            key,
+                            canon,
+                            file: t.file.clone(),
+                            key_prefix: t.key_prefix.clone(),
+                            module_kind: t.module_kind,
+                            decl: f,
+                        });
+                    }
+                    Item::StateMachine(sm) => {
+                        let sm_key = format!("{}{}", t.key_prefix, sm.name);
+                        let canon = format!("__sm_step_{}", self.lb.canonical_name_for(&sm_key));
+                        pending.push(PendingFn::SmStep {
+                            sm_key,
+                            canon,
+                            file: t.file.clone(),
+                            key_prefix: t.key_prefix.clone(),
+                            module_kind: t.module_kind,
+                            decl: sm,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pending.sort_by(|a, b| {
+            let ca = match a {
+                PendingFn::User { canon, .. } | PendingFn::SmStep { canon, .. } => canon.as_str(),
+            };
+            let cb = match b {
+                PendingFn::User { canon, .. } | PendingFn::SmStep { canon, .. } => canon.as_str(),
+            };
+            ca.cmp(cb)
+        });
+
+        // 3. 预注册全部函数签名并回填 StateMachine 布局的 step_fn_id
+        for (idx, p) in pending.iter().enumerate() {
+            let fn_id = idx as u32;
+            match p {
+                PendingFn::User {
+                    key,
+                    canon,
+                    module_kind,
+                    decl,
+                    ..
+                } => {
+                    let (ptys, rty, effs) = self
+                        .info
+                        .fn_sigs
+                        .get(key)
+                        .cloned()
+                        .ok_or_else(|| format!("缺少函数 '{key}' 签名"))?;
+                    let reads_keys = self.info.fn_reads.get(key).cloned().unwrap_or_default();
+                    let mut param_reg_tys = Vec::new();
+                    let (has_sret, sret_layout_id, ret_reg_ty) = match self.val_kind_of(&rty)? {
+                        ValKind::Unit => (false, 0, RegTy::Void),
+                        ValKind::Scalar(rt) => (false, 0, rt),
+                        ValKind::I128 => (false, 0, RegTy::I128Lo),
+                        ValKind::Agg(lid) => {
+                            param_reg_tys.push(RegTy::MutPtr(lid));
+                            (true, lid, RegTy::Void)
+                        }
+                    };
+                    for pt in &ptys {
+                        self.push_param_reg_tys(&mut param_reg_tys, pt)?;
+                    }
+                    let mut req_effs = BTreeSet::new();
+                    for ek in &effs {
+                        if let Some(&eid) = self.effect_id_by_key.get(ek) {
+                            req_effs.insert(eid);
+                        }
+                    }
+                    let mut reads_lids = BTreeSet::new();
+                    for rk in &reads_keys {
+                        let lid = self.lb.intern_ty(&Ty::StateBlock(rk.clone()))?;
+                        reads_lids.insert(lid);
+                    }
+                    let mut fflags = 0u32;
+                    if *module_kind == ModuleKind::State {
+                        fflags |= fn_flags::IS_COLD_STATE;
+                    } else if *module_kind == ModuleKind::Hotfix {
+                        fflags |= fn_flags::IS_HOTFIX;
+                    }
+                    if !decl.ensures.is_empty() {
+                        fflags |= fn_flags::HAS_ENSURES;
+                    }
+                    self.fn_sigs.insert(
+                        key.clone(),
+                        LoweredFnSig {
+                            fn_id,
+                            canonical_name: canon.clone(),
+                            has_sret,
+                            sret_layout_id,
+                            param_reg_tys,
+                            ret_reg_ty,
+                            required_effects: req_effs.into_iter().collect(),
+                            reads_states: reads_lids.into_iter().collect(),
+                            fn_flags: fflags,
+                        },
+                    );
+                }
+                PendingFn::SmStep {
+                    sm_key,
+                    canon,
+                    module_kind,
+                    ..
+                } => {
+                    let sm_lid = self.lb.intern_ty(&Ty::StateMachine(sm_key.clone()))?;
+                    let ev_lid = self.lb.intern_ty(&Ty::StateMachineEvent(sm_key.clone()))?;
+                    let res_ty = Ty::Result(
+                        Box::new(Ty::StateMachine(sm_key.clone())),
+                        Box::new(Ty::StateMachineError(sm_key.clone())),
+                    );
+                    let res_lid = self.lb.intern_ty(&res_ty)?;
+                    // 回填 StateMachine 布局中的专属 step_fn_id
+                    if let LayoutKind::StateMachine { step_fn_id, .. } =
+                        &mut self.lb.layouts[sm_lid as usize].kind
+                    {
+                        *step_fn_id = fn_id;
+                    }
+                    self.sm_step_fn_ids.insert(sm_key.clone(), fn_id);
+                    let mut fflags = fn_flags::IS_SM_STEP;
+                    if *module_kind == ModuleKind::State {
+                        fflags |= fn_flags::IS_COLD_STATE;
+                    }
+                    self.fn_sigs.insert(
+                        format!("__sm_step::{sm_key}"),
+                        LoweredFnSig {
+                            fn_id,
+                            canonical_name: canon.clone(),
+                            has_sret: true,
+                            sret_layout_id: res_lid,
+                            param_reg_tys: vec![
+                                RegTy::MutPtr(res_lid),
+                                RegTy::ConstPtr(sm_lid),
+                                RegTy::ConstPtr(ev_lid),
+                            ],
+                            ret_reg_ty: RegTy::Void,
+                            required_effects: Vec::new(),
+                            reads_states: Vec::new(),
+                            fn_flags: fflags,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 4. 逐函数降级为 JbcFunc 并执行局部窥孔优化
+        let mut functions = Vec::with_capacity(pending.len());
+        for p in &pending {
+            let func = match p {
+                PendingFn::User {
+                    key,
+                    file,
+                    key_prefix,
+                    module_kind,
+                    decl,
+                    ..
+                } => self.lower_user_fn(key, file, key_prefix, *module_kind, decl)?,
+                PendingFn::SmStep {
+                    sm_key,
+                    file,
+                    key_prefix,
+                    module_kind,
+                    decl,
+                    ..
+                } => self.lower_sm_step_fn(sm_key, file, key_prefix, *module_kind, decl)?,
+            };
+            functions.push(func);
+        }
+
+        // 5. 组装最终 JbcModule
+        let (flags, entry_fn_id) = match entry_main_key
+            .as_deref()
+            .and_then(|k| self.fn_sigs.get(k).map(|s| s.fn_id))
+        {
+            Some(eid) => (jbc_flags::HAS_MAIN | jbc_flags::HAS_SOURCE_MAP, eid),
+            None => {
+                let mut f = jbc_flags::HAS_SOURCE_MAP;
+                if is_hotfix_pack {
+                    f |= jbc_flags::HOTFIX_PACK;
+                }
+                (f, u32::MAX)
+            }
+        };
+
+        Ok(JbcModule {
+            format_major: JBC_FORMAT_MAJOR,
+            format_minor: JBC_FORMAT_MINOR,
+            flags,
+            entry_fn_id,
+            cold_schema_hash,
+            export_abi_hash,
+            string_pool: std::mem::take(&mut self.string_pool),
+            const64: std::mem::take(&mut self.const64),
+            const128: std::mem::take(&mut self.const128),
+            jump_tables: std::mem::take(&mut self.jump_tables),
+            layouts: std::mem::take(&mut self.lb.layouts),
+            cold_schemas,
+            effects: std::mem::take(&mut self.effects),
+            effect_call_sites: std::mem::take(&mut self.effect_call_sites),
+            functions,
+        })
+    }
+
+    fn lower_user_fn(
+        &mut self,
+        fn_key: &str,
+        file: &str,
+        key_prefix: &str,
+        module_kind: ModuleKind,
+        decl: &FnDecl,
+    ) -> Result<JbcFunc, String> {
+        let sig = self.fn_sigs[fn_key].clone();
+        let (param_tys, ret_ty, _) = self.info.fn_sigs[fn_key].clone();
+        let mut fb = FnBuilder::new(self, file, key_prefix, module_kind, &sig, &ret_ty, !decl.ensures.is_empty())?;
+
+        // 绑定所有形参到入口作用域
+        let mut slot_cursor = if sig.has_sret { 1usize } else { 0usize };
+        let mut param_bindings: Vec<(String, Ty, LocalVar)> = Vec::with_capacity(decl.params.len());
+        for (p, pty) in decl.params.iter().zip(param_tys.iter()) {
+            let vk = fb.mb.val_kind_of(pty)?;
+            let lv = match vk {
+                ValKind::Unit => {
+                    slot_cursor += 1;
+                    LocalVar::Unit
+                }
+                ValKind::Scalar(_) => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 1;
+                    LocalVar::Reg(r)
+                }
+                ValKind::I128 => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 2;
+                    LocalVar::I128(r)
+                }
+                ValKind::Agg(lid) => {
+                    let r = slot_cursor as u16;
+                    slot_cursor += 1;
+                    LocalVar::ConstPtr { reg: r, lid }
+                }
+            };
+            fb.define_var(&p.name, lv.clone());
+            param_bindings.push((p.name.clone(), pty.clone(), lv));
+        }
+
+        // 1. 入口精化参数区间运行期断言守卫
+        for (_, pty, lv) in &param_bindings {
+            if pty.is_refined() {
+                let val = match lv {
+                    LocalVar::Reg(r) => MirVal::Reg(*r),
+                    LocalVar::I128(r) => MirVal::I128(*r),
+                    _ => continue,
+                };
+                fb.emit_refinement_guard(pty, val, decl.span.line as u32)?;
+            }
+        }
+
+        // 2. 前置条件 `requires` 断言（此时形参名 `result` 尚未被尾声遮蔽）
+        for req in &decl.requires {
+            let cond = fb.lower_expr_val(req)?;
+            let r = fb.expect_reg(cond)?;
+            fb.emit_ri(
+                Opcode::AssertTrue,
+                0,
+                r,
+                TrapKind::RequiresViolation as u32,
+                req.span.line as u32,
+            );
+        }
+
+        // 3. 降级函数体语句
+        for stmt in &decl.body {
+            if fb.terminated {
+                break;
+            }
+            fb.lower_stmt(stmt)?;
+        }
+
+        // 4. 若函数有 `ensures` 且存在至少一条可达返回路径，发射唯一 `epilogue_bb`（闭环 M-03 / T3-23 / T3-29）
+        if !decl.ensures.is_empty() && !fb.epilogue_patches.is_empty() {
+            let ep_pc = fb.cur_pc();
+            let patches = std::mem::take(&mut fb.epilogue_patches);
+            for p_pc in patches {
+                fb.patch_jmp(p_pc, ep_pc);
+            }
+            fb.terminated = false;
+            fb.push_scope();
+            // 在 `ensures` 作用域将 `result` 遮蔽绑定到返回载体
+            let res_var = match fb.ret_carrier {
+                RetCarrier::Unit => LocalVar::Unit,
+                RetCarrier::Reg(r) => LocalVar::Reg(r),
+                RetCarrier::I128(r) => LocalVar::I128(r),
+                RetCarrier::Sret(lid) => {
+                    let cr = fb.alloc_reg(RegTy::ConstPtr(lid));
+                    fb.emit_rrr(Opcode::AsConstPtr, 0, cr, 0, 0, decl.span.line as u32);
+                    LocalVar::ConstPtr { reg: cr, lid }
+                }
+            };
+            fb.define_var("result", res_var);
+            for ens in &decl.ensures {
+                let cond = fb.lower_expr_val(ens)?;
+                let r = fb.expect_reg(cond)?;
+                fb.emit_ri(
+                    Opcode::AssertTrue,
+                    0,
+                    r,
+                    TrapKind::EnsuresViolation as u32,
+                    ens.span.line as u32,
+                );
+            }
+            fb.pop_scope();
+            fb.emit_real_ret(decl.span.line as u32);
+        } else if !fb.terminated {
+            // 理论上由 checker 保证所有路径返回；防御性收尾保证末指令为终结符
+            if fb.ret_ty == Ty::Unit {
+                fb.emit_ri(Opcode::RetVoid, 0, 0, 0, decl.span.line as u32);
+            } else {
+                fb.emit_ri(
+                    Opcode::Trap,
+                    0,
+                    0,
+                    TrapKind::Unreachable as u32,
+                    decl.span.line as u32,
+                );
+            }
+            fb.terminated = true;
+        }
+
+        Ok(fb.finish())
+    }
+
+    fn lower_sm_step_fn(
+        &mut self,
+        sm_key: &str,
+        file: &str,
+        key_prefix: &str,
+        module_kind: ModuleKind,
+        decl: &StateMachineDecl,
+    ) -> Result<JbcFunc, String> {
+        let step_key = format!("__sm_step::{sm_key}");
+        let sig = self.fn_sigs[&step_key].clone();
+        let res_ty = Ty::Result(
+            Box::new(Ty::StateMachine(sm_key.to_string())),
+            Box::new(Ty::StateMachineError(sm_key.to_string())),
+        );
+        let sm_lid = self.lb.intern_ty(&Ty::StateMachine(sm_key.to_string()))?;
+        let ev_lid = self.lb.intern_ty(&Ty::StateMachineEvent(sm_key.to_string()))?;
+        let err_lid = self.lb.intern_ty(&Ty::StateMachineError(sm_key.to_string()))?;
+        let sm_variants = match &self.lb.layouts[sm_lid as usize].kind {
+            LayoutKind::StateMachine { variants, .. } => variants.clone(),
+            _ => return Err("StateMachine 布局异常".to_string()),
+        };
+        let ev_variants = match &self.lb.layouts[ev_lid as usize].kind {
+            LayoutKind::StateMachineEvent { variants, .. } => variants.clone(),
+            _ => return Err("StateMachineEvent 布局异常".to_string()),
+        };
+        let sm_def = self
+            .info
+            .state_machines
+            .get(sm_key)
+            .cloned()
+            .ok_or_else(|| format!("缺少状态机定义 '{sm_key}'"))?;
+
+        let mut fb = FnBuilder::new(self, file, key_prefix, module_kind, &sig, &res_ty, false)?;
+        let line = decl.span.line as u32;
+        // r0 = sret: MutPtr(Result<SM, SM::Error>), r1 = ConstPtr(SM), r2 = ConstPtr(SM::Event)
+        let sm_tmp_slot = fb.alloc_frame_slot(sm_lid);
+        let err_tmp_slot = fb.alloc_frame_slot(err_lid);
+
+        let st_tag = fb.alloc_reg(RegTy::U64);
+        fb.emit_rrr(Opcode::ReadTag, 0, st_tag, 1, 0, line);
+        let st_jt_idx = fb.mb.jump_tables.len() as u32;
+        fb.mb.jump_tables.push(vec![0u32; sm_variants.len()]);
+        fb.emit_ri(Opcode::JumpTable, 0, st_tag, st_jt_idx, line);
+
+        // 按 sm_variants 布局顺序（variants[0] 恒为唯一初态）逐状态生成分发目标
+        for (sv_idx, sv) in sm_variants.iter().enumerate() {
+            let state_pc = fb.cur_pc() as u32;
+            fb.mb.jump_tables[st_jt_idx as usize][sv_idx] = state_pc;
+
+            if sv.is_terminal {
+                // 终态直接写 Err(TerminalState { state })
+                let s_str = fb.alloc_reg(RegTy::Str);
+                let sid = fb.mb.intern_str(&sv.name);
+                fb.emit_ri(Opcode::ConstStr, 0, s_str, sid, line);
+                let ep = fb.alloc_reg(RegTy::MutPtr(err_lid));
+                fb.emit_ri(Opcode::FrameSlotPtr, 0, ep, err_tmp_slot, line);
+                fb.emit_ri(Opcode::InitVariant, 0, ep, 1, line); // 1 = TerminalState
+                fb.emit_ptr_var(Opcode::VariantStoreField, s_str, ep, 1, 0, line);
+                fb.emit_ri(Opcode::InitVariant, 0, 0, 1, line); // Result::Err
+                fb.emit_ptr_var(Opcode::VariantStoreField, ep, 0, 1, 0, line);
+                fb.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
+                continue;
+            }
+
+            // 非终态再按事件变体 O(1) JumpTable 分发
+            let ev_tag = fb.alloc_reg(RegTy::U64);
+            fb.emit_rrr(Opcode::ReadTag, 0, ev_tag, 2, 0, line);
+            let ev_jt_idx = fb.mb.jump_tables.len() as u32;
+            fb.mb.jump_tables.push(vec![0u32; ev_variants.len()]);
+            fb.emit_ri(Opcode::JumpTable, 0, ev_tag, ev_jt_idx, line);
+
+            let state_fields_tys: Vec<(String, Ty)> = sm_def
+                .states
+                .iter()
+                .find(|(n, _, _)| n == &sv.name)
+                .map(|(_, fs, _)| fs.clone())
+                .unwrap_or_default();
+
+            for (ev_idx, evv) in ev_variants.iter().enumerate() {
+                let ev_pc = fb.cur_pc() as u32;
+                fb.mb.jump_tables[ev_jt_idx as usize][ev_idx] = ev_pc;
+
+                let matching: Vec<&TransitionRule> = decl
+                    .rules
+                    .iter()
+                    .filter(|r| match r {
+                        TransitionRule::On {
+                            from_state, event, ..
+                        }
+                        | TransitionRule::Deny {
+                            from_state, event, ..
+                        } => from_state == &sv.name && event == &evv.name,
+                    })
+                    .collect();
+
+                if matching
+                    .iter()
+                    .any(|r| matches!(r, TransitionRule::Deny { .. }))
+                {
+                    let s_str = fb.alloc_reg(RegTy::Str);
+                    let e_str = fb.alloc_reg(RegTy::Str);
+                    let ssid = fb.mb.intern_str(&sv.name);
+                    let esid = fb.mb.intern_str(&evv.name);
+                    fb.emit_ri(Opcode::ConstStr, 0, s_str, ssid, line);
+                    fb.emit_ri(Opcode::ConstStr, 0, e_str, esid, line);
+                    let ep = fb.alloc_reg(RegTy::MutPtr(err_lid));
+                    fb.emit_ri(Opcode::FrameSlotPtr, 0, ep, err_tmp_slot, line);
+                    fb.emit_ri(Opcode::InitVariant, 0, ep, 0, line); // 0 = Denied
+                    fb.emit_ptr_var(Opcode::VariantStoreField, s_str, ep, 0, 0, line);
+                    fb.emit_ptr_var(Opcode::VariantStoreField, e_str, ep, 0, 1, line);
+                    fb.emit_ri(Opcode::InitVariant, 0, 0, 1, line); // Result::Err
+                    fb.emit_ptr_var(Opcode::VariantStoreField, ep, 0, 1, 0, line);
+                    fb.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
+                    continue;
+                }
+
+                // 按需绑定当前状态字段与事件字段（叶值直读寄存器，聚合按需拷出独立槽）
+                let event_fields_tys: Vec<(String, Ty)> = sm_def
+                    .events
+                    .iter()
+                    .find(|(n, _)| n == &evv.name)
+                    .map(|(_, fs)| fs.clone())
+                    .unwrap_or_default();
+
+                let mut st_field_vars: HashMap<String, LocalVar> = HashMap::new();
+                for (fi, (fnm, fty)) in state_fields_tys.iter().enumerate() {
+                    let lv = fb.extract_variant_field_as_local(
+                        1,
+                        sv_idx as u16,
+                        fi as u16,
+                        fty,
+                        line,
+                    )?;
+                    st_field_vars.insert(fnm.clone(), lv);
+                }
+                let mut ev_field_vars: HashMap<String, LocalVar> = HashMap::new();
+                for (fi, (fnm, fty)) in event_fields_tys.iter().enumerate() {
+                    let lv = fb.extract_variant_field_as_local(
+                        2,
+                        ev_idx as u16,
+                        fi as u16,
+                        fty,
+                        line,
+                    )?;
+                    ev_field_vars.insert(fnm.clone(), lv);
+                }
+                fb.sm_state_vars = st_field_vars;
+                fb.sm_event_vars = ev_field_vars;
+
+                let mut has_unguarded = false;
+                for r in &matching {
+                    if let TransitionRule::On {
+                        guard,
+                        to_state,
+                        field_inits,
+                        span,
+                        ..
+                    } = r
+                    {
+                        let rline = span.line as u32;
+                        let skip_patch = if let Some(g) = guard {
+                            let cv = fb.lower_expr_val(g)?;
+                            let cr = fb.expect_reg(cv)?;
+                            let p = fb.cur_pc();
+                            fb.emit_br(Opcode::BrIfFalse, 0, cr, 0, rline);
+                            Some(p)
+                        } else {
+                            has_unguarded = true;
+                            None
+                        };
+
+                        let to_vidx = sm_variants
+                            .iter()
+                            .position(|v| v.name == *to_state)
+                            .ok_or_else(|| format!("未知目标状态 '{to_state}'"))?;
+                        let to_vfields = sm_variants[to_vidx].fields.clone();
+                        let sp = fb.alloc_reg(RegTy::MutPtr(sm_lid));
+                        fb.emit_ri(Opcode::FrameSlotPtr, 0, sp, sm_tmp_slot, rline);
+                        fb.emit_ri(Opcode::InitVariant, 0, sp, to_vidx as u32, rline);
+
+                        let init_map: HashMap<&str, &Expr> = field_inits
+                            .iter()
+                            .map(|(n, e, _)| (n.as_str(), e))
+                            .collect();
+                        for (fi, fd) in to_vfields.iter().enumerate() {
+                            if let Some(expr) = init_map.get(fd.name.as_str()) {
+                                let v = fb.lower_expr_val(expr)?;
+                                fb.store_val_into_variant_field(
+                                    sp,
+                                    to_vidx as u16,
+                                    fi as u16,
+                                    fd.layout_id,
+                                    v,
+                                    rline,
+                                )?;
+                            }
+                        }
+                        fb.emit_ri(Opcode::InitVariant, 0, 0, 0, rline); // Result::Ok
+                        fb.emit_ptr_var(Opcode::VariantStoreField, sp, 0, 0, 0, rline);
+                        fb.emit_ri(Opcode::RetVoid, 0, 0, 0, rline);
+
+                        if let Some(sp_pc) = skip_patch {
+                            let next_pc = fb.cur_pc();
+                            fb.patch_br(sp_pc, next_pc);
+                        }
+                    }
+                }
+
+                fb.sm_state_vars.clear();
+                fb.sm_event_vars.clear();
+
+                if !has_unguarded {
+                    // 所有守卫均未命中 -> Err(NoMatchingGuard { state, event })
+                    let s_str = fb.alloc_reg(RegTy::Str);
+                    let e_str = fb.alloc_reg(RegTy::Str);
+                    let ssid = fb.mb.intern_str(&sv.name);
+                    let esid = fb.mb.intern_str(&evv.name);
+                    fb.emit_ri(Opcode::ConstStr, 0, s_str, ssid, line);
+                    fb.emit_ri(Opcode::ConstStr, 0, e_str, esid, line);
+                    let ep = fb.alloc_reg(RegTy::MutPtr(err_lid));
+                    fb.emit_ri(Opcode::FrameSlotPtr, 0, ep, err_tmp_slot, line);
+                    fb.emit_ri(Opcode::InitVariant, 0, ep, 2, line); // 2 = NoMatchingGuard
+                    fb.emit_ptr_var(Opcode::VariantStoreField, s_str, ep, 2, 0, line);
+                    fb.emit_ptr_var(Opcode::VariantStoreField, e_str, ep, 2, 1, line);
+                    fb.emit_ri(Opcode::InitVariant, 0, 0, 1, line); // Result::Err
+                    fb.emit_ptr_var(Opcode::VariantStoreField, ep, 0, 1, 0, line);
+                    fb.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
+                }
+            }
+        }
+
+        fb.terminated = true;
+        Ok(fb.finish())
+    }
+}
+
+// ==================== 函数级 MIR 降级器 ====================
+
+#[derive(Clone, Debug)]
+enum LocalVar {
+    Unit,
+    Reg(u16),
+    I128(u16),
+    Slot { slot_idx: u32, lid: LayoutId },
+    ConstPtr { reg: u16, lid: LayoutId },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MirVal {
+    Unit,
+    Reg(u16),
+    I128(u16),
+    Ptr {
+        reg: u16,
+        lid: LayoutId,
+        is_mut: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RetCarrier {
+    Unit,
+    Reg(u16),
+    I128(u16),
+    Sret(LayoutId),
+}
+
+struct LoopCtx {
+    continue_patches: Vec<usize>,
+    break_patches: Vec<usize>,
+}
+
+enum PlaceLoc {
+    VarReg { reg: u16, is_i128: bool },
+    VarUnit,
+    VarSlot { slot_idx: u32, lid: LayoutId },
+    MemPtr { ptr: u16, lid: LayoutId, is_mut: bool },
+    ProductField { base_ptr: u16, off: u32, field_lid: LayoutId, is_mut: bool },
+}
+
+struct FnBuilder<'a, 'b> {
+    mb: &'b mut MirModuleBuilder<'a>,
+    name: String,
+    file: String,
+    key_prefix: String,
+    module_kind: ModuleKind,
+    fn_flags: u32,
+    param_reg_slots: u16,
+    has_sret: bool,
+    ret_reg_ty: RegTy,
+    sret_layout_id: LayoutId,
+    ret_ty: Ty,
+    has_ensures: bool,
+    ret_carrier: RetCarrier,
+    epilogue_patches: Vec<usize>,
+    required_effects: Vec<u16>,
+    reads_states: Vec<LayoutId>,
+    frame_mem_bytes: u32,
+    frame_slots: Vec<FrameSlotDesc>,
+    reg_types: Vec<RegTy>,
+    code: Vec<u64>,
+    line_table: Vec<(u32, u32)>,
+    last_line: u32,
+    scopes: Vec<HashMap<String, LocalVar>>,
+    sm_state_vars: HashMap<String, LocalVar>,
+    sm_event_vars: HashMap<String, LocalVar>,
+    loop_stack: Vec<LoopCtx>,
+    terminated: bool,
+}
+
+impl<'a, 'b> FnBuilder<'a, 'b> {
+    fn new(
+        mb: &'b mut MirModuleBuilder<'a>,
+        file: &str,
+        key_prefix: &str,
+        module_kind: ModuleKind,
+        sig: &LoweredFnSig,
+        ret_ty: &Ty,
+        has_ensures: bool,
+    ) -> Result<Self, String> {
+        let mut reg_types = sig.param_reg_tys.clone();
+        let ret_carrier = if has_ensures {
+            if sig.has_sret {
+                RetCarrier::Sret(sig.sret_layout_id)
+            } else {
+                match sig.ret_reg_ty {
+                    RegTy::Void => RetCarrier::Unit,
+                    RegTy::I128Lo => {
+                        let r = reg_types.len() as u16;
+                        reg_types.push(RegTy::I128Lo);
+                        reg_types.push(RegTy::I128Hi);
+                        RetCarrier::I128(r)
+                    }
+                    rt => {
+                        let r = reg_types.len() as u16;
+                        reg_types.push(rt);
+                        RetCarrier::Reg(r)
+                    }
+                }
+            }
+        } else if sig.has_sret {
+            RetCarrier::Sret(sig.sret_layout_id)
+        } else {
+            RetCarrier::Unit
+        };
+
+        Ok(Self {
+            mb,
+            name: sig.canonical_name.clone(),
+            file: file.to_string(),
+            key_prefix: key_prefix.to_string(),
+            module_kind,
+            fn_flags: sig.fn_flags,
+            param_reg_slots: sig.param_reg_tys.len() as u16,
+            has_sret: sig.has_sret,
+            ret_reg_ty: sig.ret_reg_ty,
+            sret_layout_id: sig.sret_layout_id,
+            ret_ty: ret_ty.clone(),
+            has_ensures,
+            ret_carrier,
+            epilogue_patches: Vec::new(),
+            required_effects: sig.required_effects.clone(),
+            reads_states: sig.reads_states.clone(),
+            frame_mem_bytes: 0,
+            frame_slots: Vec::new(),
+            reg_types,
+            code: Vec::new(),
+            line_table: Vec::new(),
+            last_line: 0,
+            scopes: vec![HashMap::new()],
+            sm_state_vars: HashMap::new(),
+            sm_event_vars: HashMap::new(),
+            loop_stack: Vec::new(),
+            terminated: false,
+        })
+    }
+
+    fn alloc_reg(&mut self, rt: RegTy) -> u16 {
+        let r = self.reg_types.len() as u16;
+        self.reg_types.push(rt);
+        r
+    }
+
+    fn alloc_i128_pair(&mut self) -> u16 {
+        let r = self.reg_types.len() as u16;
+        self.reg_types.push(RegTy::I128Lo);
+        self.reg_types.push(RegTy::I128Hi);
+        r
+    }
+
+    fn alloc_frame_slot(&mut self, lid: LayoutId) -> u32 {
+        let lay = &self.mb.lb.layouts[lid as usize];
+        let align = lay.align.max(1);
+        let off = align_up_u32(self.frame_mem_bytes, align).expect("frame_mem_bytes align overflow");
+        let end = off
+            .checked_add(lay.size)
+            .expect("frame_mem_bytes size overflow");
+        self.frame_mem_bytes = end;
+        let idx = self.frame_slots.len() as u32;
+        self.frame_slots.push(FrameSlotDesc {
+            offset: off,
+            layout_id: lid,
+        });
+        idx
+    }
+
+    fn alloc_slot_ptr(&mut self, lid: LayoutId, line: u32) -> u16 {
+        let sidx = self.alloc_frame_slot(lid);
+        let r = self.alloc_reg(RegTy::MutPtr(lid));
+        self.emit_ri(Opcode::FrameSlotPtr, 0, r, sidx, line);
+        r
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn define_var(&mut self, name: &str, v: LocalVar) {
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.insert(name.to_string(), v);
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<LocalVar> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(v) = sc.get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    fn cur_pc(&self) -> usize {
+        self.code.len()
+    }
+
+    fn push_ins(&mut self, ins: u64, line: u32) {
+        let pc = self.code.len() as u32;
+        if line > 0 && line != self.last_line {
+            self.line_table.push((pc, line));
+            self.last_line = line;
+        }
+        self.code.push(ins);
+    }
+
+    fn emit_rrr(&mut self, op: Opcode, aux: u8, dst: u16, a: u16, b: u16, line: u32) {
+        self.push_ins(enc_rrr(op, aux, dst, a, b), line);
+    }
+
+    fn emit_ri(&mut self, op: Opcode, aux: u8, dst: u16, imm32: u32, line: u32) {
+        self.push_ins(enc_ri(op, aux, dst, imm32), line);
+    }
+
+    fn emit_br(&mut self, op: Opcode, rel24: i32, a: u16, b: u16, line: u32) {
+        self.push_ins(enc_br(op, rel24, a, b), line);
+    }
+
+    fn emit_call(&mut self, op: Opcode, dst: u16, arg_base: u16, id24: u32, line: u32) {
+        self.push_ins(enc_call(op, dst, arg_base, id24), line);
+    }
+
+    fn emit_ptr_off(&mut self, op: Opcode, dst_or_val: u16, base: u16, off24: u32, line: u32) {
+        self.push_ins(enc_ptr_off(op, dst_or_val, base, off24), line);
+    }
+
+    fn emit_ptr_var(
+        &mut self,
+        op: Opcode,
+        dst: u16,
+        base: u16,
+        var12: u16,
+        fld12: u16,
+        line: u32,
+    ) {
+        self.push_ins(enc_ptr_var(op, dst, base, var12, fld12), line);
+    }
+
+    fn patch_jmp(&mut self, jmp_pc: usize, target_pc: usize) {
+        let rel = (target_pc as i64 - (jmp_pc as i64 + 1)) as i32;
+        self.code[jmp_pc] = enc_ri(Opcode::Jmp, 0, 0, rel as u32);
+    }
+
+    fn patch_br(&mut self, br_pc: usize, target_pc: usize) {
+        let ins = self.code[br_pc];
+        let op = Opcode::from_u8(dec_op_raw(ins)).unwrap();
+        let (_, a, b) = dec_br(ins);
+        let rel = (target_pc as i64 - (br_pc as i64 + 1)) as i32;
+        self.code[br_pc] = enc_br(op, rel, a, b);
+    }
+
+    fn expect_reg(&self, v: MirVal) -> Result<u16, String> {
+        match v {
+            MirVal::Reg(r) => Ok(r),
+            other => Err(format!("期望标量寄存器值，实际 {other:?}")),
+        }
+    }
+
+    fn expect_i128(&self, v: MirVal) -> Result<u16, String> {
+        match v {
+            MirVal::I128(r) => Ok(r),
+            other => Err(format!("期望 I128 寄存器对，实际 {other:?}")),
+        }
+    }
+
+    fn expect_ptr(&self, v: MirVal) -> Result<(u16, LayoutId, bool), String> {
+        match v {
+            MirVal::Ptr { reg, lid, is_mut } => Ok((reg, lid, is_mut)),
+            other => Err(format!("期望聚合指针，实际 {other:?}")),
+        }
+    }
+
+    fn ensure_const_ptr(&mut self, reg: u16, lid: LayoutId, is_mut: bool, line: u32) -> u16 {
+        if !is_mut && self.reg_types[reg as usize] == RegTy::ConstPtr(lid) {
+            return reg;
+        }
+        let cr = self.alloc_reg(RegTy::ConstPtr(lid));
+        self.emit_rrr(Opcode::AsConstPtr, 0, cr, reg, 0, line);
+        cr
+    }
+
+    fn emit_int_const(&mut self, w: IntWidth, val: i128, line: u32) -> MirVal {
+        match w {
+            IntWidth::I8 | IntWidth::I16 | IntWidth::I32 => {
+                let r = self.alloc_reg(RegTy::from_int_width(w));
+                self.emit_ri(Opcode::ConstI32Sign, 0, r, (val as i32) as u32, line);
+                MirVal::Reg(r)
+            }
+            IntWidth::I64 => {
+                let r = self.alloc_reg(RegTy::I64);
+                let v64 = val as i64;
+                if v64 >= i32::MIN as i64 && v64 <= i32::MAX as i64 {
+                    self.emit_ri(Opcode::ConstI32Sign, 0, r, (v64 as i32) as u32, line);
+                } else {
+                    let cid = self.mb.intern_const64(v64 as u64);
+                    self.emit_ri(Opcode::Const64, 0, r, cid, line);
+                }
+                MirVal::Reg(r)
+            }
+            IntWidth::U8 | IntWidth::U16 | IntWidth::U32 => {
+                let r = self.alloc_reg(RegTy::from_int_width(w));
+                self.emit_ri(Opcode::ConstU32Zero, 0, r, val as u32, line);
+                MirVal::Reg(r)
+            }
+            IntWidth::U64 => {
+                let r = self.alloc_reg(RegTy::U64);
+                let v64 = val as u64;
+                if v64 <= u32::MAX as u64 {
+                    self.emit_ri(Opcode::ConstU32Zero, 0, r, v64 as u32, line);
+                } else {
+                    let cid = self.mb.intern_const64(v64);
+                    self.emit_ri(Opcode::Const64, 0, r, cid, line);
+                }
+                MirVal::Reg(r)
+            }
+            IntWidth::I128 => {
+                let r = self.alloc_i128_pair();
+                let cid = self.mb.intern_const128(val);
+                self.emit_ri(Opcode::ConstI128, 0, r, cid, line);
+                MirVal::I128(r)
+            }
+        }
+    }
+
+    fn emit_refinement_guard(&mut self, ty: &Ty, val: MirVal, line: u32) -> Result<(), String> {
+        let (w, lo, hi) = match ty {
+            Ty::Int {
+                width,
+                range: Some((lo, hi)),
+            } => (*width, *lo, *hi),
+            Ty::Fixed {
+                range: Some((lo, hi)),
+                ..
+            } => (IntWidth::I64, *lo, *hi),
+            Ty::Bps { min, max } if *min != i64::MIN || *max != i64::MAX => {
+                (IntWidth::I64, *min as i128, *max as i128)
+            }
+            _ => return Ok(()),
+        };
+        let lo_v = self.emit_int_const(w, lo, line);
+        let hi_v = self.emit_int_const(w, hi, line);
+        let c1 = self.emit_int_cmp(w, CmpCond::Ge, val, lo_v, line)?;
+        self.emit_ri(
+            Opcode::AssertTrue,
+            0,
+            c1,
+            TrapKind::RefinementViolation as u32,
+            line,
+        );
+        let c2 = self.emit_int_cmp(w, CmpCond::Le, val, hi_v, line)?;
+        self.emit_ri(
+            Opcode::AssertTrue,
+            0,
+            c2,
+            TrapKind::RefinementViolation as u32,
+            line,
+        );
+        Ok(())
+    }
+
+    fn emit_int_cmp(
+        &mut self,
+        w: IntWidth,
+        cond: CmpCond,
+        lhs: MirVal,
+        rhs: MirVal,
+        line: u32,
+    ) -> Result<u16, String> {
+        let dst = self.alloc_reg(RegTy::Bool);
+        match w {
+            IntWidth::I64 => {
+                let a = self.expect_reg(lhs)?;
+                let b = self.expect_reg(rhs)?;
+                self.emit_rrr(Opcode::CmpI64, cond as u8, dst, a, b, line);
+            }
+            IntWidth::U64 => {
+                let a = self.expect_reg(lhs)?;
+                let b = self.expect_reg(rhs)?;
+                self.emit_rrr(Opcode::CmpU64, cond as u8, dst, a, b, line);
+            }
+            IntWidth::I128 => {
+                let a = self.expect_i128(lhs)?;
+                let b = self.expect_i128(rhs)?;
+                self.emit_rrr(Opcode::I128Cmp, cond as u8, dst, a, b, line);
+            }
+            narrow => {
+                let a = self.expect_reg(lhs)?;
+                let b = self.expect_reg(rhs)?;
+                let aux = ((cond as u8) << 4) | int_width_to_code(narrow);
+                self.emit_rrr(Opcode::CmpNarrow, aux, dst, a, b, line);
+            }
+        }
+        Ok(dst)
+    }
+
+    fn copy_val_to_mem(
+        &mut self,
+        dst_ptr: u16,
+        lid: LayoutId,
+        val: MirVal,
+        line: u32,
+    ) -> Result<(), String> {
+        let lay = &self.mb.lb.layouts[lid as usize];
+        let sz = lay.size;
+        if lay.is_leaf() {
+            match val {
+                MirVal::Unit => {
+                    let zr = self.alloc_reg(RegTy::Void);
+                    self.emit_rrr(Opcode::StoreVal, 0, dst_ptr, zr, 0, line);
+                }
+                MirVal::Reg(r) | MirVal::I128(r) => {
+                    self.emit_rrr(Opcode::StoreVal, 0, dst_ptr, r, 0, line);
+                }
+                MirVal::Ptr { reg, .. } => {
+                    self.emit_ptr_off(Opcode::CopyBytes, dst_ptr, reg, sz, line);
+                }
+            }
+        } else {
+            let (src_reg, _, _) = self.expect_ptr(val)?;
+            if src_reg != dst_ptr {
+                self.emit_ptr_off(Opcode::CopyBytes, dst_ptr, src_reg, sz, line);
+            }
+        }
+        Ok(())
+    }
+
+    fn store_val_into_variant_field(
+        &mut self,
+        sum_ptr: u16,
+        var_idx: u16,
+        fld_idx: u16,
+        fld_lid: LayoutId,
+        val: MirVal,
+        line: u32,
+    ) -> Result<(), String> {
+        let is_leaf = self.mb.lb.layouts[fld_lid as usize].is_leaf();
+        if is_leaf {
+            let r = match val {
+                MirVal::Unit => self.alloc_reg(RegTy::Void),
+                MirVal::Reg(r) | MirVal::I128(r) => r,
+                MirVal::Ptr { reg, .. } => {
+                    // 从叶指针读入寄存器
+                    self.load_leaf_from_ptr(reg, fld_lid, line)?
+                }
+            };
+            self.emit_ptr_var(Opcode::VariantStoreField, r, sum_ptr, var_idx, fld_idx, line);
+        } else {
+            let (src_ptr, _, _) = self.expect_ptr(val)?;
+            self.emit_ptr_var(
+                Opcode::VariantStoreField,
+                src_ptr,
+                sum_ptr,
+                var_idx,
+                fld_idx,
+                line,
+            );
+        }
+        Ok(())
+    }
+
+    fn load_leaf_from_ptr(&mut self, ptr: u16, lid: LayoutId, line: u32) -> Result<u16, String> {
+        let rt = RegTy::from_leaf_layout_kind(&self.mb.lb.layouts[lid as usize].kind)
+            .ok_or_else(|| format!("布局 L{lid} 非叶类型"))?;
+        if rt == RegTy::I128Lo {
+            let r = self.alloc_i128_pair();
+            self.emit_rrr(Opcode::LoadVal, 0, r, ptr, 0, line);
+            Ok(r)
+        } else {
+            let r = self.alloc_reg(rt);
+            self.emit_rrr(Opcode::LoadVal, 0, r, ptr, 0, line);
+            Ok(r)
+        }
+    }
+
+    fn extract_variant_field_as_local(
+        &mut self,
+        sum_ptr: u16,
+        var_idx: u16,
+        fld_idx: u16,
+        fty: &Ty,
+        line: u32,
+    ) -> Result<LocalVar, String> {
+        match self.mb.val_kind_of(fty)? {
+            ValKind::Unit => Ok(LocalVar::Unit),
+            ValKind::Scalar(rt) => {
+                let r = self.alloc_reg(rt);
+                self.emit_ptr_var(Opcode::VariantLoadField, r, sum_ptr, var_idx, fld_idx, line);
+                Ok(LocalVar::Reg(r))
+            }
+            ValKind::I128 => {
+                let r = self.alloc_i128_pair();
+                self.emit_ptr_var(Opcode::VariantLoadField, r, sum_ptr, var_idx, fld_idx, line);
+                Ok(LocalVar::I128(r))
+            }
+            ValKind::Agg(fld_lid) => {
+                // R3-M01：在 Hotfix 中对含冷态/状态机嵌套字段走只读 ConstPtr 投影，绝不分配冷态槽
+                let fld_has_state = self.mb.lb.layouts[fld_lid as usize].contains_state_or_sm();
+                if self.module_kind == ModuleKind::Hotfix && fld_has_state {
+                    let sum_lid = self.reg_types[sum_ptr as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| "和类型基址非指针".to_string())?;
+                    let csum = self.ensure_const_ptr(sum_ptr, sum_lid, false, line);
+                    let dst = self.alloc_reg(RegTy::ConstPtr(fld_lid));
+                    self.emit_ptr_var(Opcode::VariantLoadField, dst, csum, var_idx, fld_idx, line);
+                    Ok(LocalVar::ConstPtr {
+                        reg: dst,
+                        lid: fld_lid,
+                    })
+                } else {
+                    let slot_idx = self.alloc_frame_slot(fld_lid);
+                    let dst = self.alloc_reg(RegTy::MutPtr(fld_lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, dst, slot_idx, line);
+                    self.emit_ptr_var(Opcode::VariantLoadField, dst, sum_ptr, var_idx, fld_idx, line);
+                    Ok(LocalVar::Slot {
+                        slot_idx,
+                        lid: fld_lid,
+                    })
+                }
+            }
+        }
+    }
+
+    fn emit_return_val(&mut self, val: MirVal, line: u32) -> Result<(), String> {
+        if self.has_ensures {
+            match (self.ret_carrier, val) {
+                (RetCarrier::Unit, _) => {}
+                (RetCarrier::Reg(dst), MirVal::Reg(src)) => {
+                    if dst != src {
+                        self.emit_rrr(Opcode::Mov, 0, dst, src, 0, line);
+                    }
+                }
+                (RetCarrier::I128(dst), MirVal::I128(src)) => {
+                    if dst != src {
+                        self.emit_rrr(Opcode::MovI128, 0, dst, src, 0, line);
+                    }
+                }
+                (RetCarrier::Sret(lid), v) => {
+                    self.copy_val_to_mem(0, lid, v, line)?;
+                }
+                _ => return Err("返回载体类型不匹配".to_string()),
+            }
+            let jmp_pc = self.cur_pc();
+            self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
+            self.epilogue_patches.push(jmp_pc);
+            self.terminated = true;
+            return Ok(());
+        }
+
+        if self.has_sret {
+            self.copy_val_to_mem(0, self.sret_layout_id, val, line)?;
+            self.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
+        } else {
+            match self.ret_reg_ty {
+                RegTy::Void => self.emit_ri(Opcode::RetVoid, 0, 0, 0, line),
+                RegTy::I128Lo => {
+                    let r = self.expect_i128(val)?;
+                    self.emit_rrr(Opcode::RetI128, 0, 0, r, 0, line);
+                }
+                _ => {
+                    let r = self.expect_reg(val)?;
+                    self.emit_rrr(Opcode::Ret, 0, 0, r, 0, line);
+                }
+            }
+        }
+        self.terminated = true;
+        Ok(())
+    }
+
+    fn emit_real_ret(&mut self, line: u32) {
+        match self.ret_carrier {
+            RetCarrier::Unit | RetCarrier::Sret(_) => {
+                self.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
+            }
+            RetCarrier::Reg(r) => {
+                self.emit_rrr(Opcode::Ret, 0, 0, r, 0, line);
+            }
+            RetCarrier::I128(r) => {
+                self.emit_rrr(Opcode::RetI128, 0, 0, r, 0, line);
+            }
+        }
+        self.terminated = true;
+    }
+
+    // ==================== 语句降级 ====================
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Let {
+                name, value, span, ..
+            } => {
+                let line = span.line as u32;
+                let vty = self
+                    .mb
+                    .info
+                    .expr_tys
+                    .get(&value.id)
+                    .cloned()
+                    .unwrap_or(Ty::Unit);
+                if vty == Ty::Never {
+                    let _ = self.lower_expr_val(value)?;
+                    return Ok(());
+                }
+                match self.mb.val_kind_of(&vty)? {
+                    ValKind::Unit => {
+                        let _ = self.lower_expr_val(value)?;
+                        if let Some(n) = name {
+                            self.define_var(n, LocalVar::Unit);
+                        }
+                    }
+                    ValKind::Scalar(rt) => {
+                        let v = self.lower_expr_val(value)?;
+                        if self.terminated {
+                            return Ok(());
+                        }
+                        if let Some(n) = name {
+                            let src = self.expect_reg(v)?;
+                            let dst = self.alloc_reg(rt);
+                            self.emit_rrr(Opcode::Mov, 0, dst, src, 0, line);
+                            self.define_var(n, LocalVar::Reg(dst));
+                        }
+                    }
+                    ValKind::I128 => {
+                        let v = self.lower_expr_val(value)?;
+                        if self.terminated {
+                            return Ok(());
+                        }
+                        if let Some(n) = name {
+                            let src = self.expect_i128(v)?;
+                            let dst = self.alloc_i128_pair();
+                            self.emit_rrr(Opcode::MovI128, 0, dst, src, 0, line);
+                            self.define_var(n, LocalVar::I128(dst));
+                        }
+                    }
+                    ValKind::Agg(lid) => {
+                        if let Some(n) = name {
+                            let sidx = self.alloc_frame_slot(lid);
+                            let dst = self.alloc_reg(RegTy::MutPtr(lid));
+                            self.emit_ri(Opcode::FrameSlotPtr, 0, dst, sidx, line);
+                            let _ = self.lower_expr_into(value, Some((dst, lid)))?;
+                            if !self.terminated {
+                                self.define_var(n, LocalVar::Slot { slot_idx: sidx, lid });
+                            }
+                        } else {
+                            let _ = self.lower_expr_val(value)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                let line = span.line as u32;
+                // 先定位左值地址（包括数组下标），再独立求值右值到临时载体，最后安全写入（满足 DPS 非别名与重叠复制）
+                let loc = self.lower_place(target, true)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let rhs = self.lower_expr_val(value)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                match loc {
+                    PlaceLoc::VarUnit => {}
+                    PlaceLoc::VarReg { reg, is_i128 } => {
+                        if is_i128 {
+                            let sr = self.expect_i128(rhs)?;
+                            self.emit_rrr(Opcode::MovI128, 0, reg, sr, 0, line);
+                        } else {
+                            let sr = self.expect_reg(rhs)?;
+                            self.emit_rrr(Opcode::Mov, 0, reg, sr, 0, line);
+                        }
+                    }
+                    PlaceLoc::VarSlot { slot_idx, lid } => {
+                        let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                        self.emit_ri(Opcode::FrameSlotPtr, 0, dp, slot_idx, line);
+                        self.copy_val_to_mem(dp, lid, rhs, line)?;
+                    }
+                    PlaceLoc::MemPtr { ptr, lid, .. } => {
+                        self.copy_val_to_mem(ptr, lid, rhs, line)?;
+                    }
+                    PlaceLoc::ProductField {
+                        base_ptr,
+                        off,
+                        field_lid,
+                        ..
+                    } => {
+                        self.store_product_field(base_ptr, off, field_lid, rhs, line)?;
+                    }
+                }
+                Ok(())
+            }
+            Stmt::If(node) => {
+                let _ = self.lower_if(node, None, None)?;
+                Ok(())
+            }
+            Stmt::Match {
+                id,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                let _ = self.lower_match(*id, scrutinee, arms, None, None)?;
+                Ok(())
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                span,
+            } => self.lower_for_range(var.as_deref(), start, end, *inclusive, body, span.line as u32),
+            Stmt::ForIter {
+                var,
+                iter,
+                body,
+                span,
+            } => self.lower_for_iter(var.as_deref(), iter, body, span.line as u32),
+            Stmt::Break { span } => {
+                let jmp_pc = self.cur_pc();
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, span.line as u32);
+                if let Some(lp) = self.loop_stack.last_mut() {
+                    lp.break_patches.push(jmp_pc);
+                }
+                self.terminated = true;
+                Ok(())
+            }
+            Stmt::Continue { span } => {
+                let jmp_pc = self.cur_pc();
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, span.line as u32);
+                if let Some(lp) = self.loop_stack.last_mut() {
+                    lp.continue_patches.push(jmp_pc);
+                }
+                self.terminated = true;
+                Ok(())
+            }
+            Stmt::Return { value, span } => {
+                let line = span.line as u32;
+                if self.has_sret && !self.has_ensures {
+                    // 无 ensures 时聚合返回直接求值入独立临时槽再写入 r0（防 sret 别名参数），若无别名也可直接写
+                    let v = self.lower_expr_val(value)?;
+                    if !self.terminated {
+                        self.emit_return_val(v, line)?;
+                    }
+                } else {
+                    let v = self.lower_expr_val(value)?;
+                    if !self.terminated {
+                        self.emit_return_val(v, line)?;
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Expr { value, .. } => {
+                let _ = self.lower_expr_val(value)?;
+                Ok(())
+            }
+        }
+    }
+
+    // ==================== 循环降级（满界零溢出 + 超指令融合） ====================
+
+    fn lower_for_range(
+        &mut self,
+        var: Option<&str>,
+        start: &Expr,
+        end: &Expr,
+        inclusive: bool,
+        body: &Block,
+        line: u32,
+    ) -> Result<(), String> {
+        let idx_ty = self
+            .mb
+            .info
+            .expr_tys
+            .get(&start.id)
+            .cloned()
+            .unwrap_or_else(Ty::i64);
+        let w = match idx_ty.strip_refinement() {
+            Ty::Int { width, .. } => width,
+            _ => IntWidth::I64,
+        };
+        let sv = self.lower_expr_val(start)?;
+        if self.terminated {
+            return Ok(());
+        }
+        let ev = self.lower_expr_val(end)?;
+        if self.terminated {
+            return Ok(());
+        }
+
+        // 将 start 和 end 拷贝到专属循环寄存器（确保只求值一次且不篡改外层变量）
+        let (idx_val, end_val) = if w == IntWidth::I128 {
+            let ir = self.alloc_i128_pair();
+            let er = self.alloc_i128_pair();
+            let s0 = self.expect_i128(sv)?;
+            let e0 = self.expect_i128(ev)?;
+            self.emit_rrr(Opcode::MovI128, 0, ir, s0, 0, line);
+            self.emit_rrr(Opcode::MovI128, 0, er, e0, 0, line);
+            (MirVal::I128(ir), MirVal::I128(er))
+        } else {
+            let rt = RegTy::from_int_width(w);
+            let ir = self.alloc_reg(rt);
+            let er = self.alloc_reg(rt);
+            let s0 = self.expect_reg(sv)?;
+            let e0 = self.expect_reg(ev)?;
+            self.emit_rrr(Opcode::Mov, 0, ir, s0, 0, line);
+            self.emit_rrr(Opcode::Mov, 0, er, e0, 0, line);
+            (MirVal::Reg(ir), MirVal::Reg(er))
+        };
+
+        // 入口空区间判断：排他 `start >= end` 跳出；包含 `start > end` 跳出
+        let entry_exit_patch = match (w, inclusive) {
+            (IntWidth::I64, false) => {
+                let p = self.cur_pc();
+                self.emit_br(
+                    Opcode::JmpIfGeI64,
+                    0,
+                    self.expect_reg(idx_val)?,
+                    self.expect_reg(end_val)?,
+                    line,
+                );
+                p
+            }
+            (IntWidth::I64, true) => {
+                let p = self.cur_pc();
+                self.emit_br(
+                    Opcode::JmpIfGtI64,
+                    0,
+                    self.expect_reg(idx_val)?,
+                    self.expect_reg(end_val)?,
+                    line,
+                );
+                p
+            }
+            (IntWidth::U64, false) => {
+                let p = self.cur_pc();
+                self.emit_br(
+                    Opcode::JmpIfGeU64,
+                    0,
+                    self.expect_reg(idx_val)?,
+                    self.expect_reg(end_val)?,
+                    line,
+                );
+                p
+            }
+            (IntWidth::U64, true) => {
+                let p = self.cur_pc();
+                self.emit_br(
+                    Opcode::JmpIfGtU64,
+                    0,
+                    self.expect_reg(idx_val)?,
+                    self.expect_reg(end_val)?,
+                    line,
+                );
+                p
+            }
+            _ => {
+                let cond_op = if inclusive { CmpCond::Gt } else { CmpCond::Ge };
+                let c = self.emit_int_cmp(w, cond_op, idx_val, end_val, line)?;
+                let p = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, c, 0, line);
+                p
+            }
+        };
+
+        let body_pc = self.cur_pc();
+        self.loop_stack.push(LoopCtx {
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+        });
+        self.push_scope();
+        if let Some(vn) = var {
+            let lv = match idx_val {
+                MirVal::I128(r) => LocalVar::I128(r),
+                MirVal::Reg(r) => LocalVar::Reg(r),
+                _ => LocalVar::Unit,
+            };
+            self.define_var(vn, lv);
+        }
+        for s in &body.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s)?;
+        }
+        self.pop_scope();
+        let lctx = self.loop_stack.pop().unwrap();
+
+        let latch_pc = self.cur_pc();
+        let has_continues = !lctx.continue_patches.is_empty();
+        for cp in lctx.continue_patches {
+            self.patch_jmp(cp, latch_pc);
+        }
+        let body_reaches_latch = !self.terminated || has_continues;
+        if body_reaches_latch {
+            self.terminated = false;
+            if !inclusive && w == IntWidth::I64 {
+                // 超指令融合：LoopIncLtI64 直接 +1 并回跳 body_pc
+                let ir = self.expect_reg(idx_val)?;
+                let er = self.expect_reg(end_val)?;
+                let lpc = self.cur_pc();
+                self.emit_br(Opcode::LoopIncLtI64, 0, ir, er, line);
+                self.patch_br(lpc, body_pc);
+            } else if !inclusive && w == IntWidth::U64 {
+                let ir = self.expect_reg(idx_val)?;
+                let er = self.expect_reg(end_val)?;
+                let lpc = self.cur_pc();
+                self.emit_br(Opcode::LoopIncLtU64, 0, ir, er, line);
+                self.patch_br(lpc, body_pc);
+            } else if inclusive {
+                // 包含区间满界安全：`if i == end goto exit; i += 1; goto body`
+                let eq_c = self.emit_int_cmp(w, CmpCond::Eq, idx_val, end_val, line)?;
+                let exit_p = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, eq_c, 0, line);
+                let one = self.emit_int_const(w, 1, line);
+                self.emit_int_add_in_place(w, idx_val, one, line)?;
+                let back_p = self.cur_pc();
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
+                self.patch_jmp(back_p, body_pc);
+                let after = self.cur_pc();
+                self.patch_br(exit_p, after);
+            } else {
+                // 窄整数与 I128 排他区间：`if i < end { i += 1; if i < end goto body }`
+                let one = self.emit_int_const(w, 1, line);
+                self.emit_int_add_in_place(w, idx_val, one, line)?;
+                let lt_c = self.emit_int_cmp(w, CmpCond::Lt, idx_val, end_val, line)?;
+                let back_p = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, lt_c, 0, line);
+                self.patch_br(back_p, body_pc);
+            }
+        }
+
+        let exit_pc = self.cur_pc();
+        self.patch_br(entry_exit_patch, exit_pc);
+        for bp in lctx.break_patches {
+            self.patch_jmp(bp, exit_pc);
+        }
+        self.terminated = false;
+        Ok(())
+    }
+
+    fn emit_int_add_in_place(
+        &mut self,
+        w: IntWidth,
+        acc: MirVal,
+        rhs: MirVal,
+        line: u32,
+    ) -> Result<(), String> {
+        match w {
+            IntWidth::I64 => {
+                let a = self.expect_reg(acc)?;
+                let b = self.expect_reg(rhs)?;
+                self.emit_rrr(Opcode::AddI64, 0, a, a, b, line);
+            }
+            IntWidth::U64 => {
+                let a = self.expect_reg(acc)?;
+                let b = self.expect_reg(rhs)?;
+                self.emit_rrr(Opcode::AddU64, 0, a, a, b, line);
+            }
+            IntWidth::I128 => {
+                let a = self.expect_i128(acc)?;
+                let b = self.expect_i128(rhs)?;
+                self.emit_rrr(Opcode::I128Bin, ArithOp::Add as u8, a, a, b, line);
+            }
+            narrow => {
+                let a = self.expect_reg(acc)?;
+                let b = self.expect_reg(rhs)?;
+                let aux = ((ArithOp::Add as u8) << 4) | int_width_to_code(narrow);
+                self.emit_rrr(Opcode::IntBinNarrow, aux, a, a, b, line);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_for_iter(
+        &mut self,
+        var: Option<&str>,
+        iter: &Expr,
+        body: &Block,
+        line: u32,
+    ) -> Result<(), String> {
+        let ity = self
+            .mb
+            .info
+            .expr_tys
+            .get(&iter.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+
+        let (container_reg, len_reg, elem_ty, is_ringbuf) = match &ity {
+            Ty::Array(elem, cap) => {
+                let ptr = self.lower_expr_as_const_ptr(iter)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let lr = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, lr, *cap as u32, line);
+                (ptr, lr, (**elem).clone(), false)
+            }
+            Ty::Slice(elem) => {
+                let sv = self.lower_expr_val(iter)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let sr = self.expect_reg(sv)?;
+                let lr = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::SliceLen, 0, lr, sr, 0, line);
+                (sr, lr, (**elem).clone(), false)
+            }
+            Ty::RingBuf(elem, _) => {
+                let ptr = self.lower_expr_as_const_ptr(iter)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let lr = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::RingBufLen, 0, lr, ptr, 0, line);
+                (ptr, lr, (**elem).clone(), true)
+            }
+            other => return Err(format!("不支持 ForIter 迭代类型 {other}")),
+        };
+
+        let idx_r = self.alloc_reg(RegTy::U64);
+        self.emit_ri(Opcode::ConstU32Zero, 0, idx_r, 0, line);
+        let entry_exit = self.cur_pc();
+        self.emit_br(Opcode::JmpIfGeU64, 0, idx_r, len_r_fix(len_reg), line);
+
+        let body_pc = self.cur_pc();
+        self.loop_stack.push(LoopCtx {
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+        });
+        self.push_scope();
+        if let Some(vn) = var {
+            let elid = self.mb.lb.intern_ty(&elem_ty)?;
+            let ep = self.alloc_reg(RegTy::ConstPtr(elid));
+            if is_ringbuf {
+                self.emit_rrr(Opcode::RingBufElemConstPtr, 0, ep, container_reg, idx_r, line);
+            } else {
+                self.emit_rrr(Opcode::ElemConstPtr, 0, ep, container_reg, idx_r, line);
+            }
+            let lv = match self.mb.val_kind_of(&elem_ty)? {
+                ValKind::Unit => LocalVar::Unit,
+                ValKind::Scalar(_) => LocalVar::Reg(self.load_leaf_from_ptr(ep, elid, line)?),
+                ValKind::I128 => LocalVar::I128(self.load_leaf_from_ptr(ep, elid, line)?),
+                ValKind::Agg(lid) => {
+                    let sidx = self.alloc_frame_slot(lid);
+                    let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
+                    let sz = self.mb.lb.layouts[lid as usize].size;
+                    self.emit_ptr_off(Opcode::CopyBytes, dp, ep, sz, line);
+                    LocalVar::Slot { slot_idx: sidx, lid }
+                }
+            };
+            self.define_var(vn, lv);
+        }
+
+        for s in &body.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s)?;
+        }
+        self.pop_scope();
+        let lctx = self.loop_stack.pop().unwrap();
+
+        let latch_pc = self.cur_pc();
+        let has_continues = !lctx.continue_patches.is_empty();
+        for cp in lctx.continue_patches {
+            self.patch_jmp(cp, latch_pc);
+        }
+        if !self.terminated || has_continues {
+            self.terminated = false;
+            let lpc = self.cur_pc();
+            self.emit_br(Opcode::LoopIncLtU64, 0, idx_r, len_reg, line);
+            self.patch_br(lpc, body_pc);
+        }
+
+        let exit_pc = self.cur_pc();
+        self.patch_br(entry_exit, exit_pc);
+        for bp in lctx.break_patches {
+            self.patch_jmp(bp, exit_pc);
+        }
+        self.terminated = false;
+        Ok(())
+    }
+
+    // ==================== Place（左值与借用地址）降级 ====================
+
+    fn lower_place(&mut self, expr: &Expr, require_mut: bool) -> Result<PlaceLoc, String> {
+        let line = expr.span.line as u32;
+        match &expr.kind {
+            ExprKind::Ident(n) => {
+                let lv = self
+                    .lookup_var(n)
+                    .ok_or_else(|| format!("未绑定局部变量 '{n}'"))?;
+                match lv {
+                    LocalVar::Unit => Ok(PlaceLoc::VarUnit),
+                    LocalVar::Reg(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: false,
+                    }),
+                    LocalVar::I128(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: true,
+                    }),
+                    LocalVar::Slot { slot_idx, lid } => Ok(PlaceLoc::VarSlot { slot_idx, lid }),
+                    LocalVar::ConstPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: false,
+                    }),
+                }
+            }
+            ExprKind::StateField { field } => {
+                let lv = self
+                    .sm_state_vars
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| format!("未绑定状态字段 'state.{field}'"))?;
+                match lv {
+                    LocalVar::Unit => Ok(PlaceLoc::VarUnit),
+                    LocalVar::Reg(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: false,
+                    }),
+                    LocalVar::I128(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: true,
+                    }),
+                    LocalVar::Slot { slot_idx, lid } => Ok(PlaceLoc::VarSlot { slot_idx, lid }),
+                    LocalVar::ConstPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: false,
+                    }),
+                }
+            }
+            ExprKind::EventField { field } => {
+                let lv = self
+                    .sm_event_vars
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| format!("未绑定事件字段 'event.{field}'"))?;
+                match lv {
+                    LocalVar::Unit => Ok(PlaceLoc::VarUnit),
+                    LocalVar::Reg(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: false,
+                    }),
+                    LocalVar::I128(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: true,
+                    }),
+                    LocalVar::Slot { slot_idx, lid } => Ok(PlaceLoc::VarSlot { slot_idx, lid }),
+                    LocalVar::ConstPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: false,
+                    }),
+                }
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let (base_ptr, base_lid, base_mut) = self.lower_base_ptr(base, require_mut)?;
+                if self.terminated {
+                    return Ok(PlaceLoc::VarUnit);
+                }
+                let (foff, flid) = self.mb.lb.layouts[base_lid as usize]
+                    .product_fields()
+                    .and_then(|fs| fs.iter().find(|f| f.name == *field))
+                    .map(|f| (f.offset, f.layout_id))
+                    .ok_or_else(|| format!("布局 L{base_lid} 缺少字段 '{field}'"))?;
+                Ok(PlaceLoc::ProductField {
+                    base_ptr,
+                    off: foff,
+                    field_lid: flid,
+                    is_mut: base_mut && require_mut,
+                })
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self
+                    .mb
+                    .info
+                    .expr_tys
+                    .get(&base.id)
+                    .cloned()
+                    .unwrap_or(Ty::Unit)
+                    .strip_refinement();
+                let (base_reg, elem_lid, can_mut) = match &base_ty {
+                    Ty::Slice(elem) => {
+                        let sv = self.lower_expr_val(base)?;
+                        if self.terminated {
+                            return Ok(PlaceLoc::VarUnit);
+                        }
+                        let elid = self.mb.lb.intern_ty(elem)?;
+                        (self.expect_reg(sv)?, elid, false)
+                    }
+                    Ty::Array(elem, _) => {
+                        let (bp, _, bmut) = self.lower_base_ptr(base, require_mut)?;
+                        if self.terminated {
+                            return Ok(PlaceLoc::VarUnit);
+                        }
+                        let elid = self.mb.lb.intern_ty(elem)?;
+                        (bp, elid, bmut)
+                    }
+                    other => return Err(format!("不可索引类型 {other}")),
+                };
+                let iv = self.lower_expr_val(index)?;
+                if self.terminated {
+                    return Ok(PlaceLoc::VarUnit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let want_mut = require_mut && can_mut;
+                let ep = if want_mut {
+                    let r = self.alloc_reg(RegTy::MutPtr(elem_lid));
+                    self.emit_rrr(Opcode::ElemMutPtr, 0, r, base_reg, ir, line);
+                    r
+                } else {
+                    let r = self.alloc_reg(RegTy::ConstPtr(elem_lid));
+                    self.emit_rrr(Opcode::ElemConstPtr, 0, r, base_reg, ir, line);
+                    r
+                };
+                Ok(PlaceLoc::MemPtr {
+                    ptr: ep,
+                    lid: elem_lid,
+                    is_mut: want_mut,
+                })
+            }
+            _ => {
+                // 非左值聚合表达式：先求值到临时槽再提供地址
+                let v = self.lower_expr_val(expr)?;
+                if self.terminated {
+                    return Ok(PlaceLoc::VarUnit);
+                }
+                let (ptr, lid, is_mut) = self.expect_ptr(v)?;
+                Ok(PlaceLoc::MemPtr { ptr, lid, is_mut })
+            }
+        }
+    }
+
+    fn lower_base_ptr(
+        &mut self,
+        expr: &Expr,
+        require_mut: bool,
+    ) -> Result<(u16, LayoutId, bool), String> {
+        let line = expr.span.line as u32;
+        let ety = self
+            .mb
+            .info
+            .expr_tys
+            .get(&expr.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+        // StateView<S> 本身即指向 StateBlock 的只读指针寄存器
+        if let Ty::StateView(skey) = &ety {
+            let v = self.lower_expr_val(expr)?;
+            if self.terminated {
+                return Ok((0, 0, false));
+            }
+            let r = self.expect_reg(v)?;
+            let lid = self.mb.lb.intern_ty(&Ty::StateBlock(skey.clone()))?;
+            return Ok((r, lid, false));
+        }
+        let loc = self.lower_place(expr, require_mut)?;
+        if self.terminated {
+            return Ok((0, 0, false));
+        }
+        self.place_to_ptr(loc, require_mut, line)
+    }
+
+    fn place_to_ptr(
+        &mut self,
+        loc: PlaceLoc,
+        require_mut: bool,
+        line: u32,
+    ) -> Result<(u16, LayoutId, bool), String> {
+        match loc {
+            PlaceLoc::VarSlot { slot_idx, lid } => {
+                let r = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, r, slot_idx, line);
+                Ok((r, lid, true))
+            }
+            PlaceLoc::MemPtr { ptr, lid, is_mut } => Ok((ptr, lid, is_mut)),
+            PlaceLoc::ProductField {
+                base_ptr,
+                off,
+                field_lid,
+                is_mut,
+            } => {
+                if require_mut && is_mut {
+                    let r = self.alloc_reg(RegTy::MutPtr(field_lid));
+                    self.emit_ptr_off(Opcode::FieldMutPtr, r, base_ptr, off, line);
+                    Ok((r, field_lid, true))
+                } else {
+                    let r = self.alloc_reg(RegTy::ConstPtr(field_lid));
+                    self.emit_ptr_off(Opcode::FieldConstPtr, r, base_ptr, off, line);
+                    Ok((r, field_lid, false))
+                }
+            }
+            _ => Err("目标不是聚合内存位置".to_string()),
+        }
+    }
+
+    fn lower_expr_as_const_ptr(&mut self, expr: &Expr) -> Result<u16, String> {
+        let line = expr.span.line as u32;
+        let (ptr, lid, is_mut) = self.lower_base_ptr(expr, false)?;
+        if self.terminated {
+            return Ok(0);
+        }
+        Ok(self.ensure_const_ptr(ptr, lid, is_mut, line))
+    }
+
+    fn load_product_field(
+        &mut self,
+        base_ptr: u16,
+        off: u32,
+        field_lid: LayoutId,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let kind = self.mb.lb.layouts[field_lid as usize].kind.clone();
+        if let Some(op) = load_off_opcode_for_kind(&kind) {
+            if op == Opcode::LoadI128Off {
+                let r = self.alloc_i128_pair();
+                self.emit_ptr_off(op, r, base_ptr, off, line);
+                return Ok(MirVal::I128(r));
+            }
+            let rt = RegTy::from_leaf_layout_kind(&kind).unwrap();
+            let r = self.alloc_reg(rt);
+            self.emit_ptr_off(op, r, base_ptr, off, line);
+            return Ok(MirVal::Reg(r));
+        }
+        if matches!(kind, LayoutKind::Unit) {
+            return Ok(MirVal::Unit);
+        }
+        // 聚合字段：若无指定目标槽则先派生只读 FieldConstPtr（零拷贝支撑只读观测与 Hotfix 嵌套状态机！）
+        let fp = self.alloc_reg(RegTy::ConstPtr(field_lid));
+        self.emit_ptr_off(Opcode::FieldConstPtr, fp, base_ptr, off, line);
+        if let Some((dp, dlid)) = dst_slot {
+            debug_assert_eq!(dlid, field_lid);
+            let sz = self.mb.lb.layouts[field_lid as usize].size;
+            self.emit_ptr_off(Opcode::CopyBytes, dp, fp, sz, line);
+            Ok(MirVal::Ptr {
+                reg: dp,
+                lid: field_lid,
+                is_mut: true,
+            })
+        } else {
+            Ok(MirVal::Ptr {
+                reg: fp,
+                lid: field_lid,
+                is_mut: false,
+            })
+        }
+    }
+
+    fn store_product_field(
+        &mut self,
+        base_ptr: u16,
+        off: u32,
+        field_lid: LayoutId,
+        val: MirVal,
+        line: u32,
+    ) -> Result<(), String> {
+        let kind = self.mb.lb.layouts[field_lid as usize].kind.clone();
+        if let Some(op) = store_off_opcode_for_kind(&kind) {
+            let r = match val {
+                MirVal::Reg(r) | MirVal::I128(r) => r,
+                _ => return Err("写积类型叶字段需要标量/I128 寄存器".to_string()),
+            };
+            self.emit_ptr_off(op, r, base_ptr, off, line);
+            return Ok(());
+        }
+        if matches!(kind, LayoutKind::Unit) {
+            return Ok(());
+        }
+        let fp = self.alloc_reg(RegTy::MutPtr(field_lid));
+        self.emit_ptr_off(Opcode::FieldMutPtr, fp, base_ptr, off, line);
+        self.copy_val_to_mem(fp, field_lid, val, line)
+    }
+
+    // ==================== 表达式降级 ====================
+
+    fn lower_expr_val(&mut self, expr: &Expr) -> Result<MirVal, String> {
+        self.lower_expr_into(expr, None)
+    }
+
+    /// 降级表达式；当目标为聚合类型且调用方提供无别名 `dst_slot` 时直写目标槽，避免冗余拷贝。
+    fn lower_expr_into(
+        &mut self,
+        expr: &Expr,
+        dst_slot: Option<(u16, LayoutId)>,
+    ) -> Result<MirVal, String> {
+        let line = expr.span.line as u32;
+
+        // 1. 优先处理 checker 折叠后的原子常量（完美覆盖 I8::MIN / I64::MIN / I128::MIN / Fixed / Bps）
+        if let Some(fc) = self.mb.info.folded_consts.get(&expr.id).cloned() {
+            return Ok(match fc {
+                FoldedConst::Int(w, v) => self.emit_int_const(w, v, line),
+                FoldedConst::Fixed(_, raw) | FoldedConst::Bps(raw) => {
+                    self.emit_int_const(IntWidth::I64, raw as i128, line)
+                }
+            });
+        }
+
+        let expr_ty = self
+            .mb
+            .info
+            .expr_tys
+            .get(&expr.id)
+            .cloned()
+            .unwrap_or(Ty::Unit);
+
+        match &expr.kind {
+            ExprKind::UnitLit => Ok(MirVal::Unit),
+            ExprKind::BoolLit(b) => {
+                let r = self.alloc_reg(RegTy::Bool);
+                self.emit_ri(Opcode::ConstBool, 0, r, u32::from(*b), line);
+                Ok(MirVal::Reg(r))
+            }
+            ExprKind::StrLit(s) => {
+                let sid = self.mb.intern_str(s);
+                let r = self.alloc_reg(RegTy::Str);
+                self.emit_ri(Opcode::ConstStr, 0, r, sid, line);
+                Ok(MirVal::Reg(r))
+            }
+            ExprKind::IntLit { raw, .. } => match expr_ty.strip_refinement() {
+                Ty::Int { width, .. } => Ok(self.emit_int_const(width, *raw as i128, line)),
+                Ty::Fixed { .. } | Ty::Bps { .. } => {
+                    Ok(self.emit_int_const(IntWidth::I64, *raw as i128, line))
+                }
+                _ => Ok(self.emit_int_const(IntWidth::I64, *raw as i128, line)),
+            },
+            ExprKind::DecLit {
+                int_part,
+                frac_part,
+                ..
+            } => {
+                let scale = match expr_ty.strip_refinement() {
+                    Ty::Fixed { scale, .. } => scale,
+                    _ => 8,
+                };
+                let raw = parse_fixed_scaled_i64(false, int_part, frac_part, scale)
+                    .map_err(|_| "定点数常量解析失败".to_string())?;
+                Ok(self.emit_int_const(IntWidth::I64, raw as i128, line))
+            }
+            ExprKind::Ident(_) | ExprKind::StateField { .. } | ExprKind::EventField { .. } => {
+                let loc = self.lower_place(expr, false)?;
+                self.load_from_place(loc, dst_slot, line)
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let (bp, blid, _) = self.lower_base_ptr(base, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let (foff, flid) = self.mb.lb.layouts[blid as usize]
+                    .product_fields()
+                    .and_then(|fs| fs.iter().find(|f| f.name == *field))
+                    .map(|f| (f.offset, f.layout_id))
+                    .ok_or_else(|| format!("字段 '{field}' 不存在于 L{blid}"))?;
+                self.load_product_field(bp, foff, flid, dst_slot, line)
+            }
+            ExprKind::Index { .. } => {
+                let loc = self.lower_place(expr, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                self.load_from_place(loc, dst_slot, line)
+            }
+            ExprKind::Try { expr: inner } => self.lower_try(inner, &expr_ty, dst_slot, line),
+            ExprKind::Unary { op, expr: inner } => self.lower_unary(*op, inner, line),
+            ExprKind::Binary { op, left, right } => self.lower_binary(*op, left, right, line),
+            ExprKind::FnCall { callee, args } => {
+                let fn_key = match self.mb.info.resolved_paths.get(&expr.id) {
+                    Some(ResolvedPathTarget::FnCall(k)) => k.clone(),
+                    _ => format!("{}{callee}", self.key_prefix),
+                };
+                let resolved_key = if self.mb.fn_sigs.contains_key(&fn_key) {
+                    fn_key
+                } else {
+                    callee.clone()
+                };
+                self.lower_fn_call_by_key(&resolved_key, args, dst_slot, line)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.lower_method_call(expr.id, receiver, method, args, &expr_ty, dst_slot, line),
+            ExprKind::PathValue { path, .. } => self.lower_path_value(expr.id, path, &expr_ty, dst_slot, line),
+            ExprKind::PathCall { path, args, .. } => {
+                self.lower_path_call(expr.id, path, args, &expr_ty, dst_slot, line)
+            }
+            ExprKind::PathStruct { path, fields, .. } => {
+                self.lower_path_struct(expr.id, path, fields, &expr_ty, dst_slot, line)
+            }
+            ExprKind::StructLit { name, fields } => {
+                self.lower_struct_lit(expr.id, name, fields, &expr_ty, dst_slot, line)
+            }
+            ExprKind::ArrayLit { elems } => self.lower_array_lit(elems, &expr_ty, dst_slot, line),
+            ExprKind::ArrayRepeat { init, count, .. } => {
+                self.lower_array_repeat(init, *count as u32, &expr_ty, dst_slot, line)
+            }
+            ExprKind::If(node) => self.lower_if(node, Some(&expr_ty), dst_slot),
+            ExprKind::Match { scrutinee, arms } => {
+                self.lower_match(expr.id, scrutinee, arms, Some(&expr_ty), dst_slot)
+            }
+            ExprKind::Block(blk) => self.lower_block(blk, dst_slot),
+        }
+    }
+
+    fn load_from_place(
+        &mut self,
+        loc: PlaceLoc,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        match loc {
+            PlaceLoc::VarUnit => Ok(MirVal::Unit),
+            PlaceLoc::VarReg { reg, is_i128 } => {
+                if is_i128 {
+                    Ok(MirVal::I128(reg))
+                } else {
+                    Ok(MirVal::Reg(reg))
+                }
+            }
+            PlaceLoc::VarSlot { slot_idx, lid } => {
+                let p = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, p, slot_idx, line);
+                if let Some((dp, _)) = dst_slot {
+                    let sz = self.mb.lb.layouts[lid as usize].size;
+                    self.emit_ptr_off(Opcode::CopyBytes, dp, p, sz, line);
+                    Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid,
+                        is_mut: true,
+                    })
+                } else {
+                    Ok(MirVal::Ptr {
+                        reg: p,
+                        lid,
+                        is_mut: true,
+                    })
+                }
+            }
+            PlaceLoc::MemPtr { ptr, lid, is_mut } => {
+                let lay = &self.mb.lb.layouts[lid as usize];
+                if lay.is_leaf() {
+                    if matches!(lay.kind, LayoutKind::Unit) {
+                        Ok(MirVal::Unit)
+                    } else if matches!(lay.kind, LayoutKind::Int(IntWidth::I128)) {
+                        Ok(MirVal::I128(self.load_leaf_from_ptr(ptr, lid, line)?))
+                    } else {
+                        Ok(MirVal::Reg(self.load_leaf_from_ptr(ptr, lid, line)?))
+                    }
+                } else if let Some((dp, _)) = dst_slot {
+                    let sz = lay.size;
+                    self.emit_ptr_off(Opcode::CopyBytes, dp, ptr, sz, line);
+                    Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid,
+                        is_mut: true,
+                    })
+                } else {
+                    Ok(MirVal::Ptr {
+                        reg: ptr,
+                        lid,
+                        is_mut,
+                    })
+                }
+            }
+            PlaceLoc::ProductField {
+                base_ptr,
+                off,
+                field_lid,
+                ..
+            } => self.load_product_field(base_ptr, off, field_lid, dst_slot, line),
+        }
+    }
+
+    fn lower_block(
+        &mut self,
+        blk: &Block,
+        dst_slot: Option<(u16, LayoutId)>,
+    ) -> Result<MirVal, String> {
+        self.push_scope();
+        for s in &blk.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s)?;
+        }
+        let out = if self.terminated {
+            MirVal::Unit
+        } else if let Some(ref tail) = blk.tail {
+            self.lower_expr_into(tail, dst_slot)?
+        } else {
+            MirVal::Unit
+        };
+        self.pop_scope();
+        Ok(out)
+    }
+
+    // ==================== 算术、比较、短路与等值 ====================
+
+    fn lower_unary(&mut self, op: UnaryOp, inner: &Expr, line: u32) -> Result<MirVal, String> {
+        let iv = self.lower_expr_val(inner)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let ity = self
+            .mb
+            .info
+            .expr_tys
+            .get(&inner.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+        match op {
+            UnaryOp::Not => {
+                let a = self.expect_reg(iv)?;
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::NotBool, 0, dst, a, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            UnaryOp::Neg => match ity {
+                Ty::Int {
+                    width: IntWidth::I64,
+                    ..
+                } => {
+                    let a = self.expect_reg(iv)?;
+                    let dst = self.alloc_reg(RegTy::I64);
+                    self.emit_rrr(Opcode::NegI64, 0, dst, a, 0, line);
+                    Ok(MirVal::Reg(dst))
+                }
+                Ty::Fixed { .. } | Ty::Bps { .. } => {
+                    let a = self.expect_reg(iv)?;
+                    let dst = self.alloc_reg(RegTy::I64);
+                    self.emit_rrr(Opcode::NegI64, 1, dst, a, 0, line);
+                    Ok(MirVal::Reg(dst))
+                }
+                Ty::Int {
+                    width: IntWidth::I128,
+                    ..
+                } => {
+                    let a = self.expect_i128(iv)?;
+                    let dst = self.alloc_i128_pair();
+                    self.emit_rrr(Opcode::I128Neg, 0, dst, a, 0, line);
+                    Ok(MirVal::I128(dst))
+                }
+                Ty::Int { width, .. } => {
+                    let a = self.expect_reg(iv)?;
+                    let dst = self.alloc_reg(RegTy::from_int_width(width));
+                    self.emit_rrr(Opcode::IntNegNarrow, int_width_to_code(width), dst, a, 0, line);
+                    Ok(MirVal::Reg(dst))
+                }
+                other => Err(format!("不可取负类型 {other}")),
+            },
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        // 1. 严格短路 && / ||
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let res = self.alloc_reg(RegTy::Bool);
+            let lv = self.lower_expr_val(left)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            let lr = self.expect_reg(lv)?;
+            self.emit_rrr(Opcode::Mov, 0, res, lr, 0, line);
+            let sc_patch = self.cur_pc();
+            if op == BinaryOp::And {
+                self.emit_br(Opcode::BrIfFalse, 0, lr, 0, line);
+            } else {
+                self.emit_br(Opcode::BrIfTrue, 0, lr, 0, line);
+            }
+            let rv = self.lower_expr_val(right)?;
+            if !self.terminated {
+                let rr = self.expect_reg(rv)?;
+                self.emit_rrr(Opcode::Mov, 0, res, rr, 0, line);
+            }
+            let end_pc = self.cur_pc();
+            self.patch_br(sc_patch, end_pc);
+            self.terminated = false;
+            return Ok(MirVal::Reg(res));
+        }
+
+        let lt = self
+            .mb
+            .info
+            .expr_tys
+            .get(&left.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+        let rt = self
+            .mb
+            .info
+            .expr_tys
+            .get(&right.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+
+        let lv = self.lower_expr_val(left)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let rv = self.lower_expr_val(right)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+
+        // 2. 同类型 == / != 全覆盖（全部 19 类类型，闭环 M-01.1）
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            let ne_aux = u8::from(op == BinaryOp::Ne);
+            let dst = self.alloc_reg(RegTy::Bool);
+            match self.mb.val_kind_of(&lt)? {
+                ValKind::Unit => {
+                    self.emit_ri(Opcode::ConstBool, 0, dst, u32::from(op == BinaryOp::Eq), line);
+                }
+                ValKind::Scalar(RegTy::Bool) => {
+                    let a = self.expect_reg(lv)?;
+                    let b = self.expect_reg(rv)?;
+                    self.emit_rrr(Opcode::CmpBool, ne_aux, dst, a, b, line);
+                }
+                ValKind::Scalar(RegTy::Str) => {
+                    let a = self.expect_reg(lv)?;
+                    let b = self.expect_reg(rv)?;
+                    self.emit_rrr(Opcode::StrEq, ne_aux, dst, a, b, line);
+                }
+                ValKind::Scalar(RegTy::Slice(_)) => {
+                    let a = self.expect_reg(lv)?;
+                    let b = self.expect_reg(rv)?;
+                    self.emit_rrr(Opcode::SliceEq, ne_aux, dst, a, b, line);
+                }
+                ValKind::Scalar(RegTy::OptSlice(_)) => {
+                    let a = self.expect_reg(lv)?;
+                    let b = self.expect_reg(rv)?;
+                    self.emit_rrr(Opcode::OptSliceEq, ne_aux, dst, a, b, line);
+                }
+                ValKind::Scalar(_) => {
+                    let w = match lt {
+                        Ty::Int { width, .. } => width,
+                        Ty::Fixed { .. } | Ty::Bps { .. } => IntWidth::I64,
+                        _ => return Err(format!("不可比较标量类型 {lt}")),
+                    };
+                    let cond = if op == BinaryOp::Eq {
+                        CmpCond::Eq
+                    } else {
+                        CmpCond::Ne
+                    };
+                    let cr = self.emit_int_cmp(w, cond, lv, rv, line)?;
+                    return Ok(MirVal::Reg(cr));
+                }
+                ValKind::I128 => {
+                    let cond = if op == BinaryOp::Eq {
+                        CmpCond::Eq
+                    } else {
+                        CmpCond::Ne
+                    };
+                    let cr = self.emit_int_cmp(IntWidth::I128, cond, lv, rv, line)?;
+                    return Ok(MirVal::Reg(cr));
+                }
+                ValKind::Agg(_) => {
+                    let (pa, _, _) = self.expect_ptr(lv)?;
+                    let (pb, _, _) = self.expect_ptr(rv)?;
+                    self.emit_rrr(Opcode::AggEq, ne_aux, dst, pa, pb, line);
+                }
+            }
+            return Ok(MirVal::Reg(dst));
+        }
+
+        // 3. 有序比较 < <= > >=
+        if matches!(
+            op,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        ) {
+            let cond = match op {
+                BinaryOp::Lt => CmpCond::Lt,
+                BinaryOp::Le => CmpCond::Le,
+                BinaryOp::Gt => CmpCond::Gt,
+                BinaryOp::Ge => CmpCond::Ge,
+                _ => unreachable!(),
+            };
+            let w = match lt {
+                Ty::Int { width, .. } => width,
+                Ty::Fixed { .. } | Ty::Bps { .. } => IntWidth::I64,
+                _ => return Err(format!("不可有序比较类型 {lt}")),
+            };
+            let cr = self.emit_int_cmp(w, cond, lv, rv, line)?;
+            return Ok(MirVal::Reg(cr));
+        }
+
+        // 4. 算术 + - * / %（区分 Int aux=0 与 Fixed aux=1，含 Price*Qty 与 Fixed*Bps）
+        match (&lt, &rt) {
+            (Ty::Fixed { name: a, .. }, Ty::Fixed { name: b, .. })
+                if op == BinaryOp::Mul
+                    && ((a == "Price" && b == "Qty") || (a == "Qty" && b == "Price")) =>
+            {
+                let ra = self.expect_reg(lv)?;
+                let rb = self.expect_reg(rv)?;
+                let dst = self.alloc_reg(RegTy::I64);
+                self.emit_rrr(Opcode::MulPriceQty, 0, dst, ra, rb, line);
+                Ok(MirVal::Reg(dst))
+            }
+            (Ty::Fixed { .. }, Ty::Bps { .. }) | (Ty::Bps { .. }, Ty::Fixed { .. })
+                if op == BinaryOp::Mul =>
+            {
+                let ra = self.expect_reg(lv)?;
+                let rb = self.expect_reg(rv)?;
+                let dst = self.alloc_reg(RegTy::I64);
+                self.emit_rrr(Opcode::MulFixedBps, 0, dst, ra, rb, line);
+                Ok(MirVal::Reg(dst))
+            }
+            (Ty::Fixed { .. }, _) | (_, Ty::Fixed { .. }) => {
+                let ra = self.expect_reg(lv)?;
+                let rb = self.expect_reg(rv)?;
+                let dst = self.alloc_reg(RegTy::I64);
+                let opc = match op {
+                    BinaryOp::Add => Opcode::AddI64,
+                    BinaryOp::Sub => Opcode::SubI64,
+                    BinaryOp::Mul => Opcode::MulI64,
+                    BinaryOp::Div => Opcode::DivI64,
+                    BinaryOp::Rem => Opcode::RemI64,
+                    _ => return Err(format!("非法定点二元运算 {op:?}")),
+                };
+                self.emit_rrr(opc, 1, dst, ra, rb, line);
+                Ok(MirVal::Reg(dst))
+            }
+            (Ty::Int { width, .. }, _) => match *width {
+                IntWidth::I64 => {
+                    let ra = self.expect_reg(lv)?;
+                    let rb = self.expect_reg(rv)?;
+                    let dst = self.alloc_reg(RegTy::I64);
+                    let opc = match op {
+                        BinaryOp::Add => Opcode::AddI64,
+                        BinaryOp::Sub => Opcode::SubI64,
+                        BinaryOp::Mul => Opcode::MulI64,
+                        BinaryOp::Div => Opcode::DivI64,
+                        BinaryOp::Rem => Opcode::RemI64,
+                        _ => return Err(format!("非法 I64 运算 {op:?}")),
+                    };
+                    self.emit_rrr(opc, 0, dst, ra, rb, line);
+                    Ok(MirVal::Reg(dst))
+                }
+                IntWidth::U64 => {
+                    let ra = self.expect_reg(lv)?;
+                    let rb = self.expect_reg(rv)?;
+                    let dst = self.alloc_reg(RegTy::U64);
+                    let opc = match op {
+                        BinaryOp::Add => Opcode::AddU64,
+                        BinaryOp::Sub => Opcode::SubU64,
+                        BinaryOp::Mul => Opcode::MulU64,
+                        BinaryOp::Div => Opcode::DivU64,
+                        BinaryOp::Rem => Opcode::RemU64,
+                        _ => return Err(format!("非法 U64 运算 {op:?}")),
+                    };
+                    self.emit_rrr(opc, 0, dst, ra, rb, line);
+                    Ok(MirVal::Reg(dst))
+                }
+                IntWidth::I128 => {
+                    let ra = self.expect_i128(lv)?;
+                    let rb = self.expect_i128(rv)?;
+                    let dst = self.alloc_i128_pair();
+                    let aop = binary_to_arith(op)?;
+                    self.emit_rrr(Opcode::I128Bin, aop as u8, dst, ra, rb, line);
+                    Ok(MirVal::I128(dst))
+                }
+                narrow => {
+                    let ra = self.expect_reg(lv)?;
+                    let rb = self.expect_reg(rv)?;
+                    let dst = self.alloc_reg(RegTy::from_int_width(narrow));
+                    let aop = binary_to_arith(op)?;
+                    let aux = ((aop as u8) << 4) | int_width_to_code(narrow);
+                    self.emit_rrr(Opcode::IntBinNarrow, aux, dst, ra, rb, line);
+                    Ok(MirVal::Reg(dst))
+                }
+            },
+            _ => Err(format!("不支持二元运算 {lt} {op:?} {rt}")),
+        }
+    }
+
+    // ==================== 函数调用、方法调用与效应调用 ====================
+
+    fn lower_fn_call_by_key(
+        &mut self,
+        fn_key: &str,
+        args: &[Expr],
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let sig = self
+            .mb
+            .fn_sigs
+            .get(fn_key)
+            .cloned()
+            .ok_or_else(|| format!("未找到已注册函数 '{fn_key}'"))?;
+
+        // 先依次求值所有用户实参（防寄存器窗口分配与子表达式混叠）
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for a in args {
+            let v = self.lower_expr_val(a)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            arg_vals.push(v);
+        }
+
+        // 聚合返值严格遵守 DPS 非别名铁律：emit_call_with_window 始终分配独立临时槽作 sret
+        let out = self.emit_call_with_window(
+            Opcode::Call,
+            sig.fn_id,
+            &sig.param_reg_tys,
+            sig.has_sret,
+            sig.sret_layout_id,
+            sig.ret_reg_ty,
+            &arg_vals,
+            line,
+        )?;
+        if sig.has_sret {
+            if let Some((dp, dlid)) = dst_slot {
+                self.copy_val_to_mem(dp, dlid, out, line)?;
+                return Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: dlid,
+                    is_mut: true,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// 构造连续实参寄存器窗口（严格遵守 ISA 规则：`Mov` 仅搬运标量/`Str`/`Slice`/`OptSlice`，
+    /// 聚合指针用 `AsConstPtr`、`StateView` 用 `AsStateView`、`sret` 用 `FrameSlotPtr` 直接就位于 `arg_base`！）。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call_with_window(
+        &mut self,
+        op: Opcode,
+        id24: u32,
+        param_reg_tys: &[RegTy],
+        has_sret: bool,
+        sret_layout_id: LayoutId,
+        ret_reg_ty: RegTy,
+        arg_vals: &[MirVal],
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let sret_slot_idx = if has_sret {
+            Some(self.alloc_frame_slot(sret_layout_id))
+        } else {
+            None
+        };
+
+        let arg_base = if param_reg_tys.is_empty() {
+            0u16
+        } else {
+            let b = self.reg_types.len() as u16;
+            for &rt in param_reg_tys {
+                self.reg_types.push(rt);
+            }
+            b
+        };
+
+        let mut slot = 0usize;
+        if let Some(sidx) = sret_slot_idx {
+            self.emit_ri(Opcode::FrameSlotPtr, 0, arg_base, sidx, line);
+            slot = 1;
+        }
+
+        for av in arg_vals {
+            let dst_r = arg_base + slot as u16;
+            let pt = param_reg_tys[slot];
+            match pt {
+                RegTy::Void => {
+                    slot += 1;
+                }
+                RegTy::I128Lo => {
+                    let sr = self.expect_i128(*av)?;
+                    self.emit_rrr(Opcode::MovI128, 0, dst_r, sr, 0, line);
+                    slot += 2;
+                }
+                RegTy::ConstPtr(_) => {
+                    let (sr, _, _) = self.expect_ptr(*av)?;
+                    self.emit_rrr(Opcode::AsConstPtr, 0, dst_r, sr, 0, line);
+                    slot += 1;
+                }
+                RegTy::StateView(_) => {
+                    let sr = self.expect_reg(*av)?;
+                    self.emit_rrr(Opcode::AsStateView, 0, dst_r, sr, 0, line);
+                    slot += 1;
+                }
+                _ => {
+                    let sr = self.expect_reg(*av)?;
+                    self.emit_rrr(Opcode::Mov, 0, dst_r, sr, 0, line);
+                    slot += 1;
+                }
+            }
+        }
+
+        let ret_dst = match ret_reg_ty {
+            RegTy::Void => 0u16,
+            RegTy::I128Lo => self.alloc_i128_pair(),
+            rt => self.alloc_reg(rt),
+        };
+        self.emit_call(op, ret_dst, arg_base, id24, line);
+
+        if let Some(sidx) = sret_slot_idx {
+            let out_p = self.alloc_reg(RegTy::MutPtr(sret_layout_id));
+            self.emit_ri(Opcode::FrameSlotPtr, 0, out_p, sidx, line);
+            Ok(MirVal::Ptr {
+                reg: out_p,
+                lid: sret_layout_id,
+                is_mut: true,
+            })
+        } else {
+            match ret_reg_ty {
+                RegTy::Void => Ok(MirVal::Unit),
+                RegTy::I128Lo => Ok(MirVal::I128(ret_dst)),
+                _ => Ok(MirVal::Reg(ret_dst)),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_method_call(
+        &mut self,
+        expr_id: usize,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        // 1. Effect.method(...) 宿主效应调用 + 精化返值守卫（闭环 M-01.4 / T2-27）
+        if self.mb.info.effect_calls.contains(&expr_id) {
+            let eff_key = self
+                .mb
+                .info
+                .resolved_effect_calls
+                .get(&expr_id)
+                .cloned()
+                .or_else(|| match &receiver.kind {
+                    ExprKind::Ident(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| "无法解析效应调用目标".to_string())?;
+            let eff_id = *self
+                .mb
+                .effect_id_by_key
+                .get(&eff_key)
+                .ok_or_else(|| format!("未登记效应 '{eff_key}'"))?;
+            let midx = *self
+                .mb
+                .effect_method_idx
+                .get(&(eff_id, method.to_string()))
+                .ok_or_else(|| format!("效应 '{eff_key}' 缺少方法 '{method}'"))?;
+            let site_id = self.mb.intern_effect_call_site(eff_id, midx);
+            let mdesc = self.mb.effects[eff_id as usize].methods[midx as usize].clone();
+
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args {
+                let v = self.lower_expr_val(a)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                arg_vals.push(v);
+            }
+            let out = self.emit_call_with_window(
+                Opcode::EffectCall,
+                site_id,
+                &mdesc.param_reg_tys,
+                mdesc.has_sret,
+                mdesc.sret_layout_id,
+                mdesc.ret_reg_ty,
+                &arg_vals,
+                line,
+            )?;
+
+            // 若效应返回类型为精化标量，强制发射区间守卫（闭环 T2-27）
+            let eff_ret_ty = self
+                .mb
+                .info
+                .effect_sigs
+                .get(&eff_key)
+                .and_then(|m| m.get(method))
+                .map(|(_, r)| r.clone())
+                .unwrap_or_else(|| expr_ty.clone());
+            if eff_ret_ty.is_refined() {
+                self.emit_refinement_guard(&eff_ret_ty, out, line)?;
+            }
+
+            if mdesc.has_sret {
+                if let Some((dp, dlid)) = dst_slot {
+                    self.copy_val_to_mem(dp, dlid, out, line)?;
+                    return Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid: dlid,
+                        is_mut: true,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
+        // 2. 普通值方法
+        let rty = self
+            .mb
+            .info
+            .expr_tys
+            .get(&receiver.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+
+        // 通用 `.clone()`
+        if method == "clone" {
+            let v = self.lower_expr_val(receiver)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            return match v {
+                MirVal::Ptr { reg, lid, .. } => {
+                    let dp = match dst_slot {
+                        Some((d, _)) => d,
+                        None => self.alloc_slot_ptr(lid, line),
+                    };
+                    let sz = self.mb.lb.layouts[lid as usize].size;
+                    self.emit_ptr_off(Opcode::CopyBytes, dp, reg, sz, line);
+                    Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid,
+                        is_mut: true,
+                    })
+                }
+                other => Ok(other),
+            };
+        }
+
+        match rty {
+            Ty::StateBlock(skey) if method == "as_view" => {
+                let (bp, lid, _) = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let _ = skey;
+                let dst = self.alloc_reg(RegTy::StateView(lid));
+                self.emit_rrr(Opcode::AsStateView, 0, dst, bp, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            Ty::StateMachine(sm_key) => match method {
+                "is_terminal" => {
+                    let (bp, sm_lid, _) = self.lower_base_ptr(receiver, false)?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    let tag = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
+                    let terminals: Vec<u32> = match &self.mb.lb.layouts[sm_lid as usize].kind {
+                        LayoutKind::StateMachine { variants, .. } => variants
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| v.is_terminal)
+                            .map(|(i, _)| i as u32)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let res = self.alloc_reg(RegTy::Bool);
+                    self.emit_ri(Opcode::ConstBool, 0, res, 0, line);
+                    if !terminals.is_empty() {
+                        let mut hit_patches = Vec::new();
+                        for tv in terminals {
+                            let tc = self.alloc_reg(RegTy::U64);
+                            self.emit_ri(Opcode::ConstU32Zero, 0, tc, tv, line);
+                            let p = self.cur_pc();
+                            self.emit_br(Opcode::JmpIfEqU64, 0, tag, tc, line);
+                            hit_patches.push(p);
+                        }
+                        let skip_p = self.cur_pc();
+                        self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
+                        let true_pc = self.cur_pc();
+                        for hp in hit_patches {
+                            self.patch_br(hp, true_pc);
+                        }
+                        self.emit_ri(Opcode::ConstBool, 0, res, 1, line);
+                        let end_pc = self.cur_pc();
+                        self.patch_jmp(skip_p, end_pc);
+                    }
+                    Ok(MirVal::Reg(res))
+                }
+                "step" => {
+                    let sm_val = self.lower_expr_val(receiver)?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    let ev_val = self.lower_expr_val(&args[0])?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    let step_key = format!("__sm_step::{sm_key}");
+                    let sig = self.mb.fn_sigs[&step_key].clone();
+                    let out = self.emit_call_with_window(
+                        Opcode::Call,
+                        sig.fn_id,
+                        &sig.param_reg_tys,
+                        sig.has_sret,
+                        sig.sret_layout_id,
+                        sig.ret_reg_ty,
+                        &[sm_val, ev_val],
+                        line,
+                    )?;
+                    if let Some((dp, dlid)) = dst_slot {
+                        self.copy_val_to_mem(dp, dlid, out, line)?;
+                        Ok(MirVal::Ptr {
+                            reg: dp,
+                            lid: dlid,
+                            is_mut: true,
+                        })
+                    } else {
+                        Ok(out)
+                    }
+                }
+                _ => Err(format!("未知状态机方法 '{method}'")),
+            },
+            Ty::Int { width, .. } => self.lower_int_method(width, receiver, method, args, dst_slot, line),
+            Ty::Fixed { .. } => self.lower_fixed_method(receiver, method, args, expr_ty, dst_slot, line),
+            Ty::Bps { .. } if method == "raw" => self.lower_expr_val(receiver),
+            Ty::Option(inner) => self.lower_option_method(&inner, receiver, method, args, dst_slot, line),
+            Ty::Result(_, _) => {
+                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let tag = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
+                let zero = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, zero, 0, line);
+                let dst = self.alloc_reg(RegTy::Bool);
+                let cond = if method == "is_ok" {
+                    CmpCond::Eq
+                } else {
+                    CmpCond::Ne
+                };
+                self.emit_rrr(Opcode::CmpU64, cond as u8, dst, tag, zero, line);
+                Ok(MirVal::Reg(dst))
+            }
+            Ty::Array(elem, cap) => {
+                self.lower_array_method(&elem, cap, receiver, method, args, expr_ty, dst_slot, line)
+            }
+            Ty::Slice(elem) => {
+                self.lower_slice_method(&elem, receiver, method, args, expr_ty, dst_slot, line)
+            }
+            Ty::FixedStr(cap) => {
+                self.lower_fixed_str_method(cap, receiver, method, args, expr_ty, dst_slot, line)
+            }
+            Ty::RingBuf(elem, cap) => {
+                self.lower_ringbuf_method(&elem, cap, receiver, method, args, expr_ty, dst_slot, line)
+            }
+            other => Err(format!("不支持方法调用 {other}.{method}")),
+        }
+    }
+
+    fn lower_int_method(
+        &mut self,
+        w: IntWidth,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let av = if let Some(a0) = args.first() {
+            let v = self.lower_expr_val(a0)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let opt_ty = Ty::Option(Box::new(Ty::Int {
+            width: w,
+            range: None,
+        }));
+        match method {
+            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" => {
+                let aop = match method {
+                    "checked_add" => ArithOp::Add,
+                    "checked_sub" => ArithOp::Sub,
+                    "checked_mul" => ArithOp::Mul,
+                    "checked_div" => ArithOp::Div,
+                    _ => unreachable!(),
+                };
+                let olid = self.mb.lb.intern_ty(&opt_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                if w == IntWidth::I128 {
+                    let a = self.expect_i128(rv)?;
+                    let b = self.expect_i128(av.unwrap())?;
+                    self.emit_rrr(Opcode::I128CheckedBin, aop as u8, dp, a, b, line);
+                } else {
+                    let a = self.expect_reg(rv)?;
+                    let b = self.expect_reg(av.unwrap())?;
+                    let aux = ((aop as u8) << 4) | int_width_to_code(w);
+                    self.emit_rrr(Opcode::IntCheckedBin, aux, dp, a, b, line);
+                }
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "abs" => {
+                let olid = self.mb.lb.intern_ty(&opt_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                if w == IntWidth::I128 {
+                    let a = self.expect_i128(rv)?;
+                    self.emit_rrr(Opcode::I128CheckedAbs, 0, dp, a, 0, line);
+                } else {
+                    let a = self.expect_reg(rv)?;
+                    self.emit_rrr(Opcode::IntCheckedAbs, int_width_to_code(w), dp, a, 0, line);
+                }
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "saturating_add" | "saturating_sub" | "saturating_mul" | "min" | "max"
+            | "rem_euclid" | "saturating_abs" => {
+                let mop = match method {
+                    "saturating_add" => IntMethodOp::SatAdd,
+                    "saturating_sub" => IntMethodOp::SatSub,
+                    "saturating_mul" => IntMethodOp::SatMul,
+                    "min" => IntMethodOp::Min,
+                    "max" => IntMethodOp::Max,
+                    "rem_euclid" => IntMethodOp::RemEuclid,
+                    "saturating_abs" => IntMethodOp::SatAbs,
+                    _ => unreachable!(),
+                };
+                if w == IntWidth::I128 {
+                    let a = self.expect_i128(rv)?;
+                    let b = if mop == IntMethodOp::SatAbs {
+                        0
+                    } else {
+                        self.expect_i128(av.unwrap())?
+                    };
+                    let dst = self.alloc_i128_pair();
+                    self.emit_rrr(Opcode::I128Method, mop as u8, dst, a, b, line);
+                    Ok(MirVal::I128(dst))
+                } else {
+                    let a = self.expect_reg(rv)?;
+                    let b = if mop == IntMethodOp::SatAbs {
+                        0
+                    } else {
+                        self.expect_reg(av.unwrap())?
+                    };
+                    let dst = self.alloc_reg(RegTy::from_int_width(w));
+                    let aux = ((mop as u8) << 4) | int_width_to_code(w);
+                    self.emit_rrr(Opcode::IntMethod, aux, dst, a, b, line);
+                    Ok(MirVal::Reg(dst))
+                }
+            }
+            _ => Err(format!("未知整数方法 '{method}'")),
+        }
+    }
+
+    fn lower_fixed_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        if method == "raw" {
+            return Ok(rv);
+        }
+        let av = if let Some(a0) = args.first() {
+            let v = self.lower_expr_val(a0)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let a = self.expect_reg(rv)?;
+        match method {
+            "checked_add" | "checked_sub" => {
+                let aop = if method == "checked_add" {
+                    ArithOp::Add
+                } else {
+                    ArithOp::Sub
+                };
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                let b = self.expect_reg(av.unwrap())?;
+                let aux = ((aop as u8) << 4) | int_width_to_code(IntWidth::I64);
+                self.emit_rrr(Opcode::IntCheckedBin, aux, dp, a, b, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "abs" => {
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                self.emit_rrr(
+                    Opcode::IntCheckedAbs,
+                    int_width_to_code(IntWidth::I64),
+                    dp,
+                    a,
+                    0,
+                    line,
+                );
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "saturating_add" | "saturating_sub" | "saturating_abs" => {
+                let mop = match method {
+                    "saturating_add" => IntMethodOp::SatAdd,
+                    "saturating_sub" => IntMethodOp::SatSub,
+                    _ => IntMethodOp::SatAbs,
+                };
+                let b = if mop == IntMethodOp::SatAbs {
+                    0
+                } else {
+                    self.expect_reg(av.unwrap())?
+                };
+                let dst = self.alloc_reg(RegTy::I64);
+                let aux = ((mop as u8) << 4) | int_width_to_code(IntWidth::I64);
+                self.emit_rrr(Opcode::IntMethod, aux, dst, a, b, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("未知定点方法 '{method}'")),
+        }
+    }
+
+    fn lower_option_method(
+        &mut self,
+        inner: &Ty,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let is_opt_slice = matches!(inner.strip_refinement(), Ty::Slice(_));
+        if is_opt_slice {
+            let rv = self.lower_expr_val(receiver)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            let r = self.expect_reg(rv)?;
+            match method {
+                "is_some" => {
+                    let dst = self.alloc_reg(RegTy::Bool);
+                    self.emit_rrr(Opcode::OptSliceIsSome, 0, dst, r, 0, line);
+                    return Ok(MirVal::Reg(dst));
+                }
+                "is_none" => {
+                    let s = self.alloc_reg(RegTy::Bool);
+                    self.emit_rrr(Opcode::OptSliceIsSome, 0, s, r, 0, line);
+                    let dst = self.alloc_reg(RegTy::Bool);
+                    self.emit_rrr(Opcode::NotBool, 0, dst, s, 0, line);
+                    return Ok(MirVal::Reg(dst));
+                }
+                "unwrap_or" => {
+                    let dv = self.lower_expr_val(&args[0])?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    let dr = self.expect_reg(dv)?;
+                    let ValKind::Scalar(srt) = self.mb.val_kind_of(inner)? else {
+                        return Err("Option<Slice> 内层非 Slice".to_string());
+                    };
+                    let out = self.alloc_reg(srt);
+                    self.emit_rrr(Opcode::Mov, 0, out, dr, 0, line);
+                    let is_s = self.alloc_reg(RegTy::Bool);
+                    self.emit_rrr(Opcode::OptSliceIsSome, 0, is_s, r, 0, line);
+                    let skip = self.cur_pc();
+                    self.emit_br(Opcode::BrIfFalse, 0, is_s, 0, line);
+                    self.emit_rrr(Opcode::OptSliceUnwrap, 0, out, r, 0, line);
+                    let end_pc = self.cur_pc();
+                    self.patch_br(skip, end_pc);
+                    return Ok(MirVal::Reg(out));
+                }
+                _ => return Err(format!("未知 Option<Slice> 方法 '{method}'")),
+            }
+        }
+
+        // 常规内存 Option<T>
+        match method {
+            "is_some" | "is_none" => {
+                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let tag = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
+                let one = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, one, 1, line);
+                let dst = self.alloc_reg(RegTy::Bool);
+                let cond = if method == "is_some" {
+                    CmpCond::Eq
+                } else {
+                    CmpCond::Ne
+                };
+                self.emit_rrr(Opcode::CmpU64, cond as u8, dst, tag, one, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "unwrap_or" => {
+                let rv = self.lower_expr_val(receiver)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let (bp, _, _) = self.expect_ptr(rv)?;
+                let dv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let tag = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
+                let one = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, one, 1, line);
+
+                match self.mb.val_kind_of(inner)? {
+                    ValKind::Unit => Ok(MirVal::Unit),
+                    ValKind::Scalar(rt) => {
+                        let out = self.alloc_reg(rt);
+                        let dr = self.expect_reg(dv)?;
+                        self.emit_rrr(Opcode::Mov, 0, out, dr, 0, line);
+                        let skip = self.cur_pc();
+                        self.emit_br(Opcode::JmpIfNeU64, 0, tag, one, line);
+                        self.emit_ptr_var(Opcode::VariantLoadField, out, bp, 1, 0, line);
+                        let end = self.cur_pc();
+                        self.patch_br(skip, end);
+                        Ok(MirVal::Reg(out))
+                    }
+                    ValKind::I128 => {
+                        let out = self.alloc_i128_pair();
+                        let dr = self.expect_i128(dv)?;
+                        self.emit_rrr(Opcode::MovI128, 0, out, dr, 0, line);
+                        let skip = self.cur_pc();
+                        self.emit_br(Opcode::JmpIfNeU64, 0, tag, one, line);
+                        self.emit_ptr_var(Opcode::VariantLoadField, out, bp, 1, 0, line);
+                        let end = self.cur_pc();
+                        self.patch_br(skip, end);
+                        Ok(MirVal::I128(out))
+                    }
+                    ValKind::Agg(lid) => {
+                        let dp = match dst_slot {
+                            Some((d, _)) => d,
+                            None => self.alloc_slot_ptr(lid, line),
+                        };
+                        self.copy_val_to_mem(dp, lid, dv, line)?;
+                        let skip = self.cur_pc();
+                        self.emit_br(Opcode::JmpIfNeU64, 0, tag, one, line);
+                        self.emit_ptr_var(Opcode::VariantLoadField, dp, bp, 1, 0, line);
+                        let end = self.cur_pc();
+                        self.patch_br(skip, end);
+                        Ok(MirVal::Ptr {
+                            reg: dp,
+                            lid,
+                            is_mut: true,
+                        })
+                    }
+                }
+            }
+            _ => Err(format!("未知 Option 方法 '{method}'")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_array_method(
+        &mut self,
+        elem: &Ty,
+        cap: usize,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        match method {
+            "len" => {
+                // 保持副作用（若 receiver 为函数调用等）
+                let _ = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let r = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, r, cap as u32, line);
+                Ok(MirVal::Reg(r))
+            }
+            "as_slice" => {
+                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let elid = self.mb.lb.intern_ty(elem)?;
+                let dst = self.alloc_reg(RegTy::Slice(elid));
+                self.emit_ptr_off(Opcode::ArrayAsSlice, dst, bp, cap as u32, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "slice" => {
+                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let sv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ev = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let elid = self.mb.lb.intern_ty(elem)?;
+                let sl = self.alloc_reg(RegTy::Slice(elid));
+                self.emit_ptr_off(Opcode::ArrayAsSlice, sl, bp, cap as u32, line);
+                let pair_base = self.alloc_reg(RegTy::U64);
+                let pair_hi = self.alloc_reg(RegTy::U64);
+                let sr = self.expect_reg(sv)?;
+                let er = self.expect_reg(ev)?;
+                self.emit_rrr(Opcode::Mov, 0, pair_base, sr, 0, line);
+                self.emit_rrr(Opcode::Mov, 0, pair_hi, er, 0, line);
+                let dst = self.alloc_reg(RegTy::OptSlice(elid));
+                self.emit_rrr(Opcode::SliceSub, 0, dst, sl, pair_base, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "get" => {
+                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let cap_r = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, cap_r, cap as u32, line);
+                self.emit_checked_elem_get(bp, cap_r, ir, elem, expr_ty, dst_slot, line)
+            }
+            "set" => {
+                let (bp, _, _) = self.lower_base_ptr(receiver, true)?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let vv = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let cap_r = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, cap_r, cap as u32, line);
+                let ok_r = self.alloc_reg(RegTy::Bool);
+                self.emit_ri(Opcode::ConstBool, 0, ok_r, 0, line);
+                let oob_p = self.cur_pc();
+                self.emit_br(Opcode::JmpIfGeU64, 0, ir, cap_r, line);
+                let elid = self.mb.lb.intern_ty(elem)?;
+                let ep = self.alloc_reg(RegTy::MutPtr(elid));
+                self.emit_rrr(Opcode::ElemMutPtr, 0, ep, bp, ir, line);
+                self.copy_val_to_mem(ep, elid, vv, line)?;
+                self.emit_ri(Opcode::ConstBool, 0, ok_r, 1, line);
+                let end_pc = self.cur_pc();
+                self.patch_br(oob_p, end_pc);
+                Ok(MirVal::Reg(ok_r))
+            }
+            _ => Err(format!("未知 Array 方法 '{method}'")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_slice_method(
+        &mut self,
+        elem: &Ty,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let sl = self.expect_reg(rv)?;
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::SliceLen, 0, dst, sl, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let len = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::SliceLen, 0, len, sl, 0, line);
+                let z = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, z, 0, line);
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::CmpU64, CmpCond::Eq as u8, dst, len, z, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "slice" => {
+                let sv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ev = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let elid = self.mb.lb.intern_ty(elem)?;
+                let p0 = self.alloc_reg(RegTy::U64);
+                let p1 = self.alloc_reg(RegTy::U64);
+                let sr = self.expect_reg(sv)?;
+                let er = self.expect_reg(ev)?;
+                self.emit_rrr(Opcode::Mov, 0, p0, sr, 0, line);
+                self.emit_rrr(Opcode::Mov, 0, p1, er, 0, line);
+                let dst = self.alloc_reg(RegTy::OptSlice(elid));
+                self.emit_rrr(Opcode::SliceSub, 0, dst, sl, p0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "get" => {
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let len_r = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::SliceLen, 0, len_r, sl, 0, line);
+                self.emit_checked_elem_get(sl, len_r, ir, elem, expr_ty, dst_slot, line)
+            }
+            _ => Err(format!("未知 Slice 方法 '{method}'")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_checked_elem_get(
+        &mut self,
+        base_reg: u16,
+        len_reg: u16,
+        idx_reg: u16,
+        elem: &Ty,
+        opt_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let olid = self.mb.lb.intern_ty(opt_ty)?;
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(olid, line),
+        };
+        self.emit_ri(Opcode::InitVariant, 0, dp, 0, line); // 默认 None
+        let oob_p = self.cur_pc();
+        self.emit_br(Opcode::JmpIfGeU64, 0, idx_reg, len_reg, line);
+        let elid = self.mb.lb.intern_ty(elem)?;
+        let ep = self.alloc_reg(RegTy::ConstPtr(elid));
+        self.emit_rrr(Opcode::ElemConstPtr, 0, ep, base_reg, idx_reg, line);
+        self.emit_ri(Opcode::InitVariant, 0, dp, 1, line);
+        if self.mb.lb.layouts[elid as usize].is_leaf() {
+            let v = self.load_leaf_from_ptr(ep, elid, line)?;
+            self.emit_ptr_var(Opcode::VariantStoreField, v, dp, 1, 0, line);
+        } else {
+            self.emit_ptr_var(Opcode::VariantStoreField, ep, dp, 1, 0, line);
+        }
+        let end_pc = self.cur_pc();
+        self.patch_br(oob_p, end_pc);
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: olid,
+            is_mut: true,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_fixed_str_method(
+        &mut self,
+        cap: usize,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let (bp, lid, _) = self.lower_base_ptr(receiver, false)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::FixedStrLen, 0, dst, bp, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "cap" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, dst, cap as u32, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let len = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::FixedStrLen, 0, len, bp, 0, line);
+                let z = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, z, 0, line);
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::CmpU64, CmpCond::Eq as u8, dst, len, z, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "byte_at" => {
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                self.emit_rrr(Opcode::FixedStrByteAt, 0, dp, bp, ir, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "to_ascii_uppercase" => {
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(lid, line),
+                };
+                self.emit_rrr(Opcode::FixedStrToUpper, 0, dp, bp, 0, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid,
+                    is_mut: true,
+                })
+            }
+            "eq_str" => {
+                let sv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let sr = self.expect_reg(sv)?;
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::FixedStrEqStr, 0, dst, bp, sr, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("未知 FixedStr 方法 '{method}'")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_ringbuf_method(
+        &mut self,
+        elem: &Ty,
+        cap: usize,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let is_mut = matches!(
+            method,
+            "push_overwrite" | "try_push" | "pop_front" | "clear"
+        );
+        let (bp, _, _) = self.lower_base_ptr(receiver, is_mut)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::RingBufLen, 0, dst, bp, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "cap" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, dst, cap as u32, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let len = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::RingBufLen, 0, len, bp, 0, line);
+                let z = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, z, 0, line);
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::CmpU64, CmpCond::Eq as u8, dst, len, z, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_full" => {
+                let len = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::RingBufLen, 0, len, bp, 0, line);
+                let c = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, c, cap as u32, line);
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::CmpU64, CmpCond::Eq as u8, dst, len, c, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "get" => {
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                self.emit_rrr(Opcode::RingBufGet, 0, dp, bp, ir, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "last" => {
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                self.emit_rrr(Opcode::RingBufLast, 0, dp, bp, 0, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "pop_front" => {
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                self.emit_rrr(Opcode::RingBufPopFront, 0, dp, bp, 0, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                })
+            }
+            "clear" => {
+                self.emit_rrr(Opcode::RingBufClear, 0, 0, bp, 0, line);
+                Ok(MirVal::Unit)
+            }
+            "push_overwrite" | "try_push" => {
+                let vv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let elid = self.mb.lb.intern_ty(elem)?;
+                let vr = self.val_as_ringbuf_arg(vv, elid)?;
+                if method == "push_overwrite" {
+                    let olid = self.mb.lb.intern_ty(expr_ty)?;
+                    let dp = match dst_slot {
+                        Some((d, _)) => d,
+                        None => self.alloc_slot_ptr(olid, line),
+                    };
+                    self.emit_rrr(Opcode::RingBufPushOverwrite, 0, dp, bp, vr, line);
+                    Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid: olid,
+                        is_mut: true,
+                    })
+                } else {
+                    let dst = self.alloc_reg(RegTy::Bool);
+                    self.emit_rrr(Opcode::RingBufTryPush, 0, dst, bp, vr, line);
+                    Ok(MirVal::Reg(dst))
+                }
+            }
+            _ => Err(format!("未知 RingBuf 方法 '{method}'")),
+        }
+    }
+
+    fn val_as_ringbuf_arg(&mut self, v: MirVal, elid: LayoutId) -> Result<u16, String> {
+        if self.mb.lb.layouts[elid as usize].is_leaf() {
+            match v {
+                MirVal::Unit => Ok(self.alloc_reg(RegTy::Void)),
+                MirVal::Reg(r) | MirVal::I128(r) => Ok(r),
+                _ => Err("RingBuf 叶元素实参非标量".to_string()),
+            }
+        } else {
+            Ok(self.expect_ptr(v)?.0)
+        }
+    }
+
+    // ==================== 构造器、PathCall、数组与 Try (?) ====================
+
+    fn lower_path_value(
+        &mut self,
+        expr_id: usize,
+        path: &[String],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
+            if let ValKind::Scalar(RegTy::OptSlice(elid)) = self.mb.val_kind_of(expr_ty)? {
+                let dst = self.alloc_reg(RegTy::OptSlice(elid));
+                self.emit_ri(Opcode::OptSliceNone, 0, dst, 0, line);
+                return Ok(MirVal::Reg(dst));
+            }
+            let olid = self.mb.lb.intern_ty(expr_ty)?;
+            let dp = match dst_slot {
+                Some((d, _)) => d,
+                None => self.alloc_slot_ptr(olid, line),
+            };
+            self.emit_ri(Opcode::InitVariant, 0, dp, 0, line);
+            return Ok(MirVal::Ptr {
+                reg: dp,
+                lid: olid,
+                is_mut: true,
+            });
+        }
+
+        let (ekey, vname) = match self.mb.info.resolved_paths.get(&expr_id) {
+            Some(ResolvedPathTarget::EnumVariant(ek, vn)) => (ek.clone(), vn.clone()),
+            _ => match expr_ty.strip_refinement() {
+                Ty::Enum(ek) => (ek, path.last().cloned().unwrap_or_default()),
+                _ => return Err(format!("无法解析路径值 '{}'", path.join("::"))),
+            },
+        };
+        let elid = self.mb.lb.intern_ty(&Ty::Enum(ekey))?;
+        let vidx = match &self.mb.lb.layouts[elid as usize].kind {
+            LayoutKind::Enum { variants, .. } => variants
+                .iter()
+                .position(|v| v.name == vname)
+                .ok_or_else(|| format!("枚举缺少变体 '{vname}'"))?,
+            _ => return Err("非枚举布局".to_string()),
+        };
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(elid, line),
+        };
+        self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: elid,
+            is_mut: true,
+        })
+    }
+
+    fn lower_path_call(
+        &mut self,
+        expr_id: usize,
+        path: &[String],
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        if let Some(target) = self.mb.info.resolved_paths.get(&expr_id).cloned() {
+            match target {
+                ResolvedPathTarget::FnCall(fn_key) => {
+                    return self.lower_fn_call_by_key(&fn_key, args, dst_slot, line);
+                }
+                ResolvedPathTarget::BuiltinAssoc(ukey, mem) => {
+                    let av = self.lower_expr_val(&args[0])?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    if mem == "from_raw" || mem == "new" {
+                        return Ok(av);
+                    }
+                    if mem == "from_int" {
+                        let scale = self.mb.info.units.get(&ukey).map_or(8, |u| u.scale);
+                        let olid = self.mb.lb.intern_ty(expr_ty)?;
+                        let dp = match dst_slot {
+                            Some((d, _)) => d,
+                            None => self.alloc_slot_ptr(olid, line),
+                        };
+                        let r = self.expect_reg(av)?;
+                        self.emit_rrr(Opcode::FixedFromInt, scale, dp, r, 0, line);
+                        return Ok(MirVal::Ptr {
+                            reg: dp,
+                            lid: olid,
+                            is_mut: true,
+                        });
+                    }
+                }
+                ResolvedPathTarget::EnumVariant(ekey, vname) => {
+                    let elid = self.mb.lb.intern_ty(&Ty::Enum(ekey))?;
+                    let (vidx, vfields) = match &self.mb.lb.layouts[elid as usize].kind {
+                        LayoutKind::Enum { variants, .. } => {
+                            let idx = variants
+                                .iter()
+                                .position(|v| v.name == vname)
+                                .ok_or_else(|| format!("枚举缺少变体 '{vname}'"))?;
+                            (idx, variants[idx].fields.clone())
+                        }
+                        _ => return Err("非枚举布局".to_string()),
+                    };
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        let v = self.lower_expr_val(a)?;
+                        if self.terminated {
+                            return Ok(MirVal::Unit);
+                        }
+                        vals.push(v);
+                    }
+                    let dp = match dst_slot {
+                        Some((d, _)) => d,
+                        None => self.alloc_slot_ptr(elid, line),
+                    };
+                    self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
+                    for (fi, (fd, v)) in vfields.iter().zip(vals).enumerate() {
+                        self.store_val_into_variant_field(
+                            dp,
+                            vidx as u16,
+                            fi as u16,
+                            fd.layout_id,
+                            v,
+                            line,
+                        )?;
+                    }
+                    return Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid: elid,
+                        is_mut: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let head = path.first().map_or("", String::as_str);
+        let member = path.last().map_or("", String::as_str);
+
+        // Option::Some(v)
+        if head == "Option" && member == "Some" {
+            let v = self.lower_expr_val(&args[0])?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            if let ValKind::Scalar(RegTy::OptSlice(elid)) = self.mb.val_kind_of(expr_ty)? {
+                let sr = self.expect_reg(v)?;
+                let dst = self.alloc_reg(RegTy::OptSlice(elid));
+                self.emit_rrr(Opcode::OptSliceSome, 0, dst, sr, 0, line);
+                return Ok(MirVal::Reg(dst));
+            }
+            let olid = self.mb.lb.intern_ty(expr_ty)?;
+            let some_lid = match self.mb.lb.layouts[olid as usize].kind {
+                LayoutKind::Option { some_layout, .. } => some_layout,
+                _ => return Err("Option 布局异常".to_string()),
+            };
+            let dp = match dst_slot {
+                Some((d, _)) => d,
+                None => self.alloc_slot_ptr(olid, line),
+            };
+            self.emit_ri(Opcode::InitVariant, 0, dp, 1, line);
+            self.store_val_into_variant_field(dp, 1, 0, some_lid, v, line)?;
+            return Ok(MirVal::Ptr {
+                reg: dp,
+                lid: olid,
+                is_mut: true,
+            });
+        }
+
+        // Result::Ok(v) / Result::Err(e)
+        if head == "Result" && (member == "Ok" || member == "Err") {
+            let v = self.lower_expr_val(&args[0])?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            let rlid = self.mb.lb.intern_ty(expr_ty)?;
+            let (ok_lid, err_lid) = match self.mb.lb.layouts[rlid as usize].kind {
+                LayoutKind::Result {
+                    ok_layout,
+                    err_layout,
+                    ..
+                } => (ok_layout, err_layout),
+                _ => return Err("Result 布局异常".to_string()),
+            };
+            let (vidx, flid) = if member == "Ok" {
+                (0u16, ok_lid)
+            } else {
+                (1u16, err_lid)
+            };
+            let dp = match dst_slot {
+                Some((d, _)) => d,
+                None => self.alloc_slot_ptr(rlid, line),
+            };
+            self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
+            self.store_val_into_variant_field(dp, vidx, 0, flid, v, line)?;
+            return Ok(MirVal::Ptr {
+                reg: dp,
+                lid: rlid,
+                is_mut: true,
+            });
+        }
+
+        // 整数无损扩宽 / 安全收窄：T::from / T::try_from
+        if let Some(dst_w) = IntWidth::from_type_name(head) {
+            let src_ty = self
+                .mb
+                .info
+                .expr_tys
+                .get(&args[0].id)
+                .cloned()
+                .unwrap_or_else(Ty::i64);
+            let src_w = match src_ty.strip_refinement() {
+                Ty::Int { width, .. } => width,
+                _ => IntWidth::I64,
+            };
+            let v = self.lower_expr_val(&args[0])?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            let sr = if src_w == IntWidth::I128 {
+                self.expect_i128(v)?
+            } else {
+                self.expect_reg(v)?
+            };
+            let aux = (int_width_to_code(src_w) << 4) | int_width_to_code(dst_w);
+            if member == "from" {
+                if dst_w == IntWidth::I128 {
+                    let dst = self.alloc_i128_pair();
+                    self.emit_rrr(Opcode::IntWiden, aux, dst, sr, 0, line);
+                    return Ok(MirVal::I128(dst));
+                } else {
+                    let dst = self.alloc_reg(RegTy::from_int_width(dst_w));
+                    self.emit_rrr(Opcode::IntWiden, aux, dst, sr, 0, line);
+                    return Ok(MirVal::Reg(dst));
+                }
+            }
+            if member == "try_from" {
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                self.emit_rrr(Opcode::IntTryNarrow, aux, dp, sr, 0, line);
+                return Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                });
+            }
+        }
+
+        // FixedStr::<N>::empty / from_str / from_ascii
+        if head == "FixedStr" {
+            match member {
+                "empty" => {
+                    let lid = self.mb.lb.intern_ty(expr_ty)?;
+                    let sz = self.mb.lb.layouts[lid as usize].size;
+                    let dp = match dst_slot {
+                        Some((d, _)) => d,
+                        None => self.alloc_slot_ptr(lid, line),
+                    };
+                    self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
+                    return Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid,
+                        is_mut: true,
+                    });
+                }
+                "from_str" => {
+                    let sv = self.lower_expr_val(&args[0])?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    let sr = self.expect_reg(sv)?;
+                    let olid = self.mb.lb.intern_ty(expr_ty)?;
+                    let dp = match dst_slot {
+                        Some((d, _)) => d,
+                        None => self.alloc_slot_ptr(olid, line),
+                    };
+                    self.emit_rrr(Opcode::FixedStrFromStr, 0, dp, sr, 0, line);
+                    return Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid: olid,
+                        is_mut: true,
+                    });
+                }
+                "from_ascii" => {
+                    let sv = self.lower_expr_val(&args[0])?;
+                    if self.terminated {
+                        return Ok(MirVal::Unit);
+                    }
+                    let sr = self.expect_reg(sv)?;
+                    let olid = self.mb.lb.intern_ty(expr_ty)?;
+                    let dp = match dst_slot {
+                        Some((d, _)) => d,
+                        None => self.alloc_slot_ptr(olid, line),
+                    };
+                    self.emit_rrr(Opcode::FixedStrFromAscii, 0, dp, sr, 0, line);
+                    return Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid: olid,
+                        is_mut: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // RingBuf::<T, N>::new()
+        if head == "RingBuf" && member == "new" {
+            let lid = self.mb.lb.intern_ty(expr_ty)?;
+            let sz = self.mb.lb.layouts[lid as usize].size;
+            let dp = match dst_slot {
+                Some((d, _)) => d,
+                None => self.alloc_slot_ptr(lid, line),
+            };
+            self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
+            return Ok(MirVal::Ptr {
+                reg: dp,
+                lid,
+                is_mut: true,
+            });
+        }
+
+        // 内置定点 Price/Qty/Notional::from_raw / from_int（未写入 resolved_paths 时的回退）
+        if matches!(head, "Price" | "Qty" | "Notional") {
+            let av = self.lower_expr_val(&args[0])?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            if member == "from_raw" || member == "new" {
+                return Ok(av);
+            }
+            if member == "from_int" {
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(olid, line),
+                };
+                let r = self.expect_reg(av)?;
+                self.emit_rrr(Opcode::FixedFromInt, 8, dp, r, 0, line);
+                return Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid: olid,
+                    is_mut: true,
+                });
+            }
+        }
+
+        Err(format!("无法降级限定调用 '{}'", path.join("::")))
+    }
+
+    fn lower_struct_lit(
+        &mut self,
+        expr_id: usize,
+        _name: &str,
+        fields: &[(String, Expr, crate::diag::Span)],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let lid = match self.mb.info.resolved_paths.get(&expr_id).cloned() {
+            Some(ResolvedPathTarget::StructCtor(k)) => self.mb.lb.intern_ty(&Ty::Struct(k))?,
+            Some(ResolvedPathTarget::StateBlockCtor(k)) => {
+                self.mb.lb.intern_ty(&Ty::StateBlock(k))?
+            }
+            _ => self.mb.lb.intern_ty(expr_ty)?,
+        };
+        // 按源码声明顺序先求值所有字段表达式，再写入目标槽（满足左到右求值语义且无别名冲突）
+        let mut evaluated = Vec::with_capacity(fields.len());
+        for (fnm, fexpr, _) in fields {
+            let v = self.lower_expr_val(fexpr)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            evaluated.push((fnm.as_str(), v));
+        }
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(lid, line),
+        };
+        let sz = self.mb.lb.layouts[lid as usize].size;
+        self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
+        let pfields = self.mb.lb.layouts[lid as usize]
+            .product_fields()
+            .ok_or_else(|| format!("L{lid} 非积类型"))?
+            .to_vec();
+        for (fnm, v) in evaluated {
+            if let Some(fd) = pfields.iter().find(|f| f.name == fnm) {
+                self.store_product_field(dp, fd.offset, fd.layout_id, v, line)?;
+            }
+        }
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid,
+            is_mut: true,
+        })
+    }
+
+    fn lower_path_struct(
+        &mut self,
+        expr_id: usize,
+        path: &[String],
+        fields: &[(String, Expr, crate::diag::Span)],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        if let Some(target) = self.mb.info.resolved_paths.get(&expr_id).cloned() {
+            match target {
+                ResolvedPathTarget::StructCtor(_) | ResolvedPathTarget::StateBlockCtor(_) => {
+                    return self.lower_struct_lit(expr_id, "", fields, expr_ty, dst_slot, line);
+                }
+                ResolvedPathTarget::EnumVariant(k, vname) => {
+                    let lid = self.mb.lb.intern_ty(&Ty::Enum(k))?;
+                    return self.lower_sum_struct_ctor(lid, &vname, fields, dst_slot, line);
+                }
+                ResolvedPathTarget::StateMachineInit(k, sname) => {
+                    let lid = self.mb.lb.intern_ty(&Ty::StateMachine(k))?;
+                    return self.lower_sum_struct_ctor(lid, &sname, fields, dst_slot, line);
+                }
+                ResolvedPathTarget::StateMachineEventCtor(k, ename) => {
+                    let lid = self.mb.lb.intern_ty(&Ty::StateMachineEvent(k))?;
+                    return self.lower_sum_struct_ctor(lid, &ename, fields, dst_slot, line);
+                }
+                ResolvedPathTarget::StateMachineErrorCtor(k, err_name) => {
+                    let lid = self.mb.lb.intern_ty(&Ty::StateMachineError(k))?;
+                    return self.lower_sm_error_ctor(lid, &err_name, fields, dst_slot, line);
+                }
+                _ => {}
+            }
+        }
+        let tail = path.last().map_or("", String::as_str);
+        let lid = self.mb.lb.intern_ty(expr_ty)?;
+        match &self.mb.lb.layouts[lid as usize].kind {
+            LayoutKind::Struct { .. } | LayoutKind::StateBlock { .. } => {
+                self.lower_struct_lit(expr_id, tail, fields, expr_ty, dst_slot, line)
+            }
+            LayoutKind::StateMachineError { .. } => {
+                self.lower_sm_error_ctor(lid, tail, fields, dst_slot, line)
+            }
+            _ => self.lower_sum_struct_ctor(lid, tail, fields, dst_slot, line),
+        }
+    }
+
+    fn lower_sum_struct_ctor(
+        &mut self,
+        sum_lid: LayoutId,
+        var_name: &str,
+        fields: &[(String, Expr, crate::diag::Span)],
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let (vidx, vfields) = match &self.mb.lb.layouts[sum_lid as usize].kind {
+            LayoutKind::Enum { variants, .. }
+            | LayoutKind::StateMachine { variants, .. }
+            | LayoutKind::StateMachineEvent { variants, .. } => {
+                let idx = variants
+                    .iter()
+                    .position(|v| v.name == var_name)
+                    .ok_or_else(|| format!("和类型 L{sum_lid} 缺少变体 '{var_name}'"))?;
+                (idx, variants[idx].fields.clone())
+            }
+            _ => return Err(format!("L{sum_lid} 非命名变体和类型")),
+        };
+        let mut evaluated = Vec::with_capacity(fields.len());
+        for (fnm, fexpr, _) in fields {
+            let v = self.lower_expr_val(fexpr)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            evaluated.push((fnm.as_str(), v));
+        }
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(sum_lid, line),
+        };
+        self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
+        for (fnm, v) in evaluated {
+            if let Some((fi, fd)) = vfields.iter().enumerate().find(|(_, f)| f.name == fnm) {
+                self.store_val_into_variant_field(
+                    dp,
+                    vidx as u16,
+                    fi as u16,
+                    fd.layout_id,
+                    v,
+                    line,
+                )?;
+            }
+        }
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: sum_lid,
+            is_mut: true,
+        })
+    }
+
+    fn lower_sm_error_ctor(
+        &mut self,
+        err_lid: LayoutId,
+        var_name: &str,
+        fields: &[(String, Expr, crate::diag::Span)],
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let vidx: u16 = match var_name {
+            "Denied" => 0,
+            "TerminalState" => 1,
+            "NoMatchingGuard" => 2,
+            _ => return Err(format!("未知状态机错误变体 '{var_name}'")),
+        };
+        let str_lid = match self.mb.lb.layouts[err_lid as usize].kind {
+            LayoutKind::StateMachineError { str_layout } => str_layout,
+            _ => return Err("非 StateMachineError 布局".to_string()),
+        };
+        let mut evaluated = Vec::with_capacity(fields.len());
+        for (fnm, fexpr, _) in fields {
+            let v = self.lower_expr_val(fexpr)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            evaluated.push((fnm.as_str(), v));
+        }
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(err_lid, line),
+        };
+        self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
+        for (fnm, v) in evaluated {
+            let fi: u16 = match fnm {
+                "state" => 0,
+                "event" => 1,
+                _ => continue,
+            };
+            self.store_val_into_variant_field(dp, vidx, fi, str_lid, v, line)?;
+        }
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: err_lid,
+            is_mut: true,
+        })
+    }
+
+    fn lower_array_lit(
+        &mut self,
+        elems: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let alid = self.mb.lb.intern_ty(expr_ty)?;
+        let elid = match self.mb.lb.layouts[alid as usize].kind {
+            LayoutKind::Array { elem_layout, .. } => elem_layout,
+            _ => return Err("非 Array 布局".to_string()),
+        };
+        let mut vals = Vec::with_capacity(elems.len());
+        for e in elems {
+            let v = self.lower_expr_val(e)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            vals.push(v);
+        }
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(alid, line),
+        };
+        let idx_r = self.alloc_reg(RegTy::U64);
+        for (i, v) in vals.into_iter().enumerate() {
+            self.emit_ri(Opcode::ConstU32Zero, 0, idx_r, i as u32, line);
+            let ep = self.alloc_reg(RegTy::MutPtr(elid));
+            self.emit_rrr(Opcode::ElemMutPtr, 0, ep, dp, idx_r, line);
+            self.copy_val_to_mem(ep, elid, v, line)?;
+        }
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: alid,
+            is_mut: true,
+        })
+    }
+
+    fn lower_array_repeat(
+        &mut self,
+        init: &Expr,
+        count: u32,
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let alid = self.mb.lb.intern_ty(expr_ty)?;
+        let elid = match self.mb.lb.layouts[alid as usize].kind {
+            LayoutKind::Array { elem_layout, .. } => elem_layout,
+            _ => return Err("非 Array 布局".to_string()),
+        };
+        // 严格保证 `init` 仅求值 1 次（闭环 T3-07）
+        let init_v = self.lower_expr_val(init)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let dp = match dst_slot {
+            Some((d, _)) => d,
+            None => self.alloc_slot_ptr(alid, line),
+        };
+        if count == 0 {
+            return Ok(MirVal::Ptr {
+                reg: dp,
+                lid: alid,
+                is_mut: true,
+            });
+        }
+        let idx_r = self.alloc_reg(RegTy::U64);
+        let lim_r = self.alloc_reg(RegTy::U64);
+        self.emit_ri(Opcode::ConstU32Zero, 0, idx_r, 0, line);
+        self.emit_ri(Opcode::ConstU32Zero, 0, lim_r, count, line);
+        let body_pc = self.cur_pc();
+        let ep = self.alloc_reg(RegTy::MutPtr(elid));
+        self.emit_rrr(Opcode::ElemMutPtr, 0, ep, dp, idx_r, line);
+        self.copy_val_to_mem(ep, elid, init_v, line)?;
+        let lpc = self.cur_pc();
+        self.emit_br(Opcode::LoopIncLtU64, 0, idx_r, lim_r, line);
+        self.patch_br(lpc, body_pc);
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: alid,
+            is_mut: true,
+        })
+    }
+
+    fn lower_try(
+        &mut self,
+        inner: &Expr,
+        expr_ty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let ity = self
+            .mb
+            .info
+            .expr_tys
+            .get(&inner.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+        let iv = self.lower_expr_val(inner)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+
+        // 1. `Option<Slice<T>>?`（闭环 T3-26：`arr.slice(a, b)?` 越界走统一 `ensures` 尾声！）
+        if let Ty::Option(ref inner_opt) = ity {
+            if matches!(inner_opt.as_ref().strip_refinement(), Ty::Slice(_)) {
+                let r = self.expect_reg(iv)?;
+                let is_s = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::OptSliceIsSome, 0, is_s, r, 0, line);
+                let ok_patch = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, is_s, 0, line);
+                // None 早返回（写入当前函数 Option::None 返回槽并经由 emit_return_val 走 ensures！）
+                let none_val = self.make_none_for_current_fn_ret(line)?;
+                self.emit_return_val(none_val, line)?;
+                let ok_pc = self.cur_pc();
+                self.patch_br(ok_patch, ok_pc);
+                self.terminated = false;
+                let ValKind::Scalar(srt) = self.mb.val_kind_of(expr_ty)? else {
+                    return Err("Option<Slice>? 解包类型非 Slice".to_string());
+                };
+                let dst = self.alloc_reg(srt);
+                self.emit_rrr(Opcode::OptSliceUnwrap, 0, dst, r, 0, line);
+                return Ok(MirVal::Reg(dst));
+            }
+        }
+
+        // 2. 常规 `Option<T>?`
+        if let Ty::Option(_) = ity {
+            let (bp, _, _) = self.expect_ptr(iv)?;
+            let tag = self.alloc_reg(RegTy::U64);
+            self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
+            let one = self.alloc_reg(RegTy::U64);
+            self.emit_ri(Opcode::ConstU32Zero, 0, one, 1, line);
+            let ok_patch = self.cur_pc();
+            self.emit_br(Opcode::JmpIfEqU64, 0, tag, one, line);
+            let none_val = self.make_none_for_current_fn_ret(line)?;
+            self.emit_return_val(none_val, line)?;
+            let ok_pc = self.cur_pc();
+            self.patch_br(ok_patch, ok_pc);
+            self.terminated = false;
+            return self.load_variant_field_as_val(bp, 1, 0, expr_ty, dst_slot, line);
+        }
+
+        // 3. `Result<T, E>?`
+        if let Ty::Result(_, err_ty) = ity {
+            let (bp, _, _) = self.expect_ptr(iv)?;
+            let tag = self.alloc_reg(RegTy::U64);
+            self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
+            let zero = self.alloc_reg(RegTy::U64);
+            self.emit_ri(Opcode::ConstU32Zero, 0, zero, 0, line);
+            let ok_patch = self.cur_pc();
+            self.emit_br(Opcode::JmpIfEqU64, 0, tag, zero, line);
+            // Err 早返回：提取 Err 值，构造当前函数返回 Result::Err(e)，走 emit_return_val
+            let err_val = self.load_variant_field_as_val(bp, 1, 0, &err_ty, None, line)?;
+            let ret_rlid = self.mb.lb.intern_ty(&self.ret_ty.clone())?;
+            let ret_err_lid = match self.mb.lb.layouts[ret_rlid as usize].kind {
+                LayoutKind::Result { err_layout, .. } => err_layout,
+                _ => return Err("含 Result? 的函数返回类型非 Result".to_string()),
+            };
+            let ep = self.alloc_slot_ptr(ret_rlid, line);
+            self.emit_ri(Opcode::InitVariant, 0, ep, 1, line);
+            self.store_val_into_variant_field(ep, 1, 0, ret_err_lid, err_val, line)?;
+            self.emit_return_val(
+                MirVal::Ptr {
+                    reg: ep,
+                    lid: ret_rlid,
+                    is_mut: true,
+                },
+                line,
+            )?;
+            let ok_pc = self.cur_pc();
+            self.patch_br(ok_patch, ok_pc);
+            self.terminated = false;
+            return self.load_variant_field_as_val(bp, 0, 0, expr_ty, dst_slot, line);
+        }
+
+        Err(format!("不支持对类型 {ity} 使用 `?`"))
+    }
+
+    fn make_none_for_current_fn_ret(&mut self, line: u32) -> Result<MirVal, String> {
+        let rt = self.ret_ty.clone();
+        if let ValKind::Scalar(RegTy::OptSlice(elid)) = self.mb.val_kind_of(&rt)? {
+            let dst = self.alloc_reg(RegTy::OptSlice(elid));
+            self.emit_ri(Opcode::OptSliceNone, 0, dst, 0, line);
+            return Ok(MirVal::Reg(dst));
+        }
+        let olid = self.mb.lb.intern_ty(&rt)?;
+        let dp = self.alloc_slot_ptr(olid, line);
+        self.emit_ri(Opcode::InitVariant, 0, dp, 0, line);
+        Ok(MirVal::Ptr {
+            reg: dp,
+            lid: olid,
+            is_mut: true,
+        })
+    }
+
+    fn load_variant_field_as_val(
+        &mut self,
+        sum_ptr: u16,
+        var_idx: u16,
+        fld_idx: u16,
+        fty: &Ty,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        match self.mb.val_kind_of(fty)? {
+            ValKind::Unit => Ok(MirVal::Unit),
+            ValKind::Scalar(rt) => {
+                let r = self.alloc_reg(rt);
+                self.emit_ptr_var(Opcode::VariantLoadField, r, sum_ptr, var_idx, fld_idx, line);
+                Ok(MirVal::Reg(r))
+            }
+            ValKind::I128 => {
+                let r = self.alloc_i128_pair();
+                self.emit_ptr_var(Opcode::VariantLoadField, r, sum_ptr, var_idx, fld_idx, line);
+                Ok(MirVal::I128(r))
+            }
+            ValKind::Agg(lid) => {
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(lid, line),
+                };
+                self.emit_ptr_var(Opcode::VariantLoadField, dp, sum_ptr, var_idx, fld_idx, line);
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid,
+                    is_mut: true,
+                })
+            }
+        }
+    }
+
+    // ==================== If / Else 表达式与语句 ====================
+
+    fn lower_if(
+        &mut self,
+        node: &IfNode,
+        expr_ty: Option<&Ty>,
+        dst_slot: Option<(u16, LayoutId)>,
+    ) -> Result<MirVal, String> {
+        let line = node.span.line as u32;
+        let result_val = self.alloc_merge_carrier(expr_ty, dst_slot, line)?;
+
+        let cond_v = self.lower_expr_val(&node.cond)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let cr = self.expect_reg(cond_v)?;
+        let else_patch = self.cur_pc();
+        self.emit_br(Opcode::BrIfFalse, 0, cr, 0, line);
+
+        // then 分支
+        let then_dst = match result_val {
+            MirVal::Ptr { reg, lid, .. } => Some((reg, lid)),
+            _ => None,
+        };
+        let tv = self.lower_block(&node.then_block, then_dst)?;
+        let then_term = self.terminated;
+        let mut end_patches = Vec::new();
+        if !then_term {
+            self.write_merge_carrier(result_val, tv, line)?;
+            let ep = self.cur_pc();
+            self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
+            end_patches.push(ep);
+        }
+
+        // else 分支
+        let else_pc = self.cur_pc();
+        self.patch_br(else_patch, else_pc);
+        self.terminated = false;
+        let else_term = match node.else_branch.as_deref() {
+            None => false,
+            Some(ElseBranch::Block(b)) => {
+                let ev = self.lower_block(b, then_dst)?;
+                if !self.terminated {
+                    self.write_merge_carrier(result_val, ev, line)?;
+                }
+                self.terminated
+            }
+            Some(ElseBranch::ElseIf(inner)) => {
+                let ev = self.lower_if(inner, expr_ty, then_dst)?;
+                if !self.terminated {
+                    self.write_merge_carrier(result_val, ev, line)?;
+                }
+                self.terminated
+            }
+        };
+
+        let end_pc = self.cur_pc();
+        for ep in end_patches {
+            self.patch_jmp(ep, end_pc);
+        }
+        self.terminated = then_term && else_term;
+        Ok(result_val)
+    }
+
+    fn alloc_merge_carrier(
+        &mut self,
+        expr_ty: Option<&Ty>,
+        dst_slot: Option<(u16, LayoutId)>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let Some(ty) = expr_ty else {
+            return Ok(MirVal::Unit);
+        };
+        if *ty == Ty::Never || *ty == Ty::Unit {
+            return Ok(MirVal::Unit);
+        }
+        match self.mb.val_kind_of(ty)? {
+            ValKind::Unit => Ok(MirVal::Unit),
+            ValKind::Scalar(rt) => Ok(MirVal::Reg(self.alloc_reg(rt))),
+            ValKind::I128 => Ok(MirVal::I128(self.alloc_i128_pair())),
+            ValKind::Agg(lid) => {
+                let dp = match dst_slot {
+                    Some((d, _)) => d,
+                    None => self.alloc_slot_ptr(lid, line),
+                };
+                Ok(MirVal::Ptr {
+                    reg: dp,
+                    lid,
+                    is_mut: true,
+                })
+            }
+        }
+    }
+
+    fn write_merge_carrier(
+        &mut self,
+        carrier: MirVal,
+        val: MirVal,
+        line: u32,
+    ) -> Result<(), String> {
+        match (carrier, val) {
+            (MirVal::Unit, _) => Ok(()),
+            (MirVal::Reg(dst), MirVal::Reg(src)) => {
+                if dst != src {
+                    self.emit_rrr(Opcode::Mov, 0, dst, src, 0, line);
+                }
+                Ok(())
+            }
+            (MirVal::I128(dst), MirVal::I128(src)) => {
+                if dst != src {
+                    self.emit_rrr(Opcode::MovI128, 0, dst, src, 0, line);
+                }
+                Ok(())
+            }
+            (MirVal::Ptr { reg: dp, lid, .. }, v) => self.copy_val_to_mem(dp, lid, v, line),
+            _ => Ok(()),
+        }
+    }
+
+    // ==================== Match 降级（支持 JumpTable、或模式 P1|P2、Option<Slice> 与 Hotfix 只读嵌套） ====================
+
+    fn lower_match(
+        &mut self,
+        match_id: usize,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        expr_ty: Option<&Ty>,
+        dst_slot: Option<(u16, LayoutId)>,
+    ) -> Result<MirVal, String> {
+        let line = scrutinee.span.line as u32;
+        let scrut_ty = self
+            .mb
+            .info
+            .expr_tys
+            .get(&scrutinee.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+        let is_readonly = self.mb.info.readonly_matches.contains(&match_id);
+
+        // 只读 match 原地借用（绝不把冷态/状态机拷入 Hotfix 栈槽！）
+        let scrut_val = if is_readonly && matches!(self.mb.val_kind_of(&scrut_ty)?, ValKind::Agg(_))
+        {
+            let (bp, lid, _) = self.lower_base_ptr(scrutinee, false)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            let cp = self.ensure_const_ptr(bp, lid, false, line);
+            MirVal::Ptr {
+                reg: cp,
+                lid,
+                is_mut: false,
+            }
+        } else {
+            let v = self.lower_expr_val(scrutinee)?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            v
+        };
+
+        let result_val = self.alloc_merge_carrier(expr_ty, dst_slot, line)?;
+        let res_dst = match result_val {
+            MirVal::Ptr { reg, lid, .. } => Some((reg, lid)),
+            _ => None,
+        };
+
+        let mut end_patches = Vec::new();
+        let mut all_arms_terminated = true;
+
+        // 对 >= 3 变体的纯顶层变体和类型 match 使用 JumpTable O(1) 快速分发！
+        let can_use_jt = self.try_lower_match_jump_table(
+            match_id,
+            &scrut_ty,
+            scrut_val,
+            arms,
+            result_val,
+            res_dst,
+            line,
+            &mut end_patches,
+            &mut all_arms_terminated,
+        )?;
+        if !can_use_jt {
+            for arm in arms {
+                let arm_line = arm.span.line as u32;
+                // 为本臂预分配绑定变量（确保 `P1 | P2` 或模式共享同一套寄存器/槽且 P5 必初始化！）
+                let mut bind_tys: Vec<(String, Ty)> = Vec::new();
+                if let Some(first_pat) = arm.patterns.first() {
+                    self.collect_pattern_bindings(first_pat, &scrut_ty, &mut bind_tys);
+                }
+                let arm_binds = self.alloc_arm_bindings(&bind_tys, line)?;
+
+                let mut body_entry_patches = Vec::new();
+                for pat in &arm.patterns {
+                    let mut fail_patches = Vec::new();
+                    self.emit_pattern_match(
+                        pat,
+                        &scrut_ty,
+                        scrut_val,
+                        &arm_binds,
+                        &mut fail_patches,
+                        arm_line,
+                    )?;
+                    let ok_p = self.cur_pc();
+                    self.emit_ri(Opcode::Jmp, 0, 0, 0, arm_line);
+                    body_entry_patches.push(ok_p);
+                    let next_pat_pc = self.cur_pc();
+                    for fp in fail_patches {
+                        self.patch_fail(fp, next_pat_pc);
+                    }
+                }
+                // 本臂全模式均失配 -> 跳至下一臂
+                let next_arm_patch = self.cur_pc();
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, arm_line);
+
+                let body_pc = self.cur_pc();
+                for bp in body_entry_patches {
+                    self.patch_jmp(bp, body_pc);
+                }
+                self.terminated = false;
+                self.push_scope();
+                for (name, lv) in &arm_binds {
+                    self.define_var(name, lv.clone());
+                }
+                let av = self.lower_expr_into(&arm.body, res_dst)?;
+                self.pop_scope();
+                if !self.terminated {
+                    all_arms_terminated = false;
+                    self.write_merge_carrier(result_val, av, arm_line)?;
+                    let ep = self.cur_pc();
+                    self.emit_ri(Opcode::Jmp, 0, 0, 0, arm_line);
+                    end_patches.push(ep);
+                }
+                let after_arm_pc = self.cur_pc();
+                self.patch_jmp(next_arm_patch, after_arm_pc);
+                self.terminated = false;
+            }
+
+            // 穷尽兜底陷阱（精化类型未覆盖值报 RefinementViolation，其余报 Unreachable）
+            let fallback_trap = if self.mb.info.refined_match_needs_fallback.contains(&match_id) {
+                TrapKind::RefinementViolation
+            } else {
+                TrapKind::Unreachable
+            };
+            self.emit_ri(Opcode::Trap, 0, 0, fallback_trap as u32, line);
+        }
+
+        let end_pc = self.cur_pc();
+        for ep in end_patches {
+            self.patch_jmp(ep, end_pc);
+        }
+        self.terminated = all_arms_terminated;
+        Ok(result_val)
+    }
+
+    /// 当 match 作用于变体数 >= 3 的和类型且每条模式要么是明确变体要么是通配/绑定时，
+    /// 用 `ReadTag` + `JumpTable` 生成 O(1) 分发表，每个变体仅检测命中该变体的候选臂。
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_match_jump_table(
+        &mut self,
+        match_id: usize,
+        scrut_ty: &Ty,
+        scrut_val: MirVal,
+        arms: &[MatchArm],
+        result_val: MirVal,
+        res_dst: Option<(u16, LayoutId)>,
+        line: u32,
+        end_patches: &mut Vec<usize>,
+        all_arms_terminated: &mut bool,
+    ) -> Result<bool, String> {
+        let MirVal::Ptr {
+            reg: sum_ptr,
+            lid: sum_lid,
+            ..
+        } = scrut_val
+        else {
+            return Ok(false);
+        };
+        let Some(vcount) = self.mb.lb.layouts[sum_lid as usize].sum_variant_count() else {
+            return Ok(false);
+        };
+        if vcount < 3 {
+            return Ok(false);
+        }
+        // 为每个变体收集候选 `(arm_idx, pat_idx)`
+        let mut per_var: Vec<Vec<(usize, usize)>> = vec![Vec::new(); vcount];
+        for (ai, arm) in arms.iter().enumerate() {
+            for (pi, pat) in arm.patterns.iter().enumerate() {
+                match &pat.kind {
+                    PatternKind::Wildcard | PatternKind::Binding(_) => {
+                        for bucket in &mut per_var {
+                            bucket.push((ai, pi));
+                        }
+                    }
+                    PatternKind::VariantUnit { path }
+                    | PatternKind::VariantTuple { path, .. }
+                    | PatternKind::VariantStruct { path, .. } => {
+                        let vname = path.last().map_or("", String::as_str);
+                        let Some(vidx) = self.lookup_sum_variant_idx(sum_lid, vname) else {
+                            return Ok(false);
+                        };
+                        per_var[vidx].push((ai, pi));
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+
+        // 为每条臂预分配绑定并记录入口补丁，保证每条臂体只生成一份代码（防代码膨胀）
+        let mut arm_binds_list = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let mut btys = Vec::new();
+            if let Some(p0) = arm.patterns.first() {
+                self.collect_pattern_bindings(p0, scrut_ty, &mut btys);
+            }
+            arm_binds_list.push(self.alloc_arm_bindings(&btys, arm.span.line as u32)?);
+        }
+        let mut arm_entry_patches: Vec<Vec<usize>> = vec![Vec::new(); arms.len()];
+
+        let tag_r = self.alloc_reg(RegTy::U64);
+        self.emit_rrr(Opcode::ReadTag, 0, tag_r, sum_ptr, 0, line);
+        let jt_idx = self.mb.jump_tables.len() as u32;
+        self.mb.jump_tables.push(vec![0u32; vcount]);
+        self.emit_ri(Opcode::JumpTable, 0, tag_r, jt_idx, line);
+
+        let fallback_trap = if self.mb.info.refined_match_needs_fallback.contains(&match_id) {
+            TrapKind::RefinementViolation
+        } else {
+            TrapKind::Unreachable
+        };
+
+        for (vidx, candidates) in per_var.iter().enumerate() {
+            let vpc = self.cur_pc() as u32;
+            self.mb.jump_tables[jt_idx as usize][vidx] = vpc;
+            for &(ai, pi) in candidates {
+                let pat = &arms[ai].patterns[pi];
+                let pline = pat.span.line as u32;
+                let mut fail_patches = Vec::new();
+                self.emit_pattern_match_known_tag(
+                    pat,
+                    scrut_ty,
+                    scrut_val,
+                    Some(vidx as u16),
+                    &arm_binds_list[ai],
+                    &mut fail_patches,
+                    pline,
+                )?;
+                let jmp = self.cur_pc();
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, pline);
+                arm_entry_patches[ai].push(jmp);
+                let next_pc = self.cur_pc();
+                for fp in fail_patches {
+                    self.patch_fail(fp, next_pc);
+                }
+            }
+            self.emit_ri(Opcode::Trap, 0, 0, fallback_trap as u32, line);
+        }
+
+        for (ai, arm) in arms.iter().enumerate() {
+            if arm_entry_patches[ai].is_empty() {
+                continue;
+            }
+            let body_pc = self.cur_pc();
+            for jp in &arm_entry_patches[ai] {
+                self.patch_jmp(*jp, body_pc);
+            }
+            self.terminated = false;
+            self.push_scope();
+            for (name, lv) in &arm_binds_list[ai] {
+                self.define_var(name, lv.clone());
+            }
+            let av = self.lower_expr_into(&arm.body, res_dst)?;
+            self.pop_scope();
+            if !self.terminated {
+                *all_arms_terminated = false;
+                self.write_merge_carrier(result_val, av, arm.span.line as u32)?;
+                let ep = self.cur_pc();
+                self.emit_ri(Opcode::Jmp, 0, 0, 0, arm.span.line as u32);
+                end_patches.push(ep);
+            }
+        }
+        Ok(true)
+    }
+
+    fn alloc_arm_bindings(
+        &mut self,
+        bind_tys: &[(String, Ty)],
+        _line: u32,
+    ) -> Result<Vec<(String, LocalVar)>, String> {
+        let mut out = Vec::with_capacity(bind_tys.len());
+        for (name, ty) in bind_tys {
+            let lv = match self.mb.val_kind_of(ty)? {
+                ValKind::Unit => LocalVar::Unit,
+                ValKind::Scalar(rt) => LocalVar::Reg(self.alloc_reg(rt)),
+                ValKind::I128 => LocalVar::I128(self.alloc_i128_pair()),
+                ValKind::Agg(lid) => {
+                    let has_state = self.mb.lb.layouts[lid as usize].contains_state_or_sm();
+                    if self.module_kind == ModuleKind::Hotfix && has_state {
+                        LocalVar::ConstPtr {
+                            reg: self.alloc_reg(RegTy::ConstPtr(lid)),
+                            lid,
+                        }
+                    } else {
+                        LocalVar::Slot {
+                            slot_idx: self.alloc_frame_slot(lid),
+                            lid,
+                        }
+                    }
+                }
+            };
+            out.push((name.clone(), lv));
+        }
+        Ok(out)
+    }
+
+    fn collect_pattern_bindings(&self, pat: &Pattern, base_ty: &Ty, out: &mut Vec<(String, Ty)>) {
+        let base = base_ty.strip_refinement();
+        match &pat.kind {
+            PatternKind::Wildcard
+            | PatternKind::Bool(_)
+            | PatternKind::Scalar(_)
+            | PatternKind::ScalarRange { .. }
+            | PatternKind::VariantUnit { .. } => {}
+            PatternKind::Binding(n) => {
+                if !out.iter().any(|(x, _)| x == n) {
+                    out.push((n.clone(), base));
+                }
+            }
+            PatternKind::VariantTuple { path, pats } => {
+                let vname = path.last().map_or("", String::as_str);
+                let sub_tys = self.variant_tuple_field_tys(&base, vname);
+                for (p, st) in pats.iter().zip(sub_tys.iter()) {
+                    self.collect_pattern_bindings(p, st, out);
+                }
+            }
+            PatternKind::VariantStruct { path, fields, .. } => {
+                let vname = path.last().map_or("", String::as_str);
+                let fmap = self.named_fields_ty_map(&base, vname);
+                for (fnm, fp, _) in fields {
+                    if let Some(fty) = fmap.get(fnm) {
+                        self.collect_pattern_bindings(fp, fty, out);
+                    }
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                let fmap = self.named_fields_ty_map(&base, "");
+                for (fnm, fp, _) in fields {
+                    if let Some(fty) = fmap.get(fnm) {
+                        self.collect_pattern_bindings(fp, fty, out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn variant_tuple_field_tys(&self, base: &Ty, vname: &str) -> Vec<Ty> {
+        match base {
+            Ty::Option(inner) if vname == "Some" => vec![inner.strip_refinement()],
+            Ty::Result(ok, _) if vname == "Ok" => vec![ok.strip_refinement()],
+            Ty::Result(_, err) if vname == "Err" => vec![err.strip_refinement()],
+            Ty::Enum(ek) => self
+                .mb
+                .info
+                .enums
+                .get(ek)
+                .and_then(|ed| ed.variants.iter().find(|v| v.name == vname))
+                .and_then(|v| match &v.kind {
+                    EnumVariantDefKind::Tuple(ts) => {
+                        Some(ts.iter().map(Ty::strip_refinement).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn named_fields_ty_map(&self, base: &Ty, vname: &str) -> HashMap<String, Ty> {
+        match base {
+            Ty::Struct(k) => self
+                .mb
+                .info
+                .structs
+                .get(k)
+                .map(|sd| {
+                    sd.fields
+                        .iter()
+                        .map(|(n, t)| (n.clone(), t.strip_refinement()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Ty::StateBlock(k) => self
+                .mb
+                .info
+                .state_blocks
+                .get(k)
+                .map(|sb| {
+                    sb.fields
+                        .iter()
+                        .map(|(n, t)| (n.clone(), t.strip_refinement()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Ty::Enum(k) => self
+                .mb
+                .info
+                .enums
+                .get(k)
+                .and_then(|ed| ed.variants.iter().find(|v| v.name == vname))
+                .and_then(|v| match &v.kind {
+                    EnumVariantDefKind::Struct(fs) => Some(
+                        fs.iter()
+                            .map(|(n, t)| (n.clone(), t.strip_refinement()))
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            Ty::StateMachine(k) => self
+                .mb
+                .info
+                .state_machines
+                .get(k)
+                .and_then(|sm| sm.states.iter().find(|(n, _, _)| n == vname))
+                .map(|(_, fs, _)| {
+                    fs.iter()
+                        .map(|(n, t)| (n.clone(), t.strip_refinement()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Ty::StateMachineEvent(k) => self
+                .mb
+                .info
+                .state_machines
+                .get(k)
+                .and_then(|sm| sm.events.iter().find(|(n, _)| n == vname))
+                .map(|(_, fs)| {
+                    fs.iter()
+                        .map(|(n, t)| (n.clone(), t.strip_refinement()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Ty::StateMachineError(_) => {
+                let mut m = HashMap::new();
+                m.insert("state".to_string(), Ty::Str);
+                if vname != "TerminalState" {
+                    m.insert("event".to_string(), Ty::Str);
+                }
+                m
+            }
+            _ => HashMap::new(),
+        }
+    }
+
+    fn lookup_sum_variant_idx(&self, sum_lid: LayoutId, vname: &str) -> Option<usize> {
+        match &self.mb.lb.layouts[sum_lid as usize].kind {
+            LayoutKind::Option { .. } => match vname {
+                "None" => Some(0),
+                "Some" => Some(1),
+                _ => None,
+            },
+            LayoutKind::Result { .. } => match vname {
+                "Ok" => Some(0),
+                "Err" => Some(1),
+                _ => None,
+            },
+            LayoutKind::Enum { variants, .. }
+            | LayoutKind::StateMachine { variants, .. }
+            | LayoutKind::StateMachineEvent { variants, .. } => {
+                variants.iter().position(|v| v.name == vname)
+            }
+            LayoutKind::StateMachineError { .. } => match vname {
+                "Denied" => Some(0),
+                "TerminalState" => Some(1),
+                "NoMatchingGuard" => Some(2),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_pattern_scalar_i128(&self, sb: &ScalarBound, base_ty: &Ty) -> (IntWidth, i128) {
+        match base_ty.strip_refinement() {
+            Ty::Int { width, .. } => {
+                if let ScalarBoundKind::Int { raw, .. } = sb.kind {
+                    (width, fold_signed_u128(sb.neg, raw).unwrap_or(0))
+                } else {
+                    (width, 0)
+                }
+            }
+            Ty::Bps { .. } => {
+                if let ScalarBoundKind::Int { raw, .. } = sb.kind {
+                    (IntWidth::I64, fold_signed_u128(sb.neg, raw).unwrap_or(0))
+                } else {
+                    (IntWidth::I64, 0)
+                }
+            }
+            Ty::Fixed { name, .. } => {
+                let scale = self.mb.info.units.get(&name).map_or(8, |u| u.scale);
+                let raw_i64 = match &sb.kind {
+                    ScalarBoundKind::Int { raw, suffix } => {
+                        if suffix.is_none() && *raw == 0 {
+                            0
+                        } else {
+                            parse_fixed_scaled_i64(sb.neg, &raw.to_string(), "", scale).unwrap_or(0)
+                        }
+                    }
+                    ScalarBoundKind::Dec {
+                        int_part,
+                        frac_part,
+                        ..
+                    } => parse_fixed_scaled_i64(sb.neg, int_part, frac_part, scale).unwrap_or(0),
+                };
+                (IntWidth::I64, raw_i64 as i128)
+            }
+            _ => (IntWidth::I64, 0),
+        }
+    }
+
+    fn patch_fail(&mut self, fail_pc: usize, target_pc: usize) {
+        let op = Opcode::from_u8(dec_op_raw(self.code[fail_pc])).unwrap();
+        if op == Opcode::Jmp {
+            self.patch_jmp(fail_pc, target_pc);
+        } else {
+            self.patch_br(fail_pc, target_pc);
+        }
+    }
+
+    fn emit_pattern_match(
+        &mut self,
+        pat: &Pattern,
+        base_ty: &Ty,
+        val: MirVal,
+        arm_binds: &[(String, LocalVar)],
+        fail_patches: &mut Vec<usize>,
+        line: u32,
+    ) -> Result<(), String> {
+        self.emit_pattern_match_known_tag(pat, base_ty, val, None, arm_binds, fail_patches, line)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pattern_match_known_tag(
+        &mut self,
+        pat: &Pattern,
+        base_ty: &Ty,
+        val: MirVal,
+        known_tag: Option<u16>,
+        arm_binds: &[(String, LocalVar)],
+        fail_patches: &mut Vec<usize>,
+        line: u32,
+    ) -> Result<(), String> {
+        let base = base_ty.strip_refinement();
+        match &pat.kind {
+            PatternKind::Wildcard => Ok(()),
+            PatternKind::Binding(name) => {
+                if let Some((_, lv)) = arm_binds.iter().find(|(n, _)| n == name) {
+                    self.write_val_to_local_var(lv, val, line)?;
+                }
+                Ok(())
+            }
+            PatternKind::Bool(expected) => {
+                let r = self.expect_reg(val)?;
+                let p = self.cur_pc();
+                if *expected {
+                    self.emit_br(Opcode::BrIfFalse, 0, r, 0, line);
+                } else {
+                    self.emit_br(Opcode::BrIfTrue, 0, r, 0, line);
+                }
+                fail_patches.push(p);
+                Ok(())
+            }
+            PatternKind::Scalar(sb) => {
+                let (w, cval) = self.eval_pattern_scalar_i128(sb, &base);
+                let cv = self.emit_int_const(w, cval, line);
+                let ne = self.emit_int_cmp(w, CmpCond::Ne, val, cv, line)?;
+                let p = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, ne, 0, line);
+                fail_patches.push(p);
+                Ok(())
+            }
+            PatternKind::ScalarRange { start, end } => {
+                let (w, lo) = self.eval_pattern_scalar_i128(start, &base);
+                let (_, hi) = self.eval_pattern_scalar_i128(end, &base);
+                let lov = self.emit_int_const(w, lo, line);
+                let hiv = self.emit_int_const(w, hi, line);
+                let lt = self.emit_int_cmp(w, CmpCond::Lt, val, lov, line)?;
+                let p1 = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, lt, 0, line);
+                fail_patches.push(p1);
+                let gt = self.emit_int_cmp(w, CmpCond::Gt, val, hiv, line)?;
+                let p2 = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, gt, 0, line);
+                fail_patches.push(p2);
+                Ok(())
+            }
+            PatternKind::VariantUnit { path } => {
+                let vname = path.last().map_or("", String::as_str);
+                // 特判 `Option<Slice<T>>::None`
+                if let Ty::Option(ref inner) = base {
+                    if matches!(inner.as_ref().strip_refinement(), Ty::Slice(_)) {
+                        let r = self.expect_reg(val)?;
+                        let is_s = self.alloc_reg(RegTy::Bool);
+                        self.emit_rrr(Opcode::OptSliceIsSome, 0, is_s, r, 0, line);
+                        let p = self.cur_pc();
+                        self.emit_br(Opcode::BrIfTrue, 0, is_s, 0, line);
+                        fail_patches.push(p);
+                        return Ok(());
+                    }
+                }
+                let (ptr, lid, _) = self.expect_ptr(val)?;
+                let vidx = self
+                    .lookup_sum_variant_idx(lid, vname)
+                    .ok_or_else(|| format!("和类型 L{lid} 缺少单元变体 '{vname}'"))? as u16;
+                if known_tag != Some(vidx) {
+                    let tag = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::ReadTag, 0, tag, ptr, 0, line);
+                    let exp = self.alloc_reg(RegTy::U64);
+                    self.emit_ri(Opcode::ConstU32Zero, 0, exp, vidx as u32, line);
+                    let p = self.cur_pc();
+                    self.emit_br(Opcode::JmpIfNeU64, 0, tag, exp, line);
+                    fail_patches.push(p);
+                }
+                Ok(())
+            }
+            PatternKind::VariantTuple { path, pats } => {
+                let vname = path.last().map_or("", String::as_str);
+                // 特判 `Option<Slice<T>>::Some(p)`
+                if let Ty::Option(ref inner) = base {
+                    if matches!(inner.as_ref().strip_refinement(), Ty::Slice(_)) {
+                        let r = self.expect_reg(val)?;
+                        let is_s = self.alloc_reg(RegTy::Bool);
+                        self.emit_rrr(Opcode::OptSliceIsSome, 0, is_s, r, 0, line);
+                        let p = self.cur_pc();
+                        self.emit_br(Opcode::BrIfFalse, 0, is_s, 0, line);
+                        fail_patches.push(p);
+                        let ValKind::Scalar(srt) = self.mb.val_kind_of(inner)? else {
+                            return Err("Option<Slice> 内部非 Slice".to_string());
+                        };
+                        let unwrapped = self.alloc_reg(srt);
+                        self.emit_rrr(Opcode::OptSliceUnwrap, 0, unwrapped, r, 0, line);
+                        if let Some(sub_p) = pats.first() {
+                            self.emit_pattern_match(
+                                sub_p,
+                                inner,
+                                MirVal::Reg(unwrapped),
+                                arm_binds,
+                                fail_patches,
+                                line,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                }
+                let (ptr, lid, _) = self.expect_ptr(val)?;
+                let vidx = self
+                    .lookup_sum_variant_idx(lid, vname)
+                    .ok_or_else(|| format!("和类型 L{lid} 缺少元组变体 '{vname}'"))? as u16;
+                if known_tag != Some(vidx) {
+                    let tag = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::ReadTag, 0, tag, ptr, 0, line);
+                    let exp = self.alloc_reg(RegTy::U64);
+                    self.emit_ri(Opcode::ConstU32Zero, 0, exp, vidx as u32, line);
+                    let p = self.cur_pc();
+                    self.emit_br(Opcode::JmpIfNeU64, 0, tag, exp, line);
+                    fail_patches.push(p);
+                }
+                let sub_tys = self.variant_tuple_field_tys(&base, vname);
+                for (fi, (sub_p, st)) in pats.iter().zip(sub_tys.iter()).enumerate() {
+                    if matches!(sub_p.kind, PatternKind::Wildcard) {
+                        continue;
+                    }
+                    let fv = self.extract_variant_field_for_match(ptr, vidx, fi as u16, st, line)?;
+                    self.emit_pattern_match(sub_p, st, fv, arm_binds, fail_patches, line)?;
+                }
+                Ok(())
+            }
+            PatternKind::VariantStruct { path, fields, .. } => {
+                let vname = path.last().map_or("", String::as_str);
+                let (ptr, lid, _) = self.expect_ptr(val)?;
+                // 可能是限定路径的积类型 Struct / StateBlock 模式
+                if self.mb.lb.layouts[lid as usize].is_product() {
+                    return self.emit_product_pattern_fields(
+                        ptr,
+                        lid,
+                        &base,
+                        fields,
+                        arm_binds,
+                        fail_patches,
+                        line,
+                    );
+                }
+                let vidx = self
+                    .lookup_sum_variant_idx(lid, vname)
+                    .ok_or_else(|| format!("和类型 L{lid} 缺少结构体变体 '{vname}'"))? as u16;
+                if known_tag != Some(vidx) {
+                    let tag = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::ReadTag, 0, tag, ptr, 0, line);
+                    let exp = self.alloc_reg(RegTy::U64);
+                    self.emit_ri(Opcode::ConstU32Zero, 0, exp, vidx as u32, line);
+                    let p = self.cur_pc();
+                    self.emit_br(Opcode::JmpIfNeU64, 0, tag, exp, line);
+                    fail_patches.push(p);
+                }
+                let fmap = self.named_fields_ty_map(&base, vname);
+                let field_names: Vec<String> = match &self.mb.lb.layouts[lid as usize].kind {
+                    LayoutKind::Enum { variants, .. }
+                    | LayoutKind::StateMachine { variants, .. }
+                    | LayoutKind::StateMachineEvent { variants, .. } => variants[vidx as usize]
+                        .fields
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect(),
+                    LayoutKind::StateMachineError { .. } => {
+                        if vidx == 1 {
+                            vec!["state".to_string()]
+                        } else {
+                            vec!["state".to_string(), "event".to_string()]
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                for (fnm, fp, _) in fields {
+                    if matches!(fp.kind, PatternKind::Wildcard) {
+                        continue;
+                    }
+                    let Some(fi) = field_names.iter().position(|x| x == fnm) else {
+                        continue;
+                    };
+                    let fty = fmap.get(fnm).cloned().unwrap_or(Ty::Unit);
+                    let fv = self.extract_variant_field_for_match(ptr, vidx, fi as u16, &fty, line)?;
+                    self.emit_pattern_match(fp, &fty, fv, arm_binds, fail_patches, line)?;
+                }
+                Ok(())
+            }
+            PatternKind::Struct { fields, .. } => {
+                let (ptr, lid, _) = self.expect_ptr(val)?;
+                self.emit_product_pattern_fields(
+                    ptr,
+                    lid,
+                    &base,
+                    fields,
+                    arm_binds,
+                    fail_patches,
+                    line,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_product_pattern_fields(
+        &mut self,
+        ptr: u16,
+        lid: LayoutId,
+        base: &Ty,
+        fields: &[(String, Pattern, crate::diag::Span)],
+        arm_binds: &[(String, LocalVar)],
+        fail_patches: &mut Vec<usize>,
+        line: u32,
+    ) -> Result<(), String> {
+        let fmap = self.named_fields_ty_map(base, "");
+        let pfields = self.mb.lb.layouts[lid as usize]
+            .product_fields()
+            .ok_or_else(|| format!("L{lid} 非积类型"))?
+            .to_vec();
+        for (fnm, fp, _) in fields {
+            if matches!(fp.kind, PatternKind::Wildcard) {
+                continue;
+            }
+            let Some(fd) = pfields.iter().find(|f| f.name == *fnm) else {
+                continue;
+            };
+            let fty = fmap.get(fnm).cloned().unwrap_or(Ty::Unit);
+            let fv = self.load_product_field(ptr, fd.offset, fd.layout_id, None, line)?;
+            self.emit_pattern_match(fp, &fty, fv, arm_binds, fail_patches, line)?;
+        }
+        Ok(())
+    }
+
+    fn extract_variant_field_for_match(
+        &mut self,
+        sum_ptr: u16,
+        var_idx: u16,
+        fld_idx: u16,
+        fty: &Ty,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        match self.mb.val_kind_of(fty)? {
+            ValKind::Unit => Ok(MirVal::Unit),
+            ValKind::Scalar(rt) => {
+                let r = self.alloc_reg(rt);
+                self.emit_ptr_var(Opcode::VariantLoadField, r, sum_ptr, var_idx, fld_idx, line);
+                Ok(MirVal::Reg(r))
+            }
+            ValKind::I128 => {
+                let r = self.alloc_i128_pair();
+                self.emit_ptr_var(Opcode::VariantLoadField, r, sum_ptr, var_idx, fld_idx, line);
+                Ok(MirVal::I128(r))
+            }
+            ValKind::Agg(fld_lid) => {
+                let has_state = self.mb.lb.layouts[fld_lid as usize].contains_state_or_sm();
+                if self.module_kind == ModuleKind::Hotfix && has_state {
+                    let sum_lid = self.reg_types[sum_ptr as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| "和类型基址非指针".to_string())?;
+                    let csum = self.ensure_const_ptr(sum_ptr, sum_lid, false, line);
+                    let dst = self.alloc_reg(RegTy::ConstPtr(fld_lid));
+                    self.emit_ptr_var(Opcode::VariantLoadField, dst, csum, var_idx, fld_idx, line);
+                    Ok(MirVal::Ptr {
+                        reg: dst,
+                        lid: fld_lid,
+                        is_mut: false,
+                    })
+                } else {
+                    let dp = self.alloc_slot_ptr(fld_lid, line);
+                    self.emit_ptr_var(Opcode::VariantLoadField, dp, sum_ptr, var_idx, fld_idx, line);
+                    Ok(MirVal::Ptr {
+                        reg: dp,
+                        lid: fld_lid,
+                        is_mut: true,
+                    })
+                }
+            }
+        }
+    }
+
+    fn write_val_to_local_var(
+        &mut self,
+        lv: &LocalVar,
+        val: MirVal,
+        line: u32,
+    ) -> Result<(), String> {
+        match lv {
+            LocalVar::Unit => Ok(()),
+            LocalVar::Reg(dst) => {
+                let sr = self.expect_reg(val)?;
+                if *dst != sr {
+                    self.emit_rrr(Opcode::Mov, 0, *dst, sr, 0, line);
+                }
+                Ok(())
+            }
+            LocalVar::I128(dst) => {
+                let sr = self.expect_i128(val)?;
+                if *dst != sr {
+                    self.emit_rrr(Opcode::MovI128, 0, *dst, sr, 0, line);
+                }
+                Ok(())
+            }
+            LocalVar::Slot { slot_idx, lid } => {
+                let dp = self.alloc_reg(RegTy::MutPtr(*lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, dp, *slot_idx, line);
+                self.copy_val_to_mem(dp, *lid, val, line)
+            }
+            LocalVar::ConstPtr { reg: dst, .. } => {
+                let (sr, _, _) = self.expect_ptr(val)?;
+                self.emit_rrr(Opcode::AsConstPtr, 0, *dst, sr, 0, line);
+                Ok(())
+            }
+        }
+    }
+
+    // ==================== 局部窥孔融合与函数收尾 ====================
+
+    fn finish(mut self) -> JbcFunc {
+        // 执行窥孔优化：将相邻 `CmpI64`/`CmpU64` + 单消费 `BrIfTrue`/`BrIfFalse` 融合为 `JmpIf*I64`/`JmpIf*U64`
+        self.peephole_fuse_cmp_br();
+        JbcFunc {
+            name: self.name,
+            file: self.file,
+            module_kind: self.module_kind,
+            fn_flags: self.fn_flags,
+            param_reg_slots: self.param_reg_slots,
+            has_sret: self.has_sret,
+            ret_reg_ty: self.ret_reg_ty,
+            sret_layout_id: self.sret_layout_id,
+            frame_mem_bytes: self.frame_mem_bytes,
+            frame_slots: self.frame_slots,
+            reg_types: self.reg_types,
+            required_effects: self.required_effects,
+            reads_states: self.reads_states,
+            code: self.code,
+            line_table: self.line_table,
+        }
+    }
+
+    fn peephole_fuse_cmp_br(&mut self) {
+        let n = self.code.len();
+        if n < 2 {
+            return;
+        }
+        // 1. 标记所有跳转目标（含本函数引用的 JumpTable 目标），保护块首指令不被吞并
+        let mut is_target = vec![false; n];
+        let mut jt_ids: Vec<usize> = Vec::new();
+        for (pc, &ins) in self.code.iter().enumerate() {
+            let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+                continue;
+            };
+            match op {
+                Opcode::Jmp => {
+                    let (_, _, imm) = dec_ri(ins);
+                    let t = (pc as i64 + 1 + (imm as i32) as i64) as usize;
+                    if t < n {
+                        is_target[t] = true;
+                    }
+                }
+                Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::LoopIncLtI64
+                | Opcode::LoopIncLtU64 => {
+                    let (rel, _, _) = dec_br(ins);
+                    let t = (pc as i64 + 1 + rel as i64) as usize;
+                    if t < n {
+                        is_target[t] = true;
+                    }
+                }
+                Opcode::JumpTable => {
+                    let (_, _, jti) = dec_ri(ins);
+                    jt_ids.push(jti as usize);
+                    if let Some(jt) = self.mb.jump_tables.get(jti as usize) {
+                        for &t in jt {
+                            if (t as usize) < n {
+                                is_target[t as usize] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. 统计每个 Bool 寄存器被读取次数（仅融合单消费临时比较结果，保 100% 语义等价）
+        let mut read_cnt = vec![0u32; self.reg_types.len()];
+        for &ins in &self.code {
+            let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+                continue;
+            };
+            match op {
+                Opcode::BrIfTrue | Opcode::BrIfFalse => {
+                    let (_, a, _) = dec_br(ins);
+                    read_cnt[a as usize] += 1;
+                }
+                Opcode::Mov | Opcode::NotBool | Opcode::Ret => {
+                    let (_, _, a, _) = dec_rrr(ins);
+                    if (a as usize) < read_cnt.len() {
+                        read_cnt[a as usize] += 1;
+                    }
+                }
+                Opcode::CmpBool => {
+                    let (_, _, a, b) = dec_rrr(ins);
+                    read_cnt[a as usize] += 1;
+                    read_cnt[b as usize] += 1;
+                }
+                Opcode::AssertTrue => {
+                    let (_, dst, _) = dec_ri(ins);
+                    read_cnt[dst as usize] += 1;
+                }
+                Opcode::StoreVal => {
+                    let (_, _, a, _) = dec_rrr(ins);
+                    if (a as usize) < read_cnt.len() {
+                        read_cnt[a as usize] += 1;
+                    }
+                }
+                Opcode::StoreBoolOff => {
+                    let (v, _, _) = dec_ptr_off(ins);
+                    read_cnt[v as usize] += 1;
+                }
+                Opcode::VariantStoreField => {
+                    let (s, _, _, _) = dec_ptr_var(ins);
+                    read_cnt[s as usize] += 1;
+                }
+                Opcode::Call | Opcode::EffectCall => {
+                    // 保守：任意实参窗口里的 Bool 标记为多消费
+                    let (_, arg_base, _) = dec_call(ins);
+                    for r in (arg_base as usize)..read_cnt.len().min(arg_base as usize + 32) {
+                        read_cnt[r] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. 扫描并融合 `Cmp{I64,U64} + BrIf{True,False}`
+        let mut new_code: Vec<u64> = Vec::with_capacity(n);
+        let mut old_to_new: Vec<usize> = vec![0; n + 1];
+        let mut fused_any = false;
+        let mut i = 0usize;
+        while i < n {
+            old_to_new[i] = new_code.len();
+            if i + 1 < n && !is_target[i + 1] {
+                let op1 = Opcode::from_u8(dec_op_raw(self.code[i]));
+                let op2 = Opcode::from_u8(dec_op_raw(self.code[i + 1]));
+                if matches!(op1, Some(Opcode::CmpI64 | Opcode::CmpU64))
+                    && matches!(op2, Some(Opcode::BrIfTrue | Opcode::BrIfFalse))
+                {
+                    let (cond_raw, cmp_dst, a, b) = dec_rrr(self.code[i]);
+                    let (rel, br_cond, _) = dec_br(self.code[i + 1]);
+                    if cmp_dst == br_cond && read_cnt[cmp_dst as usize] == 1 {
+                        if let Some(cond) = CmpCond::from_u8(cond_raw) {
+                            let effective = if op2 == Some(Opcode::BrIfTrue) {
+                                cond
+                            } else {
+                                invert_cmp_cond(cond)
+                            };
+                            let fused_op =
+                                fused_jmp_if_opcode(op1 == Some(Opcode::CmpI64), effective);
+                            // 暂存原始绝对目标在 rel24 中，下一阶段统一重映射
+                            let orig_target = (i as i64 + 2 + rel as i64) as i32;
+                            new_code.push(enc_br(fused_op, orig_target, a, b));
+                            old_to_new[i + 1] = new_code.len() - 1;
+                            fused_any = true;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 未融合指令若是相对跳转，先把原绝对目标临时记下
+            let ins = self.code[i];
+            let op = Opcode::from_u8(dec_op_raw(ins));
+            match op {
+                Some(Opcode::Jmp) => {
+                    let (_, _, imm) = dec_ri(ins);
+                    let orig_target = (i as i64 + 1 + (imm as i32) as i64) as u32;
+                    new_code.push(enc_ri(Opcode::Jmp, 0, 0, orig_target));
+                }
+                Some(
+                    o @ (Opcode::BrIfTrue
+                    | Opcode::BrIfFalse
+                    | Opcode::JmpIfEqI64
+                    | Opcode::JmpIfNeI64
+                    | Opcode::JmpIfLtI64
+                    | Opcode::JmpIfLeI64
+                    | Opcode::JmpIfGtI64
+                    | Opcode::JmpIfGeI64
+                    | Opcode::JmpIfEqU64
+                    | Opcode::JmpIfNeU64
+                    | Opcode::JmpIfLtU64
+                    | Opcode::JmpIfLeU64
+                    | Opcode::JmpIfGtU64
+                    | Opcode::JmpIfGeU64
+                    | Opcode::LoopIncLtI64
+                    | Opcode::LoopIncLtU64),
+                ) => {
+                    let (rel, a, b) = dec_br(ins);
+                    let orig_target = (i as i64 + 1 + rel as i64) as i32;
+                    new_code.push(enc_br(o, orig_target, a, b));
+                }
+                _ => new_code.push(ins),
+            }
+            i += 1;
+        }
+        old_to_new[n] = new_code.len();
+        if !fused_any {
+            return;
+        }
+
+        // 4. 将所有临时绝对目标重映射为新相对偏移
+        for (new_pc, ins) in new_code.iter_mut().enumerate() {
+            let Some(op) = Opcode::from_u8(dec_op_raw(*ins)) else {
+                continue;
+            };
+            match op {
+                Opcode::Jmp => {
+                    let (_, _, old_tgt) = dec_ri(*ins);
+                    let new_tgt = old_to_new[old_tgt as usize];
+                    let rel = (new_tgt as i64 - (new_pc as i64 + 1)) as i32;
+                    *ins = enc_ri(Opcode::Jmp, 0, 0, rel as u32);
+                }
+                Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::LoopIncLtI64
+                | Opcode::LoopIncLtU64 => {
+                    let (old_tgt, a, b) = dec_br(*ins);
+                    let new_tgt = old_to_new[old_tgt as usize];
+                    let rel = (new_tgt as i64 - (new_pc as i64 + 1)) as i32;
+                    *ins = enc_br(op, rel, a, b);
+                }
+                _ => {}
+            }
+        }
+        // 重映射本函数所属 JumpTable 与 line_table
+        for jti in jt_ids {
+            if let Some(jt) = self.mb.jump_tables.get_mut(jti) {
+                for t in jt.iter_mut() {
+                    *t = old_to_new[*t as usize] as u32;
+                }
+            }
+        }
+        let mut new_lines: Vec<(u32, u32)> = Vec::with_capacity(self.line_table.len());
+        for &(old_pc, line) in &self.line_table {
+            let np = old_to_new[old_pc as usize] as u32;
+            if new_lines.last().is_some_and(|&(p, _)| p == np) {
+                new_lines.last_mut().unwrap().1 = line;
+            } else {
+                new_lines.push((np, line));
+            }
+        }
+        self.code = new_code;
+        self.line_table = new_lines;
+    }
+}
+
+// ==================== 纯辅助函数 ====================
+
+#[inline]
+const fn len_r_fix(r: u16) -> u16 {
+    r
+}
+
+const fn binary_to_arith(op: BinaryOp) -> Result<ArithOp, String> {
+    match op {
+        BinaryOp::Add => Ok(ArithOp::Add),
+        BinaryOp::Sub => Ok(ArithOp::Sub),
+        BinaryOp::Mul => Ok(ArithOp::Mul),
+        BinaryOp::Div => Ok(ArithOp::Div),
+        BinaryOp::Rem => Ok(ArithOp::Rem),
+        _ => Err(String::new()),
+    }
+}
+
+const fn invert_cmp_cond(c: CmpCond) -> CmpCond {
+    match c {
+        CmpCond::Eq => CmpCond::Ne,
+        CmpCond::Ne => CmpCond::Eq,
+        CmpCond::Lt => CmpCond::Ge,
+        CmpCond::Le => CmpCond::Gt,
+        CmpCond::Gt => CmpCond::Le,
+        CmpCond::Ge => CmpCond::Lt,
+    }
+}
+
+const fn fused_jmp_if_opcode(is_i64: bool, c: CmpCond) -> Opcode {
+    if is_i64 {
+        match c {
+            CmpCond::Eq => Opcode::JmpIfEqI64,
+            CmpCond::Ne => Opcode::JmpIfNeI64,
+            CmpCond::Lt => Opcode::JmpIfLtI64,
+            CmpCond::Le => Opcode::JmpIfLeI64,
+            CmpCond::Gt => Opcode::JmpIfGtI64,
+            CmpCond::Ge => Opcode::JmpIfGeI64,
+        }
+    } else {
+        match c {
+            CmpCond::Eq => Opcode::JmpIfEqU64,
+            CmpCond::Ne => Opcode::JmpIfNeU64,
+            CmpCond::Lt => Opcode::JmpIfLtU64,
+            CmpCond::Le => Opcode::JmpIfLeU64,
+            CmpCond::Gt => Opcode::JmpIfGtU64,
+            CmpCond::Ge => Opcode::JmpIfGeU64,
+        }
+    }
+}
+
+const fn load_off_opcode_for_kind(kind: &LayoutKind) -> Option<Opcode> {
+    match kind {
+        LayoutKind::Bool => Some(Opcode::LoadBoolOff),
+        LayoutKind::Int(IntWidth::I8) => Some(Opcode::LoadI8Off),
+        LayoutKind::Int(IntWidth::I16) => Some(Opcode::LoadI16Off),
+        LayoutKind::Int(IntWidth::I32) => Some(Opcode::LoadI32Off),
+        LayoutKind::Int(IntWidth::I64) | LayoutKind::Fixed { .. } | LayoutKind::Bps => {
+            Some(Opcode::LoadI64Off)
+        }
+        LayoutKind::Int(IntWidth::U8) => Some(Opcode::LoadU8Off),
+        LayoutKind::Int(IntWidth::U16) => Some(Opcode::LoadU16Off),
+        LayoutKind::Int(IntWidth::U32) => Some(Opcode::LoadU32Off),
+        LayoutKind::Int(IntWidth::U64) => Some(Opcode::LoadU64Off),
+        LayoutKind::Int(IntWidth::I128) => Some(Opcode::LoadI128Off),
+        LayoutKind::Str => Some(Opcode::LoadStrOff),
+        _ => None,
+    }
+}
+
+const fn store_off_opcode_for_kind(kind: &LayoutKind) -> Option<Opcode> {
+    match kind {
+        LayoutKind::Bool => Some(Opcode::StoreBoolOff),
+        LayoutKind::Int(IntWidth::I8) => Some(Opcode::StoreI8Off),
+        LayoutKind::Int(IntWidth::I16) => Some(Opcode::StoreI16Off),
+        LayoutKind::Int(IntWidth::I32) => Some(Opcode::StoreI32Off),
+        LayoutKind::Int(IntWidth::I64) | LayoutKind::Fixed { .. } | LayoutKind::Bps => {
+            Some(Opcode::StoreI64Off)
+        }
+        LayoutKind::Int(IntWidth::U8) => Some(Opcode::StoreU8Off),
+        LayoutKind::Int(IntWidth::U16) => Some(Opcode::StoreU16Off),
+        LayoutKind::Int(IntWidth::U32) => Some(Opcode::StoreU32Off),
+        LayoutKind::Int(IntWidth::U64) => Some(Opcode::StoreU64Off),
+        LayoutKind::Int(IntWidth::I128) => Some(Opcode::StoreI128Off),
+        LayoutKind::Str => Some(Opcode::StoreStrOff),
+        _ => None,
+    }
+}

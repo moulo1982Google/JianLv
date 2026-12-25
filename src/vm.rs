@@ -1,0 +1,4837 @@
+//! 简律 (Jian) Step 2A 纯 Rust 零依赖 Tier-0 寄存器虚拟机 `jian-vm`。
+//!
+//! 严格遵循 `docs/design/step-2a-mir-jbc-and-tier0-vm.md`（Rev.4 终审定稿）§6：
+//! - `#![forbid(unsafe_code)]`、零第三方依赖；
+//! - 仅接受经 `jbc_verify` 签发的 `VerifiedModule`；
+//! - 固定不重迁三区内存（`cold_mem` / `stack_mem` / `reg_stack`，上限 1 GiB），为未来 Tier-1 JIT 混调保留稳定基址；
+//! - 函数入帧全量清零栈槽防残留伪造；`<= 256` 寄存器函数走 `&mut [u64; 256]` 零边界检查快速路径；
+//! - 单态化 `<const CHECK_FUEL: bool, const TRACK_STATS: bool>` 擦除默认热路径 Fuel 与统计分支；
+//! - 所有后向跳转（`target <= pc`）与 `Call` 在 `CHECK_FUEL` 模式下均触发安全点，杜绝恶意死循环。
+
+use crate::diag::{Diagnostic, Span};
+use crate::i18n::MessageCatalog;
+use crate::jbc::{
+    code_to_int_width, dec_br, dec_call, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, ArithOp,
+    CmpCond, IntMethodOp, JbcFunc, JbcModule, Opcode, RegTy, TrapKind,
+};
+use crate::jbc_verify::VerifiedModule;
+use crate::layout::{
+    verify_cold_schema_entries, ColdSchemaEntry, LayoutId, LayoutKind, TypeLayout,
+};
+use crate::types::IntWidth;
+use std::collections::HashMap;
+use std::io::Write;
+
+/// 固定内存区硬上限：1 GiB（严格小于 `u32::MAX`，确保 32 位偏移编码与未来 JIT 基址绝对安全）。
+pub const MAX_VM_ARENA_BYTES: usize = 1024 * 1024 * 1024;
+
+const REGION_STACK: u8 = 0;
+const REGION_COLD: u8 = 1;
+const OPT_SLICE_NONE: u64 = 3u64 << 62;
+
+/// 虚拟机资源与运行模式配置。
+#[derive(Clone, Debug)]
+pub struct VmConfig {
+    pub max_call_depth: u32,
+    pub max_stack_bytes: usize,
+    pub max_cold_bytes: usize,
+    pub max_regs_total: usize,
+    pub fuel_limit: Option<u64>,
+    pub enable_hot_counters: bool,
+    pub track_stats: bool,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            max_call_depth: 1024,
+            max_stack_bytes: 4 * 1024 * 1024,
+            max_cold_bytes: 4 * 1024 * 1024,
+            max_regs_total: 128 * 1024,
+            fuel_limit: None,
+            enable_hot_counters: false,
+            track_stats: false,
+        }
+    }
+}
+
+/// 可选运行时观测统计（`track_stats == false` 时热循环零开销）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmStats {
+    pub instructions_executed: u64,
+    pub calls_executed: u64,
+    pub peak_stack_bytes: usize,
+    pub peak_call_depth: u32,
+    pub dynamic_str_allocs: u64,
+}
+
+/// 宿主与虚拟机之间的值交换载体（覆盖全部标量、`Str`、聚合字节与 `Slice` 视图）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostVal {
+    Unit,
+    Bool(bool),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    I128(i128),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    Str(String),
+    /// 聚合参数/返回值或只读视图投影（按 Canonical JBC `repr(C)` 字节传输）。
+    Bytes(Vec<u8>),
+    /// `Slice<T>` 只读视图字节与元素步长。
+    SliceBytes {
+        elem_stride: usize,
+        len: usize,
+        data: Vec<u8>,
+    },
+}
+
+/// 宿主效应回调接口。
+pub trait HostHandler {
+    fn call_effect(
+        &mut self,
+        effect_id: &str,
+        method: &str,
+        args: &[HostVal],
+    ) -> Result<HostVal, String>;
+}
+
+/// 默认标准输出控制台宿主（实现 `Console.println` / `Console.print`）。
+#[derive(Default)]
+pub struct StdConsoleHost;
+
+impl HostHandler for StdConsoleHost {
+    fn call_effect(
+        &mut self,
+        effect_id: &str,
+        method: &str,
+        args: &[HostVal],
+    ) -> Result<HostVal, String> {
+        let short = effect_id.rsplit("::").next().unwrap_or(effect_id);
+        if short == "Console" {
+            let msg = match args.first() {
+                Some(HostVal::Str(s)) => s.as_str(),
+                _ => return Err("Console 方法需要单个 Str 参数".to_string()),
+            };
+            match method {
+                "println" => {
+                    println!("{msg}");
+                    return Ok(HostVal::I64(0));
+                }
+                "print" => {
+                    print!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    return Ok(HostVal::I64(0));
+                }
+                _ => {}
+            }
+        }
+        Err(format!("未注册宿主效应方法 '{effect_id}.{method}'"))
+    }
+}
+
+type EffectClosure = Box<dyn FnMut(&str, &[HostVal]) -> Result<HostVal, String>>;
+
+/// 可捕获 stdout 且支持自定义测试效应回调的宿主实现。
+#[derive(Default)]
+pub struct CaptureHost {
+    pub stdout: String,
+    handlers: HashMap<String, EffectClosure>,
+}
+
+impl CaptureHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册自定义效应处理器（按完整 `canonical_id` 或末段短名匹配）。
+    pub fn register<F>(&mut self, effect_name: impl Into<String>, handler: F)
+    where
+        F: FnMut(&str, &[HostVal]) -> Result<HostVal, String> + 'static,
+    {
+        self.handlers.insert(effect_name.into(), Box::new(handler));
+    }
+}
+
+impl HostHandler for CaptureHost {
+    fn call_effect(
+        &mut self,
+        effect_id: &str,
+        method: &str,
+        args: &[HostVal],
+    ) -> Result<HostVal, String> {
+        if let Some(cb) = self.handlers.get_mut(effect_id) {
+            return cb(method, args);
+        }
+        let short = effect_id.rsplit("::").next().unwrap_or(effect_id);
+        if let Some(cb) = self.handlers.get_mut(short) {
+            return cb(method, args);
+        }
+        if short == "Console" {
+            let msg = match args.first() {
+                Some(HostVal::Str(s)) => s.as_str(),
+                _ => return Err("Console 方法需要单个 Str 参数".to_string()),
+            };
+            match method {
+                "println" => {
+                    self.stdout.push_str(msg);
+                    self.stdout.push('\n');
+                    return Ok(HostVal::I64(0));
+                }
+                "print" => {
+                    self.stdout.push_str(msg);
+                    return Ok(HostVal::I64(0));
+                }
+                _ => {}
+            }
+        }
+        Err(format!("未注册宿主效应方法 '{effect_id}.{method}'"))
+    }
+}
+
+/// 宿主冷状态区中的已分配冷态块句柄。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdHandle {
+    pub canonical_name: String,
+    pub schema_hash: [u8; 32],
+    pub offset: usize,
+    pub size: usize,
+    pub align: usize,
+}
+
+/// 宿主调用 `.jbc` 函数时的实参封装。
+#[derive(Clone, Debug)]
+pub enum VmArg<'a> {
+    Val(HostVal),
+    ColdView(&'a ColdHandle),
+}
+
+/// 虚拟机运行时精确陷阱种类。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmTrap {
+    IntOverflow,
+    FixedOverflow,
+    DivByZero,
+    IndexOutOfBounds,
+    RefinementViolation,
+    RequiresViolation,
+    EnsuresViolation,
+    OutOfFuel,
+    StackOverflow,
+    ColdSchemaMismatch(String),
+    HostError(String),
+    Unreachable,
+}
+
+impl VmTrap {
+    pub fn from_trap_kind(kind: TrapKind) -> Self {
+        match kind {
+            TrapKind::IntOverflow => Self::IntOverflow,
+            TrapKind::FixedOverflow => Self::FixedOverflow,
+            TrapKind::DivByZero => Self::DivByZero,
+            TrapKind::IndexOutOfBounds => Self::IndexOutOfBounds,
+            TrapKind::RefinementViolation => Self::RefinementViolation,
+            TrapKind::RequiresViolation => Self::RequiresViolation,
+            TrapKind::EnsuresViolation => Self::EnsuresViolation,
+            TrapKind::OutOfFuel => Self::OutOfFuel,
+            TrapKind::StackOverflow => Self::StackOverflow,
+            TrapKind::HostError => Self::HostError("trap".to_string()),
+            TrapKind::Unreachable => Self::Unreachable,
+        }
+    }
+
+    pub const fn diag_code(&self) -> &'static str {
+        match self {
+            Self::IntOverflow => "E_VM_INT_OVERFLOW",
+            Self::FixedOverflow => "E_VM_FIXED_OVERFLOW",
+            Self::DivByZero => "E_VM_DIV_BY_ZERO",
+            Self::IndexOutOfBounds => "E_VM_INDEX_OUT_OF_BOUNDS",
+            Self::RefinementViolation => "E_VM_REFINEMENT_VIOLATION",
+            Self::RequiresViolation => "E_VM_REQUIRES_VIOLATION",
+            Self::EnsuresViolation => "E_VM_ENSURES_VIOLATION",
+            Self::OutOfFuel => "E_VM_OUT_OF_FUEL",
+            Self::StackOverflow => "E_VM_STACK_OVERFLOW",
+            Self::ColdSchemaMismatch(_) => "E_VM_COLD_SCHEMA_MISMATCH",
+            Self::HostError(_) => "E_VM_HOST_ERROR",
+            Self::Unreachable => "E_VM_UNREACHABLE",
+        }
+    }
+
+    pub const fn msg_key(&self) -> &'static str {
+        match self {
+            Self::IntOverflow => "E_VM_INT_OVERFLOW.msg",
+            Self::FixedOverflow => "E_VM_FIXED_OVERFLOW.msg",
+            Self::DivByZero => "E_VM_DIV_BY_ZERO.msg",
+            Self::IndexOutOfBounds => "E_VM_INDEX_OUT_OF_BOUNDS.msg",
+            Self::RefinementViolation => "E_VM_REFINEMENT_VIOLATION.msg",
+            Self::RequiresViolation => "E_VM_REQUIRES_VIOLATION.msg",
+            Self::EnsuresViolation => "E_VM_ENSURES_VIOLATION.msg",
+            Self::OutOfFuel => "E_VM_OUT_OF_FUEL.msg",
+            Self::StackOverflow => "E_VM_STACK_OVERFLOW.msg",
+            Self::ColdSchemaMismatch(_) => "E_VM_COLD_SCHEMA_MISMATCH.msg",
+            Self::HostError(_) => "E_VM_HOST_ERROR.msg",
+            Self::Unreachable => "E_VM_UNREACHABLE.msg",
+        }
+    }
+}
+
+/// 陷阱回溯栈帧信息（含 SourceMap 行号）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrapFrame {
+    pub fn_name: String,
+    pub file: String,
+    pub line: u32,
+    pub pc: usize,
+}
+
+/// 带完整调用回溯的结构化运行时陷阱错误。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmTrapError {
+    pub trap: VmTrap,
+    pub backtrace: Vec<TrapFrame>,
+}
+
+impl VmTrapError {
+    /// 转换为统一双语 `Diagnostic`（供 `--format json` 与测试消费）。
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let (file, line, func) = self
+            .backtrace
+            .first()
+            .map(|f| (f.file.as_str(), f.line.max(1) as usize, f.fn_name.as_str()))
+            .unwrap_or(("<jbc>", 1, "<vm>"));
+        let mut d = Diagnostic::error_key(
+            self.trap.diag_code(),
+            self.trap.msg_key(),
+            file,
+            Span::new(line, 1, 1),
+        );
+        match &self.trap {
+            VmTrap::ColdSchemaMismatch(detail) => {
+                d = d
+                    .with_arg("state", func)
+                    .with_arg("expected", "host_schema")
+                    .with_arg("found", detail.clone());
+            }
+            VmTrap::IndexOutOfBounds => {
+                d = d
+                    .with_arg("index", "out_of_range")
+                    .with_arg("len", func);
+            }
+            VmTrap::OutOfFuel => {
+                d = d.with_arg("limit", "fuel_limit");
+            }
+            VmTrap::HostError(detail) => {
+                d = d.with_arg("detail", detail.clone());
+            }
+            _ => {
+                d = d.with_arg("detail", format!("{func}:{line}"));
+            }
+        }
+        d
+    }
+
+    /// 按指定语言配置表渲染陷阱摘要与源码回溯栈。
+    pub fn format_text(&self, catalog: &MessageCatalog) -> String {
+        let diag = self.to_diagnostic();
+        let msg = diag.render_message(catalog);
+        let mut out = catalog.render(
+            "ui.vm_trap_header",
+            &[("code", self.trap.diag_code()), ("msg", &msg)],
+        );
+        for fr in &self.backtrace {
+            out.push('\n');
+            let line_s = fr.line.to_string();
+            out.push_str(&catalog.render(
+                "ui.vm_trap_frame",
+                &[
+                    ("func", &fr.fn_name),
+                    ("file", &fr.file),
+                    ("line", &line_s),
+                ],
+            ));
+        }
+        out
+    }
+}
+
+/// 校验冷态 Schema 兼容性（热更包加载闸门，不匹配即返回 `E_VM_COLD_SCHEMA_MISMATCH`）。
+pub fn verify_cold_schema_compatibility(
+    host_schemas: &[ColdSchemaEntry],
+    hotfix_mod: &VerifiedModule,
+) -> Result<(), Vec<Diagnostic>> {
+    match verify_cold_schema_entries(host_schemas, &hotfix_mod.module().cold_schemas) {
+        Ok(()) => Ok(()),
+        Err(mm) => Err(vec![Diagnostic::error_key(
+            "E_VM_COLD_SCHEMA_MISMATCH",
+            "E_VM_COLD_SCHEMA_MISMATCH.msg",
+            "<hotfix>",
+            Span::new(1, 1, 1),
+        )
+        .with_arg("state", mm.state_name)
+        .with_arg("expected", mm.expected_hex)
+        .with_arg("found", mm.found_hex)]),
+    }
+}
+
+/// 帧返回值内部表示（覆盖标量、`I128` 寄存器对与 `Void`）。
+#[derive(Clone, Copy, Debug)]
+enum RawRet {
+    Void,
+    Val(u64),
+    I128(u64, u64),
+}
+
+// ==================== 纯 Rust 虚拟机实例 ====================
+
+/// `jian-vm` Tier-0 寄存器虚拟机实例。
+pub struct Vm {
+    module: VerifiedModule,
+    config: VmConfig,
+    /// 固定不重迁冷态内存区（宿主通过 `alloc_cold_state` 分配）。
+    cold_mem: Vec<u8>,
+    cold_top: usize,
+    /// 固定不重迁本地调用栈内存区（每次入帧清零本帧范围，永不重分配）。
+    stack_mem: Vec<u8>,
+    stack_top: usize,
+    /// 固定不重迁虚拟寄存器栈（尾部多留 256 护垫槽支撑快速窗口切片）。
+    reg_stack: Vec<u64>,
+    reg_top: usize,
+    /// 字符串池（前段为只读常量池，后段为动态串）。
+    strings: Vec<String>,
+    /// 剩余步数配额（仅 `config.fuel_limit.is_some()` 时启用）。
+    fuel_remaining: u64,
+    /// 当前调用深度。
+    call_depth: u32,
+    /// 预建 `LayoutId -> ColdSchemaEntry` 哈希速查表（用于 `StateView` 句柄运行期校验）。
+    cold_schema_by_layout: HashMap<LayoutId, (String, [u8; 32])>,
+    /// 函数热点执行计数（Step 2B/3 懒 JIT 预留）。
+    pub hot_counters: Vec<u64>,
+    /// 可选执行统计。
+    pub stats: VmStats,
+}
+
+impl Vm {
+    /// 从已校验的 `VerifiedModule` 创建虚拟机（一次性固定分配三区内存，永不重迁）。
+    pub fn new(module: VerifiedModule, config: VmConfig) -> Result<Self, Box<Diagnostic>> {
+        if config.max_stack_bytes > MAX_VM_ARENA_BYTES
+            || config.max_cold_bytes > MAX_VM_ARENA_BYTES
+        {
+            return Err(Box::new(
+                Diagnostic::error_key(
+                    "E_VM_HOST_ERROR",
+                    "E_VM_HOST_ERROR.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg(
+                    "detail",
+                    format!(
+                        "VM 内存区配置超出 1 GiB 上限（stack={}, cold={}）",
+                        config.max_stack_bytes, config.max_cold_bytes
+                    ),
+                ),
+            ));
+        }
+
+        let m = module.module();
+        let strings = m.string_pool.clone();
+        let fn_cnt = m.functions.len();
+        let mut cold_schema_by_layout = HashMap::with_capacity(m.cold_schemas.len());
+        for cs in &m.cold_schemas {
+            cold_schema_by_layout.insert(
+                cs.layout_id,
+                (cs.canonical_name.clone(), cs.schema_hash),
+            );
+        }
+        let fuel_remaining = config.fuel_limit.unwrap_or(0);
+        let stack_mem = vec![0u8; config.max_stack_bytes];
+        let cold_mem = vec![0u8; config.max_cold_bytes];
+        let reg_stack = vec![0u64; config.max_regs_total.saturating_add(256)];
+
+        Ok(Self {
+            module,
+            config,
+            cold_mem,
+            cold_top: 0,
+            stack_mem,
+            stack_top: 0,
+            reg_stack,
+            reg_top: 0,
+            strings,
+            fuel_remaining,
+            call_depth: 0,
+            cold_schema_by_layout,
+            hot_counters: if fn_cnt > 0 {
+                vec![0u64; fn_cnt]
+            } else {
+                Vec::new()
+            },
+            stats: VmStats::default(),
+        })
+    }
+
+    /// 借用底层已校验的 `.jbc` 模块。
+    pub fn module(&self) -> &JbcModule {
+        self.module.module()
+    }
+
+    /// 返回当前 `stack_mem` 固定缓冲起始地址（供测试验证运行期零重分配稳定性）。
+    pub fn stack_mem_addr(&self) -> usize {
+        self.stack_mem.as_ptr() as usize
+    }
+
+    /// 返回当前 `reg_stack` 固定缓冲起始地址（供测试验证运行期零重分配稳定性）。
+    pub fn reg_stack_addr(&self) -> usize {
+        self.reg_stack.as_ptr() as usize
+    }
+
+    /// 返回当前 `cold_mem` 固定缓冲起始地址。
+    pub fn cold_mem_addr(&self) -> usize {
+        self.cold_mem.as_ptr() as usize
+    }
+
+    /// 重置剩余 Fuel 配额。
+    pub fn reset_fuel(&mut self, fuel: Option<u64>) {
+        self.config.fuel_limit = fuel;
+        self.fuel_remaining = fuel.unwrap_or(0);
+    }
+
+    /// 在固定不重迁 `cold_mem` 中按对齐分配一个冷态块并返回受保护 `ColdHandle`。
+    pub fn alloc_cold_state(
+        &mut self,
+        layout_id: LayoutId,
+        initial_bytes: Option<&[u8]>,
+    ) -> Result<ColdHandle, Box<Diagnostic>> {
+        let m = self.module.module();
+        let lay = m.layouts.get(layout_id as usize).ok_or_else(|| {
+            Box::new(
+                Diagnostic::error_key(
+                    "E_VM_HOST_ERROR",
+                    "E_VM_HOST_ERROR.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg("detail", format!("无效冷态布局 L{layout_id}")),
+            )
+        })?;
+        if !matches!(lay.kind, LayoutKind::StateBlock { .. }) {
+            return Err(Box::new(
+                Diagnostic::error_key(
+                    "E_VM_HOST_ERROR",
+                    "E_VM_HOST_ERROR.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg(
+                    "detail",
+                    format!("布局 L{layout_id} ('{}') 非 StateBlock", lay.canonical_name),
+                ),
+            ));
+        }
+        let (canonical_name, schema_hash) = self
+            .cold_schema_by_layout
+            .get(&layout_id)
+            .cloned()
+            .ok_or_else(|| {
+                Box::new(
+                    Diagnostic::error_key(
+                        "E_VM_COLD_SCHEMA_MISMATCH",
+                        "E_VM_COLD_SCHEMA_MISMATCH.msg",
+                        "<vm>",
+                        Span::new(1, 1, 1),
+                    )
+                    .with_arg("state", lay.canonical_name.clone())
+                    .with_arg("expected", "registered_in_ColdSchemaTable")
+                    .with_arg("found", "missing"),
+                )
+            })?;
+
+        let size = lay.size as usize;
+        let align = (lay.align as usize).max(1);
+        if let Some(init) = initial_bytes {
+            if init.len() != size {
+                return Err(Box::new(
+                    Diagnostic::error_key(
+                        "E_VM_HOST_ERROR",
+                        "E_VM_HOST_ERROR.msg",
+                        "<vm>",
+                        Span::new(1, 1, 1),
+                    )
+                    .with_arg(
+                        "detail",
+                        format!("初始字节长度 {} 与冷态尺寸 {size} 不符", init.len()),
+                    ),
+                ));
+            }
+        }
+        let aligned = align_up_usize(self.cold_top, align).ok_or_else(|| {
+            Box::new(
+                Diagnostic::error_key(
+                    "E_VM_STACK_OVERFLOW",
+                    "E_VM_STACK_OVERFLOW.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg("detail", "alloc_cold_state 对齐溢出"),
+            )
+        })?;
+        let end = aligned.checked_add(size).ok_or_else(|| {
+            Box::new(
+                Diagnostic::error_key(
+                    "E_VM_STACK_OVERFLOW",
+                    "E_VM_STACK_OVERFLOW.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg("detail", "alloc_cold_state 尺寸溢出"),
+            )
+        })?;
+        if end > self.cold_mem.len() {
+            return Err(Box::new(
+                Diagnostic::error_key(
+                    "E_VM_STACK_OVERFLOW",
+                    "E_VM_STACK_OVERFLOW.msg",
+                    "<vm>",
+                    Span::new(1, 1, 1),
+                )
+                .with_arg("detail", "cold_mem 容量不足"),
+            ));
+        }
+        if let Some(init) = initial_bytes {
+            self.cold_mem[aligned..end].copy_from_slice(init);
+        } else {
+            self.cold_mem[aligned..end].fill(0);
+        }
+        self.cold_top = end;
+        Ok(ColdHandle {
+            canonical_name,
+            schema_hash,
+            offset: aligned,
+            size,
+            align,
+        })
+    }
+
+    /// 借用冷态区只读字节切片（供宿主持久化快照或测试断言）。
+    pub fn read_cold_bytes(&self, handle: &ColdHandle) -> Option<&[u8]> {
+        let end = handle.offset.checked_add(handle.size)?;
+        self.cold_mem.get(handle.offset..end)
+    }
+
+    /// 覆写冷态区字节（供宿主更新冷态后再次触发热更观测）。
+    pub fn write_cold_bytes(&mut self, handle: &ColdHandle, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() != handle.size {
+            return Err(format!(
+                "写入长度 {} 与冷态尺寸 {} 不符",
+                bytes.len(),
+                handle.size
+            ));
+        }
+        let end = handle
+            .offset
+            .checked_add(handle.size)
+            .ok_or_else(|| "冷态偏移溢出".to_string())?;
+        let slice = self
+            .cold_mem
+            .get_mut(handle.offset..end)
+            .ok_or_else(|| "冷态句柄越界".to_string())?;
+        slice.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// 执行入口 `main() -> I64` 并返回退出码。
+    pub fn run_main(&mut self, host: &mut dyn HostHandler) -> Result<i64, VmTrapError> {
+        let entry_id = self.module.module().entry_fn_id;
+        if (self.module.module().flags & crate::jbc::jbc_flags::HAS_MAIN) == 0
+            || (entry_id as usize) >= self.module.module().functions.len()
+        {
+            return Err(VmTrapError {
+                trap: VmTrap::HostError("模块不含合法入口 main 函数".to_string()),
+                backtrace: Vec::new(),
+            });
+        }
+        match self.call(entry_id, &[], host)? {
+            HostVal::I64(v) => Ok(v),
+            other => Err(VmTrapError {
+                trap: VmTrap::HostError(format!("main 返回非 I64 值: {other:?}")),
+                backtrace: Vec::new(),
+            }),
+        }
+    }
+
+    /// 按函数名查找并调用导出函数。
+    pub fn call_by_name(
+        &mut self,
+        fn_name: &str,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+    ) -> Result<HostVal, VmTrapError> {
+        let fn_id = self
+            .module
+            .module()
+            .functions
+            .iter()
+            .position(|f| f.name == fn_name)
+            .ok_or_else(|| VmTrapError {
+                trap: VmTrap::HostError(format!("未找到函数 '{fn_name}'")),
+                backtrace: Vec::new(),
+            })? as u32;
+        self.call(fn_id, args, host)
+    }
+
+    /// 按 `FnId` 调用任意模块函数（自动处理参数封送、冷态句柄 Schema 核验与 `sret` 聚合回传）。
+    pub fn call(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+    ) -> Result<HostVal, VmTrapError> {
+        let m = self.module.module();
+        let f = m.functions.get(fn_id as usize).ok_or_else(|| VmTrapError {
+            trap: VmTrap::HostError(format!("无效函数索引 F{fn_id}")),
+            backtrace: Vec::new(),
+        })?;
+        let pslots = f.param_reg_slots as usize;
+        let has_sret = f.has_sret;
+        let sret_lid = f.sret_layout_id;
+        let ret_rt = f.ret_reg_ty;
+        let param_tys: Vec<RegTy> = f.reg_types[..pslots].to_vec();
+
+        // 统计宿主侧逻辑实参数量（不含隐藏 sret，且 I128 占 2 槽算 1 参）
+        let saved_stack_top = self.stack_top;
+        let mut marshaled: Vec<u64> = Vec::with_capacity(pslots);
+        let mut sret_stack_info: Option<(usize, usize)> = None;
+
+        let mut slot_i = 0usize;
+        if has_sret {
+            let sret_lay = &self.module.module().layouts[sret_lid as usize];
+            let sz = sret_lay.size as usize;
+            let al = (sret_lay.align as usize).max(1);
+            let off = self
+                .alloc_temp_stack(sz, al)
+                .map_err(|t| VmTrapError {
+                    trap: t,
+                    backtrace: Vec::new(),
+                })?;
+            sret_stack_info = Some((off, sz));
+            marshaled.push(encode_ptr(REGION_STACK, off));
+            slot_i = 1;
+        }
+
+        let mut arg_idx = 0usize;
+        while slot_i < pslots {
+            let rt = param_tys[slot_i];
+            let Some(arg) = args.get(arg_idx) else {
+                self.stack_top = saved_stack_top;
+                return Err(VmTrapError {
+                    trap: VmTrap::HostError(format!(
+                        "调用 F{fn_id} 实参不足（缺少第 {arg_idx} 个参数）"
+                    )),
+                    backtrace: Vec::new(),
+                });
+            };
+            arg_idx += 1;
+
+            match (rt, arg) {
+                (RegTy::StateView(lid), VmArg::ColdView(ch)) => {
+                    let expected = self.cold_schema_by_layout.get(&lid);
+                    let ok = match expected {
+                        Some((exp_name, exp_hash)) => {
+                            ch.canonical_name == *exp_name
+                                && ch.schema_hash == *exp_hash
+                                && ch
+                                    .offset
+                                    .checked_add(ch.size)
+                                    .is_some_and(|end| end <= self.cold_mem.len())
+                        }
+                        None => false,
+                    };
+                    if !ok {
+                        self.stack_top = saved_stack_top;
+                        return Err(VmTrapError {
+                            trap: VmTrap::ColdSchemaMismatch(format!(
+                                "ColdHandle('{}') 与形参 StateView(L{lid}) 的 Schema Hash 或边界不匹配",
+                                ch.canonical_name
+                            )),
+                            backtrace: Vec::new(),
+                        });
+                    }
+                    marshaled.push(encode_ptr(REGION_COLD, ch.offset));
+                    slot_i += 1;
+                }
+                (RegTy::StateView(lid), VmArg::Val(HostVal::Bytes(b))) => {
+                    let lay = &self.module.module().layouts[lid as usize];
+                    if b.len() != lay.size as usize {
+                        self.stack_top = saved_stack_top;
+                        return Err(VmTrapError {
+                            trap: VmTrap::HostError(format!(
+                                "StateView 字节长度 {} 与布局尺寸 {} 不符",
+                                b.len(),
+                                lay.size
+                            )),
+                            backtrace: Vec::new(),
+                        });
+                    }
+                    let off = self
+                        .alloc_temp_stack(b.len(), (lay.align as usize).max(1))
+                        .map_err(|t| VmTrapError {
+                            trap: t,
+                            backtrace: Vec::new(),
+                        })?;
+                    self.stack_mem[off..off + b.len()].copy_from_slice(b);
+                    marshaled.push(encode_ptr(REGION_STACK, off));
+                    slot_i += 1;
+                }
+                (RegTy::I128Lo, VmArg::Val(HostVal::I128(v))) => {
+                    let bits = *v as u128;
+                    marshaled.push(bits as u64);
+                    marshaled.push((bits >> 64) as u64);
+                    slot_i += 2;
+                }
+                (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(HostVal::Bytes(b))) => {
+                    let lay = &self.module.module().layouts[lid as usize];
+                    if b.len() != lay.size as usize {
+                        self.stack_top = saved_stack_top;
+                        return Err(VmTrapError {
+                            trap: VmTrap::HostError(format!(
+                                "聚合实参长度 {} 与布局尺寸 {} 不符",
+                                b.len(),
+                                lay.size
+                            )),
+                            backtrace: Vec::new(),
+                        });
+                    }
+                    let off = self
+                        .alloc_temp_stack(b.len(), (lay.align as usize).max(1))
+                        .map_err(|t| VmTrapError {
+                            trap: t,
+                            backtrace: Vec::new(),
+                        })?;
+                    self.stack_mem[off..off + b.len()].copy_from_slice(b);
+                    marshaled.push(encode_ptr(REGION_STACK, off));
+                    slot_i += 1;
+                }
+                (
+                    RegTy::Slice(elid),
+                    VmArg::Val(HostVal::SliceBytes {
+                        elem_stride,
+                        len,
+                        data,
+                    }),
+                ) => {
+                    let el = &self.module.module().layouts[elid as usize];
+                    let exp_stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
+                        .unwrap_or(0);
+                    if *elem_stride != exp_stride || data.len() != len.saturating_mul(exp_stride) {
+                        self.stack_top = saved_stack_top;
+                        return Err(VmTrapError {
+                            trap: VmTrap::HostError("SliceBytes 步长或字节数不符".to_string()),
+                            backtrace: Vec::new(),
+                        });
+                    }
+                    let off = self
+                        .alloc_temp_stack(data.len(), (el.align as usize).max(1))
+                        .map_err(|t| VmTrapError {
+                            trap: t,
+                            backtrace: Vec::new(),
+                        })?;
+                    self.stack_mem[off..off + data.len()].copy_from_slice(data);
+                    marshaled.push(encode_slice(REGION_STACK, *len, off));
+                    slot_i += 1;
+                }
+                (rt, VmArg::Val(hv)) => {
+                    match self.marshal_scalar_host_val(rt, hv) {
+                        Ok(raw) => marshaled.push(raw),
+                        Err(msg) => {
+                            self.stack_top = saved_stack_top;
+                            return Err(VmTrapError {
+                                trap: VmTrap::HostError(msg),
+                                backtrace: Vec::new(),
+                            });
+                        }
+                    }
+                    slot_i += 1;
+                }
+                _ => {
+                    self.stack_top = saved_stack_top;
+                    return Err(VmTrapError {
+                        trap: VmTrap::HostError(format!(
+                            "实参 #{arg_idx} 与形参类型 {rt:?} 不兼容"
+                        )),
+                        backtrace: Vec::new(),
+                    });
+                }
+            }
+        }
+        if arg_idx != args.len() {
+            self.stack_top = saved_stack_top;
+            return Err(VmTrapError {
+                trap: VmTrap::HostError(format!(
+                    "调用 F{fn_id} 传入过多参数（期望 {arg_idx}，实际 {}）",
+                    args.len()
+                )),
+                backtrace: Vec::new(),
+            });
+        }
+
+        if self.config.fuel_limit.is_some() {
+            self.fuel_remaining = self.config.fuel_limit.unwrap_or(0);
+        }
+
+        let res = self.invoke_entry(fn_id, &marshaled, host);
+        let out = match res {
+            Ok(raw_ret) => {
+                if let Some((off, sz)) = sret_stack_info {
+                    let bytes = self.stack_mem[off..off + sz].to_vec();
+                    Ok(HostVal::Bytes(bytes))
+                } else {
+                    self.unmarshal_scalar_ret(ret_rt, raw_ret)
+                        .map_err(|t| VmTrapError {
+                            trap: t,
+                            backtrace: Vec::new(),
+                        })
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.stack_top = saved_stack_top;
+        out
+    }
+
+    fn alloc_temp_stack(&mut self, size: usize, align: usize) -> Result<usize, VmTrap> {
+        let aligned = align_up_usize(self.stack_top, align.max(1)).ok_or(VmTrap::StackOverflow)?;
+        let end = aligned.checked_add(size).ok_or(VmTrap::StackOverflow)?;
+        if end > self.stack_mem.len() {
+            return Err(VmTrap::StackOverflow);
+        }
+        if size > 0 {
+            self.stack_mem[aligned..end].fill(0);
+        }
+        self.stack_top = end;
+        Ok(aligned)
+    }
+
+    fn marshal_scalar_host_val(&mut self, rt: RegTy, hv: &HostVal) -> Result<u64, String> {
+        match (rt, hv) {
+            (RegTy::Void, HostVal::Unit) => Ok(0),
+            (RegTy::Bool, HostVal::Bool(b)) => Ok(u64::from(*b)),
+            (RegTy::I8, HostVal::I8(v)) => Ok((*v as i64) as u64),
+            (RegTy::I16, HostVal::I16(v)) => Ok((*v as i64) as u64),
+            (RegTy::I32, HostVal::I32(v)) => Ok((*v as i64) as u64),
+            (RegTy::I64, HostVal::I64(v)) => Ok(*v as u64),
+            (RegTy::U8, HostVal::U8(v)) => Ok(*v as u64),
+            (RegTy::U16, HostVal::U16(v)) => Ok(*v as u64),
+            (RegTy::U32, HostVal::U32(v)) => Ok(*v as u64),
+            (RegTy::U64, HostVal::U64(v)) => Ok(*v),
+            (RegTy::Str, HostVal::Str(s)) => Ok(self.intern_dynamic_str(s)),
+            _ => Err(format!("标量实参类型不匹配（期望 {rt:?}，实际 {hv:?}）")),
+        }
+    }
+
+    fn unmarshal_scalar_ret(&self, rt: RegTy, raw: RawRet) -> Result<HostVal, VmTrap> {
+        match (rt, raw) {
+            (RegTy::Void, RawRet::Void) => Ok(HostVal::Unit),
+            (RegTy::Bool, RawRet::Val(v)) => Ok(HostVal::Bool(v != 0)),
+            (RegTy::I8, RawRet::Val(v)) => Ok(HostVal::I8(v as i8)),
+            (RegTy::I16, RawRet::Val(v)) => Ok(HostVal::I16(v as i16)),
+            (RegTy::I32, RawRet::Val(v)) => Ok(HostVal::I32(v as i32)),
+            (RegTy::I64, RawRet::Val(v)) => Ok(HostVal::I64(v as i64)),
+            (RegTy::U8, RawRet::Val(v)) => Ok(HostVal::U8(v as u8)),
+            (RegTy::U16, RawRet::Val(v)) => Ok(HostVal::U16(v as u16)),
+            (RegTy::U32, RawRet::Val(v)) => Ok(HostVal::U32(v as u32)),
+            (RegTy::U64, RawRet::Val(v)) => Ok(HostVal::U64(v)),
+            (RegTy::I128Lo, RawRet::I128(lo, hi)) => Ok(HostVal::I128(combine_i128(lo, hi))),
+            (RegTy::Str, RawRet::Val(h)) => {
+                let s = self
+                    .strings
+                    .get(h as usize)
+                    .ok_or(VmTrap::Unreachable)?
+                    .clone();
+                Ok(HostVal::Str(s))
+            }
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[inline]
+    fn intern_dynamic_str(&mut self, s: &str) -> u64 {
+        if s.is_empty() {
+            return 0;
+        }
+        let h = self.strings.len() as u64;
+        self.strings.push(s.to_string());
+        self.stats.dynamic_str_allocs = self.stats.dynamic_str_allocs.saturating_add(1);
+        h
+    }
+
+    fn invoke_entry(
+        &mut self,
+        fn_id: u32,
+        init_args: &[u64],
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        let check_fuel = self.config.fuel_limit.is_some();
+        let track_stats = self.config.track_stats;
+        match (check_fuel, track_stats) {
+            (false, false) => self.exec_fn_dispatch::<false, false>(fn_id, init_args, host),
+            (true, false) => self.exec_fn_dispatch::<true, false>(fn_id, init_args, host),
+            (false, true) => self.exec_fn_dispatch::<false, true>(fn_id, init_args, host),
+            (true, true) => self.exec_fn_dispatch::<true, true>(fn_id, init_args, host),
+        }
+    }
+
+    fn exec_fn_dispatch<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+        &mut self,
+        fn_id: u32,
+        init_args: &[u64],
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        if self.call_depth >= self.config.max_call_depth {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+        let f_idx = fn_id as usize;
+        let (num_regs, frame_bytes) = {
+            let f = self
+                .module
+                .module()
+                .functions
+                .get(f_idx)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::Unreachable,
+                    backtrace: Vec::new(),
+                })?;
+            (f.reg_types.len(), f.frame_mem_bytes as usize)
+        };
+
+        let saved_reg_top = self.reg_top;
+        let saved_stack_top = self.stack_top;
+        let reg_alloc = num_regs.max(1);
+        let new_reg_top = saved_reg_top
+            .checked_add(reg_alloc)
+            .ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+        // 保证快速路径拥有 256 槽安全窗口
+        if new_reg_top > self.config.max_regs_total
+            || saved_reg_top.saturating_add(256) > self.reg_stack.len()
+        {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+
+        // 栈内存按 16 字节对齐分配并在 frame_mem_bytes > 0 时强制全量清零防残留伪造（闭环 C-02）
+        let frame_base = if frame_bytes > 0 {
+            let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+            let new_stack_top = aligned
+                .checked_add(frame_bytes)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                })?;
+            if new_stack_top > self.stack_mem.len() {
+                return Err(VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                });
+            }
+            self.stack_mem[aligned..new_stack_top].fill(0);
+            self.stack_top = new_stack_top;
+            aligned
+        } else {
+            saved_stack_top
+        };
+
+        // 拷贝入口实参到新帧 [0..init_args.len())，并清零剩余寄存器防跨帧残留
+        if !init_args.is_empty() {
+            self.reg_stack[saved_reg_top..saved_reg_top + init_args.len()]
+                .copy_from_slice(init_args);
+        }
+        if init_args.len() < num_regs {
+            self.reg_stack[saved_reg_top + init_args.len()..saved_reg_top + num_regs].fill(0);
+        }
+        self.reg_top = new_reg_top;
+        self.call_depth += 1;
+
+        if self.config.enable_hot_counters {
+            if let Some(c) = self.hot_counters.get_mut(f_idx) {
+                *c = c.saturating_add(1);
+            }
+        }
+        if TRACK_STATS {
+            self.stats.calls_executed = self.stats.calls_executed.saturating_add(1);
+            if self.stack_top > self.stats.peak_stack_bytes {
+                self.stats.peak_stack_bytes = self.stack_top;
+            }
+            if self.call_depth > self.stats.peak_call_depth {
+                self.stats.peak_call_depth = self.call_depth;
+            }
+        }
+
+        let res = if num_regs <= 256 {
+            self.exec_frame_fast::<CHECK_FUEL, TRACK_STATS>(
+                f_idx,
+                saved_reg_top,
+                frame_base,
+                host,
+            )
+        } else {
+            self.exec_frame_wide::<CHECK_FUEL, TRACK_STATS>(
+                f_idx,
+                saved_reg_top,
+                num_regs,
+                frame_base,
+                host,
+            )
+        };
+
+        self.call_depth -= 1;
+        self.reg_top = saved_reg_top;
+        self.stack_top = saved_stack_top;
+        res
+    }
+
+    fn exec_frame_fast<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+        &mut self,
+        f_idx: usize,
+        reg_base: usize,
+        frame_base: usize,
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        let mut ctx = FrameCtx {
+            vm: self,
+            f_idx,
+            reg_base,
+            frame_base,
+            host,
+        };
+        ctx.run_loop_fast::<CHECK_FUEL, TRACK_STATS>()
+    }
+
+    fn exec_frame_wide<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+        &mut self,
+        f_idx: usize,
+        reg_base: usize,
+        num_regs: usize,
+        frame_base: usize,
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        let mut ctx = FrameCtx {
+            vm: self,
+            f_idx,
+            reg_base,
+            frame_base,
+            host,
+        };
+        ctx.run_loop_wide::<CHECK_FUEL, TRACK_STATS>(num_regs)
+    }
+
+    /// 供 `Call` 热路径直接从调用方连续寄存器窗口 `[caller_reg_base + arg_base ..]` 启动子帧。
+    fn exec_subcall<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+        &mut self,
+        callee_id: u32,
+        caller_arg_abs_start: usize,
+        pslots: usize,
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        if self.call_depth >= self.config.max_call_depth {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+        let f_idx = callee_id as usize;
+        let (num_regs, frame_bytes) = {
+            let f = self
+                .module
+                .module()
+                .functions
+                .get(f_idx)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::Unreachable,
+                    backtrace: Vec::new(),
+                })?;
+            (f.reg_types.len(), f.frame_mem_bytes as usize)
+        };
+
+        let saved_reg_top = self.reg_top;
+        let saved_stack_top = self.stack_top;
+        let reg_alloc = num_regs.max(1);
+        let new_reg_top = saved_reg_top
+            .checked_add(reg_alloc)
+            .ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+        if new_reg_top > self.config.max_regs_total
+            || saved_reg_top.saturating_add(256) > self.reg_stack.len()
+        {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+
+        let frame_base = if frame_bytes > 0 {
+            let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+            let new_stack_top = aligned
+                .checked_add(frame_bytes)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                })?;
+            if new_stack_top > self.stack_mem.len() {
+                return Err(VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                });
+            }
+            self.stack_mem[aligned..new_stack_top].fill(0);
+            self.stack_top = new_stack_top;
+            aligned
+        } else {
+            saved_stack_top
+        };
+
+        // 零堆分配直接从 reg_stack 内复制连续实参窗口至新帧起始处
+        if pslots > 0 {
+            let src_end = caller_arg_abs_start
+                .checked_add(pslots)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::Unreachable,
+                    backtrace: Vec::new(),
+                })?;
+            if src_end > self.reg_stack.len() {
+                return Err(VmTrapError {
+                    trap: VmTrap::Unreachable,
+                    backtrace: Vec::new(),
+                });
+            }
+            self.reg_stack
+                .copy_within(caller_arg_abs_start..src_end, saved_reg_top);
+        }
+        if pslots < num_regs {
+            self.reg_stack[saved_reg_top + pslots..saved_reg_top + num_regs].fill(0);
+        }
+
+        self.reg_top = new_reg_top;
+        self.call_depth += 1;
+
+        if self.config.enable_hot_counters {
+            if let Some(c) = self.hot_counters.get_mut(f_idx) {
+                *c = c.saturating_add(1);
+            }
+        }
+        if TRACK_STATS {
+            self.stats.calls_executed = self.stats.calls_executed.saturating_add(1);
+            if self.stack_top > self.stats.peak_stack_bytes {
+                self.stats.peak_stack_bytes = self.stack_top;
+            }
+            if self.call_depth > self.stats.peak_call_depth {
+                self.stats.peak_call_depth = self.call_depth;
+            }
+        }
+
+        let res = if num_regs <= 256 {
+            self.exec_frame_fast::<CHECK_FUEL, TRACK_STATS>(
+                f_idx,
+                saved_reg_top,
+                frame_base,
+                host,
+            )
+        } else {
+            self.exec_frame_wide::<CHECK_FUEL, TRACK_STATS>(
+                f_idx,
+                saved_reg_top,
+                num_regs,
+                frame_base,
+                host,
+            )
+        };
+
+        self.call_depth -= 1;
+        self.reg_top = saved_reg_top;
+        self.stack_top = saved_stack_top;
+        res
+    }
+
+    // ==================== 内存安全读写与结构比对（纵深防御零 panic） ====================
+
+    #[inline(always)]
+    fn mem_read(&self, region: u8, off: usize, len: usize) -> Result<&[u8], VmTrap> {
+        let end = off.checked_add(len).ok_or(VmTrap::Unreachable)?;
+        match region {
+            REGION_STACK => self.stack_mem.get(off..end).ok_or(VmTrap::Unreachable),
+            REGION_COLD => self.cold_mem.get(off..end).ok_or(VmTrap::Unreachable),
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[inline(always)]
+    fn mem_write(&mut self, region: u8, off: usize, len: usize) -> Result<&mut [u8], VmTrap> {
+        if region != REGION_STACK {
+            return Err(VmTrap::Unreachable);
+        }
+        let end = off.checked_add(len).ok_or(VmTrap::Unreachable)?;
+        self.stack_mem.get_mut(off..end).ok_or(VmTrap::Unreachable)
+    }
+
+    #[inline(always)]
+    fn mem_write_copy(&mut self, region: u8, off: usize, src: &[u8]) -> Result<(), VmTrap> {
+        self.mem_write(region, off, src.len())?.copy_from_slice(src);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn mem_write_fill(&mut self, region: u8, off: usize, len: usize, val: u8) -> Result<(), VmTrap> {
+        self.mem_write(region, off, len)?.fill(val);
+        Ok(())
+    }
+
+    #[inline]
+    fn copy_mem(
+        &mut self,
+        dst_region: u8,
+        dst_off: usize,
+        src_region: u8,
+        src_off: usize,
+        len: usize,
+    ) -> Result<(), VmTrap> {
+        if len == 0 {
+            return Ok(());
+        }
+        if dst_region != REGION_STACK {
+            return Err(VmTrap::Unreachable);
+        }
+        let dst_end = dst_off.checked_add(len).ok_or(VmTrap::Unreachable)?;
+        let src_end = src_off.checked_add(len).ok_or(VmTrap::Unreachable)?;
+        if dst_end > self.stack_mem.len() {
+            return Err(VmTrap::Unreachable);
+        }
+        match src_region {
+            REGION_STACK => {
+                if src_end > self.stack_mem.len() {
+                    return Err(VmTrap::Unreachable);
+                }
+                self.stack_mem.copy_within(src_off..src_end, dst_off);
+                Ok(())
+            }
+            REGION_COLD => {
+                let src = self.cold_mem.get(src_off..src_end).ok_or(VmTrap::Unreachable)?;
+                self.stack_mem[dst_off..dst_end].copy_from_slice(src);
+                Ok(())
+            }
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[inline]
+    fn read_tag_at(&self, region: u8, off: usize, lay: &TypeLayout) -> Result<u64, VmTrap> {
+        let tb = lay.sum_tag_bytes().ok_or(VmTrap::Unreachable)?;
+        let vcnt = lay.sum_variant_count().ok_or(VmTrap::Unreachable)?;
+        if tb == 0 || vcnt == 0 {
+            // 0 变体空枚举零内存读取直接陷阱（闭环 T2-23 ④）
+            return Err(VmTrap::Unreachable);
+        }
+        let tag = match tb {
+            1 => self.mem_read(region, off, 1)?[0] as u64,
+            2 => {
+                let b = self.mem_read(region, off, 2)?;
+                u16::from_le_bytes([b[0], b[1]]) as u64
+            }
+            _ => return Err(VmTrap::Unreachable),
+        };
+        if (tag as usize) >= vcnt {
+            return Err(VmTrap::Unreachable);
+        }
+        Ok(tag)
+    }
+
+    #[inline]
+    fn write_init_variant(
+        &mut self,
+        region: u8,
+        off: usize,
+        lay_size: usize,
+        tag_bytes: u8,
+        var_idx: u32,
+    ) -> Result<(), VmTrap> {
+        // 先全量清零整个和类型槽，再写变体标签（杜绝旧变体脏字节泄漏）
+        let buf = self.mem_write(region, off, lay_size)?;
+        buf.fill(0);
+        match tag_bytes {
+            1 => {
+                *buf.first_mut().ok_or(VmTrap::Unreachable)? = var_idx as u8;
+            }
+            2 => {
+                let bytes = (var_idx as u16).to_le_bytes();
+                let dst = buf.get_mut(0..2).ok_or(VmTrap::Unreachable)?;
+                dst.copy_from_slice(&bytes);
+            }
+            _ => return Err(VmTrap::Unreachable),
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn load_leaf_at(
+        &self,
+        region: u8,
+        off: usize,
+        kind: &LayoutKind,
+    ) -> Result<(u64, Option<u64>), VmTrap> {
+        match kind {
+            LayoutKind::Unit => {
+                let _ = self.mem_read(region, off, 0)?;
+                Ok((0, None))
+            }
+            LayoutKind::Bool => {
+                let b = self.mem_read(region, off, 1)?[0];
+                if b > 1 {
+                    return Err(VmTrap::Unreachable);
+                }
+                Ok((b as u64, None))
+            }
+            LayoutKind::Int(IntWidth::I8) => {
+                let b = self.mem_read(region, off, 1)?[0] as i8;
+                Ok(((b as i64) as u64, None))
+            }
+            LayoutKind::Int(IntWidth::I16) => {
+                let b = self.mem_read(region, off, 2)?;
+                let v = i16::from_le_bytes([b[0], b[1]]);
+                Ok(((v as i64) as u64, None))
+            }
+            LayoutKind::Int(IntWidth::I32) => {
+                let b = self.mem_read(region, off, 4)?;
+                let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                Ok(((v as i64) as u64, None))
+            }
+            LayoutKind::Int(IntWidth::I64)
+            | LayoutKind::Fixed { .. }
+            | LayoutKind::Bps
+            | LayoutKind::Int(IntWidth::U64) => {
+                let b = self.mem_read(region, off, 8)?;
+                Ok((
+                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    None,
+                ))
+            }
+            LayoutKind::Int(IntWidth::U8) => Ok((self.mem_read(region, off, 1)?[0] as u64, None)),
+            LayoutKind::Int(IntWidth::U16) => {
+                let b = self.mem_read(region, off, 2)?;
+                Ok((u16::from_le_bytes([b[0], b[1]]) as u64, None))
+            }
+            LayoutKind::Int(IntWidth::U32) => {
+                let b = self.mem_read(region, off, 4)?;
+                Ok((u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64, None))
+            }
+            LayoutKind::Int(IntWidth::I128) => {
+                let b = self.mem_read(region, off, 16)?;
+                let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                let hi =
+                    u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+                Ok((lo, Some(hi)))
+            }
+            LayoutKind::Str => {
+                let b = self.mem_read(region, off, 8)?;
+                let h = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                if (h as usize) >= self.strings.len() {
+                    return Err(VmTrap::Unreachable);
+                }
+                Ok((h, None))
+            }
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[inline]
+    fn store_leaf_at(
+        &mut self,
+        region: u8,
+        off: usize,
+        kind: &LayoutKind,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(), VmTrap> {
+        match kind {
+            LayoutKind::Unit => {
+                let _ = self.mem_write(region, off, 0)?;
+                Ok(())
+            }
+            LayoutKind::Bool => {
+                self.mem_write(region, off, 1)?[0] = u8::from(lo != 0);
+                Ok(())
+            }
+            LayoutKind::Int(IntWidth::I8 | IntWidth::U8) => {
+                self.mem_write(region, off, 1)?[0] = lo as u8;
+                Ok(())
+            }
+            LayoutKind::Int(IntWidth::I16 | IntWidth::U16) => {
+                self.mem_write(region, off, 2)?
+                    .copy_from_slice(&(lo as u16).to_le_bytes());
+                Ok(())
+            }
+            LayoutKind::Int(IntWidth::I32 | IntWidth::U32) => {
+                self.mem_write(region, off, 4)?
+                    .copy_from_slice(&(lo as u32).to_le_bytes());
+                Ok(())
+            }
+            LayoutKind::Int(IntWidth::I64 | IntWidth::U64)
+            | LayoutKind::Fixed { .. }
+            | LayoutKind::Bps => {
+                self.mem_write(region, off, 8)?
+                    .copy_from_slice(&lo.to_le_bytes());
+                Ok(())
+            }
+            LayoutKind::Str => {
+                if (lo as usize) >= self.strings.len() {
+                    return Err(VmTrap::Unreachable);
+                }
+                self.mem_write(region, off, 8)?
+                    .copy_from_slice(&lo.to_le_bytes());
+                Ok(())
+            }
+            LayoutKind::Int(IntWidth::I128) => {
+                let dst = self.mem_write(region, off, 16)?;
+                dst[..8].copy_from_slice(&lo.to_le_bytes());
+                dst[8..16].copy_from_slice(&hi.to_le_bytes());
+                Ok(())
+            }
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_option_scalar(
+        &mut self,
+        opt_ptr: u64,
+        opt_lid: LayoutId,
+        val: Option<(u64, u64)>,
+    ) -> Result<(), VmTrap> {
+        let (region, off) = decode_ptr(opt_ptr)?;
+        let (opt_size, payload_off, some_kind) = {
+            let m = self.module.module();
+            let opt_lay = m.layouts.get(opt_lid as usize).ok_or(VmTrap::Unreachable)?;
+            let LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } = opt_lay.kind
+            else {
+                return Err(VmTrap::Unreachable);
+            };
+            let sk = m
+                .layouts
+                .get(some_layout as usize)
+                .ok_or(VmTrap::Unreachable)?
+                .kind
+                .clone();
+            (opt_lay.size as usize, payload_off as usize, sk)
+        };
+        match val {
+            None => self.write_init_variant(region, off, opt_size, 1, 0),
+            Some((lo, hi)) => {
+                self.write_init_variant(region, off, opt_size, 1, 1)?;
+                let dst_off = off.checked_add(payload_off).ok_or(VmTrap::Unreachable)?;
+                self.store_leaf_at(region, dst_off, &some_kind, lo, hi)
+            }
+        }
+    }
+
+    /// 结构化深度递归比对（含 `POD_BITWISE_EQ` 快速路径、动态 `Str` 内容比对、`RingBuf` FIFO 逻辑比对与和类型按当前标签比对）。
+    fn agg_eq_at(
+        &self,
+        lid: LayoutId,
+        reg_a: u8,
+        off_a: usize,
+        reg_b: u8,
+        off_b: usize,
+    ) -> Result<bool, VmTrap> {
+        let layouts = &self.module.module().layouts;
+        let lay = layouts.get(lid as usize).ok_or(VmTrap::Unreachable)?;
+        if lay.is_pod_bitwise_eq() {
+            let sa = self.mem_read(reg_a, off_a, lay.size as usize)?;
+            let sb = self.mem_read(reg_b, off_b, lay.size as usize)?;
+            return Ok(sa == sb);
+        }
+        match &lay.kind {
+            LayoutKind::Unit => Ok(true),
+            LayoutKind::Bool
+            | LayoutKind::Int(_)
+            | LayoutKind::Fixed { .. }
+            | LayoutKind::Bps => {
+                let sa = self.mem_read(reg_a, off_a, lay.size as usize)?;
+                let sb = self.mem_read(reg_b, off_b, lay.size as usize)?;
+                Ok(sa == sb)
+            }
+            LayoutKind::Str => {
+                let (ha, _) = self.load_leaf_at(reg_a, off_a, &LayoutKind::Str)?;
+                let (hb, _) = self.load_leaf_at(reg_b, off_b, &LayoutKind::Str)?;
+                if ha == hb {
+                    return Ok(true);
+                }
+                let sa = self.strings.get(ha as usize).ok_or(VmTrap::Unreachable)?;
+                let sb = self.strings.get(hb as usize).ok_or(VmTrap::Unreachable)?;
+                Ok(sa == sb)
+            }
+            LayoutKind::FixedStr { cap } => {
+                let len_a = read_u64_le(self.mem_read(reg_a, off_a, 8)?) as usize;
+                let len_b = read_u64_le(self.mem_read(reg_b, off_b, 8)?) as usize;
+                if len_a > *cap as usize || len_b > *cap as usize {
+                    return Err(VmTrap::Unreachable);
+                }
+                if len_a != len_b {
+                    return Ok(false);
+                }
+                let ba = self.mem_read(reg_a, off_a.checked_add(8).ok_or(VmTrap::Unreachable)?, len_a)?;
+                let bb = self.mem_read(reg_b, off_b.checked_add(8).ok_or(VmTrap::Unreachable)?, len_b)?;
+                Ok(ba == bb)
+            }
+            LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+                for f in fields {
+                    let fa = off_a
+                        .checked_add(f.offset as usize)
+                        .ok_or(VmTrap::Unreachable)?;
+                    let fb = off_b
+                        .checked_add(f.offset as usize)
+                        .ok_or(VmTrap::Unreachable)?;
+                    if !self.agg_eq_at(f.layout_id, reg_a, fa, reg_b, fb)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            LayoutKind::Array {
+                elem_layout,
+                cap,
+                stride,
+            } => {
+                let st = *stride as usize;
+                for i in 0..(*cap as usize) {
+                    let d = i.checked_mul(st).ok_or(VmTrap::Unreachable)?;
+                    let ea = off_a.checked_add(d).ok_or(VmTrap::Unreachable)?;
+                    let eb = off_b.checked_add(d).ok_or(VmTrap::Unreachable)?;
+                    if !self.agg_eq_at(*elem_layout, reg_a, ea, reg_b, eb)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            LayoutKind::RingBuf {
+                elem_layout,
+                cap,
+                stride,
+                slots_off,
+            } => {
+                let cap_u = *cap as usize;
+                if cap_u == 0 {
+                    return Err(VmTrap::Unreachable);
+                }
+                let head_a = read_u64_le(self.mem_read(reg_a, off_a, 8)?) as usize;
+                let len_a = read_u64_le(
+                    self.mem_read(reg_a, off_a.checked_add(8).ok_or(VmTrap::Unreachable)?, 8)?,
+                ) as usize;
+                let head_b = read_u64_le(self.mem_read(reg_b, off_b, 8)?) as usize;
+                let len_b = read_u64_le(
+                    self.mem_read(reg_b, off_b.checked_add(8).ok_or(VmTrap::Unreachable)?, 8)?,
+                ) as usize;
+                if head_a >= cap_u || len_a > cap_u || head_b >= cap_u || len_b > cap_u {
+                    return Err(VmTrap::Unreachable);
+                }
+                if len_a != len_b {
+                    return Ok(false);
+                }
+                let st = *stride as usize;
+                let so = *slots_off as usize;
+                for k in 0..len_a {
+                    let sa_idx = (head_a + k) % cap_u;
+                    let sb_idx = (head_b + k) % cap_u;
+                    let ea = off_a
+                        .checked_add(so)
+                        .and_then(|v| v.checked_add(sa_idx.checked_mul(st)?))
+                        .ok_or(VmTrap::Unreachable)?;
+                    let eb = off_b
+                        .checked_add(so)
+                        .and_then(|v| v.checked_add(sb_idx.checked_mul(st)?))
+                        .ok_or(VmTrap::Unreachable)?;
+                    if !self.agg_eq_at(*elem_layout, reg_a, ea, reg_b, eb)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } => {
+                let ta = self.read_tag_at(reg_a, off_a, lay)?;
+                let tb = self.read_tag_at(reg_b, off_b, lay)?;
+                if ta != tb {
+                    return Ok(false);
+                }
+                if ta == 0 {
+                    return Ok(true);
+                }
+                let pa = off_a
+                    .checked_add(*payload_off as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                let pb = off_b
+                    .checked_add(*payload_off as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                self.agg_eq_at(*some_layout, reg_a, pa, reg_b, pb)
+            }
+            LayoutKind::Result {
+                payload_off,
+                ok_layout,
+                err_layout,
+            } => {
+                let ta = self.read_tag_at(reg_a, off_a, lay)?;
+                let tb = self.read_tag_at(reg_b, off_b, lay)?;
+                if ta != tb {
+                    return Ok(false);
+                }
+                let inner_lid = if ta == 0 { *ok_layout } else { *err_layout };
+                let pa = off_a
+                    .checked_add(*payload_off as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                let pb = off_b
+                    .checked_add(*payload_off as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                self.agg_eq_at(inner_lid, reg_a, pa, reg_b, pb)
+            }
+            LayoutKind::Enum {
+                payload_off,
+                variants,
+                ..
+            }
+            | LayoutKind::StateMachine {
+                payload_off,
+                variants,
+                ..
+            }
+            | LayoutKind::StateMachineEvent {
+                payload_off,
+                variants,
+                ..
+            } => {
+                let ta = self.read_tag_at(reg_a, off_a, lay)?;
+                let tb = self.read_tag_at(reg_b, off_b, lay)?;
+                if ta != tb {
+                    return Ok(false);
+                }
+                let var = variants.get(ta as usize).ok_or(VmTrap::Unreachable)?;
+                let base_a = off_a
+                    .checked_add(*payload_off as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                let base_b = off_b
+                    .checked_add(*payload_off as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                for f in &var.fields {
+                    let fa = base_a
+                        .checked_add(f.offset as usize)
+                        .ok_or(VmTrap::Unreachable)?;
+                    let fb = base_b
+                        .checked_add(f.offset as usize)
+                        .ok_or(VmTrap::Unreachable)?;
+                    if !self.agg_eq_at(f.layout_id, reg_a, fa, reg_b, fb)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            LayoutKind::StateMachineError { str_layout } => {
+                let ta = self.read_tag_at(reg_a, off_a, lay)?;
+                let tb = self.read_tag_at(reg_b, off_b, lay)?;
+                if ta != tb {
+                    return Ok(false);
+                }
+                let fa0 = off_a.checked_add(8).ok_or(VmTrap::Unreachable)?;
+                let fb0 = off_b.checked_add(8).ok_or(VmTrap::Unreachable)?;
+                if !self.agg_eq_at(*str_layout, reg_a, fa0, reg_b, fb0)? {
+                    return Ok(false);
+                }
+                if ta == 1 {
+                    return Ok(true);
+                }
+                let fa1 = off_a.checked_add(16).ok_or(VmTrap::Unreachable)?;
+                let fb1 = off_b.checked_add(16).ok_or(VmTrap::Unreachable)?;
+                self.agg_eq_at(*str_layout, reg_a, fa1, reg_b, fb1)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slice_eq(&self, elem_lid: LayoutId, a_bits: u64, b_bits: u64) -> Result<bool, VmTrap> {
+        let (ra, la, oa) = decode_slice(a_bits)?;
+        let (rb, lb, ob) = decode_slice(b_bits)?;
+        if la != lb {
+            return Ok(false);
+        }
+        if la == 0 {
+            return Ok(true);
+        }
+        let el = self
+            .module
+            .module()
+            .layouts
+            .get(elem_lid as usize)
+            .ok_or(VmTrap::Unreachable)?;
+        let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
+            .ok_or(VmTrap::Unreachable)?;
+        if el.is_pod_bitwise_eq() && (el.size as usize) == stride {
+            let total = la.checked_mul(stride).ok_or(VmTrap::Unreachable)?;
+            let sa = self.mem_read(ra, oa, total)?;
+            let sb = self.mem_read(rb, ob, total)?;
+            return Ok(sa == sb);
+        }
+        for i in 0..la {
+            let d = i.checked_mul(stride).ok_or(VmTrap::Unreachable)?;
+            let ea = oa.checked_add(d).ok_or(VmTrap::Unreachable)?;
+            let eb = ob.checked_add(d).ok_or(VmTrap::Unreachable)?;
+            if !self.agg_eq_at(elem_lid, ra, ea, rb, eb)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+// ==================== 帧执行上下文与热点分发循环 ====================
+
+struct RingBufMeta {
+    cap: usize,
+    stride: usize,
+    slots_off: usize,
+    elem_size: usize,
+    leaf_kind: Option<LayoutKind>,
+}
+
+struct FrameCtx<'a> {
+    vm: &'a mut Vm,
+    f_idx: usize,
+    reg_base: usize,
+    frame_base: usize,
+    host: &'a mut dyn HostHandler,
+}
+
+impl FrameCtx<'_> {
+    fn wrap_trap(&self, trap: VmTrap, pc: usize) -> VmTrapError {
+        let f = &self.vm.module.module().functions[self.f_idx];
+        VmTrapError {
+            trap,
+            backtrace: vec![TrapFrame {
+                fn_name: f.name.clone(),
+                file: f.file.clone(),
+                line: f.lookup_line(pc),
+                pc,
+            }],
+        }
+    }
+
+    fn append_frame(&self, mut err: VmTrapError, pc: usize) -> VmTrapError {
+        let f = &self.vm.module.module().functions[self.f_idx];
+        err.backtrace.push(TrapFrame {
+            fn_name: f.name.clone(),
+            file: f.file.clone(),
+            line: f.lookup_line(pc),
+            pc,
+        });
+        err
+    }
+
+    #[inline(always)]
+    fn get_reg_fast(&self, r: u16) -> u64 {
+        let slice: &[u64; 256] = self.vm.reg_stack[self.reg_base..self.reg_base + 256]
+            .try_into()
+            .unwrap();
+        slice[(r as u8) as usize]
+    }
+
+    #[inline(always)]
+    fn set_reg_fast(&mut self, r: u16, v: u64) {
+        let slice: &mut [u64; 256] = (&mut self.vm.reg_stack[self.reg_base..self.reg_base + 256])
+            .try_into()
+            .unwrap();
+        slice[(r as u8) as usize] = v;
+    }
+
+    /// 快速路径：`<= 256` 寄存器函数热分发循环。
+    fn run_loop_fast<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+        &mut self,
+    ) -> Result<RawRet, VmTrapError> {
+        let mut pc: usize = 0;
+        let mut since_safepoint: u64 = 0;
+        loop {
+            let ins = {
+                let code = &self.vm.module.module().functions[self.f_idx].code;
+                match code.get(pc) {
+                    Some(&i) => i,
+                    None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                }
+            };
+            if CHECK_FUEL {
+                since_safepoint = since_safepoint.saturating_add(1);
+            }
+            if TRACK_STATS {
+                self.vm.stats.instructions_executed =
+                    self.vm.stats.instructions_executed.saturating_add(1);
+            }
+
+            let op = (ins >> 56) as u8;
+            match op {
+                // ---- 超热 64 位整数 / 定点运算与循环融合 ----
+                0x10 => {
+                    // AddI64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    match va.checked_add(vb) {
+                        Some(r) => self.set_reg_fast(dst, r as u64),
+                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
+                    }
+                    pc += 1;
+                }
+                0x11 => {
+                    // SubI64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    match va.checked_sub(vb) {
+                        Some(r) => self.set_reg_fast(dst, r as u64),
+                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
+                    }
+                    pc += 1;
+                }
+                0x12 => {
+                    // MulI64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    match va.checked_mul(vb) {
+                        Some(r) => self.set_reg_fast(dst, r as u64),
+                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
+                    }
+                    pc += 1;
+                }
+                0x13 => {
+                    // DivI64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    if vb == 0 {
+                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                    }
+                    match va.checked_div(vb) {
+                        Some(r) => self.set_reg_fast(dst, r as u64),
+                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
+                    }
+                    pc += 1;
+                }
+                0x14 => {
+                    // RemI64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    if vb == 0 {
+                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                    }
+                    match va.checked_rem(vb) {
+                        Some(r) => self.set_reg_fast(dst, r as u64),
+                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
+                    }
+                    pc += 1;
+                }
+                0x15 => {
+                    // NegI64
+                    let (aux, dst, a, _) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    match va.checked_neg() {
+                        Some(r) => self.set_reg_fast(dst, r as u64),
+                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
+                    }
+                    pc += 1;
+                }
+                0x16 => {
+                    // AddU64
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    match va.checked_add(vb) {
+                        Some(r) => self.set_reg_fast(dst, r),
+                        None => return Err(self.wrap_trap(VmTrap::IntOverflow, pc)),
+                    }
+                    pc += 1;
+                }
+                0x17 => {
+                    // SubU64
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    match va.checked_sub(vb) {
+                        Some(r) => self.set_reg_fast(dst, r),
+                        None => return Err(self.wrap_trap(VmTrap::IntOverflow, pc)),
+                    }
+                    pc += 1;
+                }
+                0x18 => {
+                    // MulU64
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    match va.checked_mul(vb) {
+                        Some(r) => self.set_reg_fast(dst, r),
+                        None => return Err(self.wrap_trap(VmTrap::IntOverflow, pc)),
+                    }
+                    pc += 1;
+                }
+                0x19 => {
+                    // DivU64
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    if vb == 0 {
+                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                    }
+                    self.set_reg_fast(dst, va / vb);
+                    pc += 1;
+                }
+                0x1A => {
+                    // RemU64
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    if vb == 0 {
+                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                    }
+                    self.set_reg_fast(dst, va % vb);
+                    pc += 1;
+                }
+                0x1B => {
+                    // MulPriceQty
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    let scaled = ((va as i128) * (vb as i128)) / 100_000_000_i128;
+                    if let Ok(r) = i64::try_from(scaled) {
+                        self.set_reg_fast(dst, r as u64);
+                        pc += 1;
+                    } else {
+                        return Err(self.wrap_trap(VmTrap::FixedOverflow, pc));
+                    }
+                }
+                0x1C => {
+                    // MulFixedBps
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    let scaled = ((va as i128) * (vb as i128)) / 10_000_i128;
+                    if let Ok(r) = i64::try_from(scaled) {
+                        self.set_reg_fast(dst, r as u64);
+                        pc += 1;
+                    } else {
+                        return Err(self.wrap_trap(VmTrap::FixedOverflow, pc));
+                    }
+                }
+                0x01 => {
+                    // Mov
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    let v = self.get_reg_fast(a);
+                    self.set_reg_fast(dst, v);
+                    pc += 1;
+                }
+                0x03 => {
+                    // ConstBool
+                    let (_, dst, imm) = dec_ri(ins);
+                    self.set_reg_fast(dst, imm as u64);
+                    pc += 1;
+                }
+                0x04 => {
+                    // ConstI32Sign
+                    let (_, dst, imm) = dec_ri(ins);
+                    self.set_reg_fast(dst, ((imm as i32) as i64) as u64);
+                    pc += 1;
+                }
+                0x05 => {
+                    // ConstU32Zero
+                    let (_, dst, imm) = dec_ri(ins);
+                    self.set_reg_fast(dst, imm as u64);
+                    pc += 1;
+                }
+                0x06 => {
+                    // Const64
+                    let (_, dst, idx) = dec_ri(ins);
+                    let v = *self
+                        .vm
+                        .module
+                        .module()
+                        .const64
+                        .get(idx as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    self.set_reg_fast(dst, v);
+                    pc += 1;
+                }
+                0x08 => {
+                    // ConstStr
+                    let (_, dst, idx) = dec_ri(ins);
+                    self.set_reg_fast(dst, idx as u64);
+                    pc += 1;
+                }
+                0x09 | 0x0A => {
+                    // AsConstPtr | AsStateView（句柄位级透传，零开销）
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    let v = self.get_reg_fast(a);
+                    self.set_reg_fast(dst, v);
+                    pc += 1;
+                }
+                0x32 => {
+                    // CmpI64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    let res = eval_cmp_i64(aux, va, vb);
+                    self.set_reg_fast(dst, u64::from(res));
+                    pc += 1;
+                }
+                0x33 => {
+                    // CmpU64
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    let res = eval_cmp_u64(aux, va, vb);
+                    self.set_reg_fast(dst, u64::from(res));
+                    pc += 1;
+                }
+                0x40 => {
+                    // Jmp
+                    let (_, _, imm) = dec_ri(ins);
+                    let target = rel_target(pc, imm as i32)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    if CHECK_FUEL && target <= pc {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
+                    pc = target;
+                }
+                0x41 => {
+                    // BrIfTrue
+                    let (rel, a, _) = dec_br(ins);
+                    if self.get_reg_fast(a) != 0 {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x42 => {
+                    // BrIfFalse
+                    let (rel, a, _) = dec_br(ins);
+                    if self.get_reg_fast(a) == 0 {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x43..=0x48 => {
+                    // JmpIf{Eq,Ne,Lt,Le,Gt,Ge}I64
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    if eval_cmp_i64(op - 0x43, va, vb) {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x49..=0x4E => {
+                    // JmpIf{Eq,Ne,Lt,Le,Gt,Ge}U64
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    if eval_cmp_u64(op - 0x49, va, vb) {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x4F => {
+                    // LoopIncLtI64（先判 va < vb 再安全 +1，I64::MAX 零溢出闭环 C-02 / T2-26）
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_fast(a) as i64;
+                    let vb = self.get_reg_fast(b) as i64;
+                    if va < vb {
+                        let next = va.wrapping_add(1);
+                        self.set_reg_fast(a, next as u64);
+                        if next < vb {
+                            let target = rel_target(pc, rel)
+                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                            if CHECK_FUEL && target <= pc {
+                                self.charge_fuel(&mut since_safepoint, pc)?;
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
+                    pc += 1;
+                }
+                0x50 => {
+                    // LoopIncLtU64（先判 va < vb 再安全 +1，U64::MAX 零溢出）
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_fast(a);
+                    let vb = self.get_reg_fast(b);
+                    if va < vb {
+                        let next = va.wrapping_add(1);
+                        self.set_reg_fast(a, next);
+                        if next < vb {
+                            let target = rel_target(pc, rel)
+                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                            if CHECK_FUEL && target <= pc {
+                                self.charge_fuel(&mut since_safepoint, pc)?;
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
+                    pc += 1;
+                }
+                0x51 => {
+                    // JumpTable
+                    let (_, dst, jt_idx) = dec_ri(ins);
+                    let idx = self.get_reg_fast(dst) as usize;
+                    let target = self
+                        .vm
+                        .module
+                        .module()
+                        .jump_tables
+                        .get(jt_idx as usize)
+                        .and_then(|jt| jt.get(idx))
+                        .copied()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                        as usize;
+                    if CHECK_FUEL && target <= pc {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
+                    pc = target;
+                }
+                0x58 => {
+                    // FrameSlotPtr
+                    let (_, dst, slot_idx) = dec_ri(ins);
+                    let slot_off = self.vm.module.module().functions[self.f_idx]
+                        .frame_slots
+                        .get(slot_idx as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                        .offset as usize;
+                    let abs = self
+                        .frame_base
+                        .checked_add(slot_off)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    self.set_reg_fast(dst, encode_ptr(REGION_STACK, abs));
+                    pc += 1;
+                }
+                0x59 | 0x5A => {
+                    // FieldMutPtr | FieldConstPtr
+                    let (dst, base, off24) = dec_ptr_off(ins);
+                    let ptr = self.get_reg_fast(base);
+                    let (region, off) =
+                        decode_ptr(ptr).map_err(|t| self.wrap_trap(t, pc))?;
+                    let new_off = off
+                        .checked_add(off24 as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    self.set_reg_fast(dst, encode_ptr(region, new_off));
+                    pc += 1;
+                }
+                0x60 => {
+                    // LoadBoolOff
+                    let (dst, base, off24) = dec_ptr_off(ins);
+                    let (region, off) = decode_ptr(self.get_reg_fast(base))
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    let abs = off
+                        .checked_add(off24 as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let b = self
+                        .vm
+                        .mem_read(region, abs, 1)
+                        .map_err(|t| self.wrap_trap(t, pc))?[0];
+                    if b > 1 {
+                        return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                    }
+                    self.set_reg_fast(dst, b as u64);
+                    pc += 1;
+                }
+                0x64 | 0x68 => {
+                    // LoadI64Off | LoadU64Off（热路径内联零分发）
+                    let (dst, base, off24) = dec_ptr_off(ins);
+                    let (region, off) = decode_ptr(self.get_reg_fast(base))
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    let abs = off
+                        .checked_add(off24 as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let b = self
+                        .vm
+                        .mem_read(region, abs, 8)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    self.set_reg_fast(dst, read_u64_le(b));
+                    pc += 1;
+                }
+                0x6F | 0x73 => {
+                    // StoreI64Off | StoreU64Off
+                    let (val_r, base, off24) = dec_ptr_off(ins);
+                    let (region, off) = decode_ptr(self.get_reg_fast(base))
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    let abs = off
+                        .checked_add(off24 as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let v = self.get_reg_fast(val_r);
+                    self.vm
+                        .mem_write_copy(region, abs, &v.to_le_bytes())
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    pc += 1;
+                }
+                0x78 => {
+                    // ReadTag
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    let ptr = self.get_reg_fast(a);
+                    let (region, off) =
+                        decode_ptr(ptr).map_err(|t| self.wrap_trap(t, pc))?;
+                    let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let lay = &self.vm.module.module().layouts[lid as usize];
+                    let tag = self
+                        .vm
+                        .read_tag_at(region, off, lay)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    self.set_reg_fast(dst, tag);
+                    pc += 1;
+                }
+                0x79 => {
+                    // InitVariant
+                    let (_, dst, var_idx) = dec_ri(ins);
+                    let ptr = self.get_reg_fast(dst);
+                    let (region, off) =
+                        decode_ptr(ptr).map_err(|t| self.wrap_trap(t, pc))?;
+                    let (sz, tb) = {
+                        let m = self.vm.module.module();
+                        let lid = m.functions[self.f_idx].reg_types[dst as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let lay = &m.layouts[lid as usize];
+                        (
+                            lay.size as usize,
+                            lay.sum_tag_bytes()
+                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?,
+                        )
+                    };
+                    self.vm
+                        .write_init_variant(region, off, sz, tb, var_idx)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    pc += 1;
+                }
+                0x81 | 0x82 => {
+                    // ElemMutPtr | ElemConstPtr（热路径数组/Slice 索引内联）
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let idx = self.get_reg_fast(b);
+                    let base_val = self.get_reg_fast(a);
+                    let at = self.vm.module.module().functions[self.f_idx].reg_types[a as usize];
+                    let ptr_bits = self
+                        .eval_elem_ptr(at, base_val, idx)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    self.set_reg_fast(dst, ptr_bits);
+                    pc += 1;
+                }
+                0xA0 => {
+                    // Call（热路径零堆分配直通调用）
+                    let (dst, arg_base, fn_id) = dec_call(ins);
+                    if CHECK_FUEL {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
+                    let (pslots, ret_rt) = {
+                        let callee = self
+                            .vm
+                            .module
+                            .module()
+                            .functions
+                            .get(fn_id as usize)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        (callee.param_reg_slots as usize, callee.ret_reg_ty)
+                    };
+                    let ret = self
+                        .vm
+                        .exec_subcall::<CHECK_FUEL, TRACK_STATS>(
+                            fn_id,
+                            self.reg_base + arg_base as usize,
+                            pslots,
+                            self.host,
+                        )
+                        .map_err(|e| self.append_frame(e, pc))?;
+                    match (ret_rt, ret) {
+                        (RegTy::Void, RawRet::Void) => {}
+                        (RegTy::I128Lo, RawRet::I128(lo, hi)) => {
+                            self.set_reg_fast(dst, lo);
+                            self.set_reg_fast(dst + 1, hi);
+                        }
+                        (_, RawRet::Val(v)) => {
+                            self.set_reg_fast(dst, v);
+                        }
+                        _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                    }
+                    pc += 1;
+                }
+                0xA2 => {
+                    // Ret
+                    let (_, _, a, _) = dec_rrr(ins);
+                    return Ok(RawRet::Val(self.get_reg_fast(a)));
+                }
+                0xA3 => {
+                    // RetI128
+                    let (_, _, a, _) = dec_rrr(ins);
+                    return Ok(RawRet::I128(
+                        self.get_reg_fast(a),
+                        self.get_reg_fast(a + 1),
+                    ));
+                }
+                0xA4 => {
+                    // RetVoid
+                    return Ok(RawRet::Void);
+                }
+                // 其余非常驻热点指令委派冷路径助手（保持热循环 I-cache 极度紧凑）
+                _ => {
+                    self.exec_cold_op_fast(op, ins, pc)?;
+                    pc += 1;
+                }
+            }
+        }
+    }
+
+    /// 通用宽路径：`> 256` 寄存器大函数安全分发循环（功能与快速路径 100% 等价）。
+    fn run_loop_wide<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+        &mut self,
+        num_regs: usize,
+    ) -> Result<RawRet, VmTrapError> {
+        let mut pc: usize = 0;
+        let mut since_safepoint: u64 = 0;
+        loop {
+            let ins = {
+                let code = &self.vm.module.module().functions[self.f_idx].code;
+                match code.get(pc) {
+                    Some(&i) => i,
+                    None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                }
+            };
+            if CHECK_FUEL {
+                since_safepoint = since_safepoint.saturating_add(1);
+            }
+            if TRACK_STATS {
+                self.vm.stats.instructions_executed =
+                    self.vm.stats.instructions_executed.saturating_add(1);
+            }
+
+            let op = (ins >> 56) as u8;
+            match op {
+                0x40 => {
+                    let (_, _, imm) = dec_ri(ins);
+                    let target = rel_target(pc, imm as i32)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    if CHECK_FUEL && target <= pc {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
+                    pc = target;
+                }
+                0x41 => {
+                    let (rel, a, _) = dec_br(ins);
+                    let va = self.get_reg_wide(a, num_regs, pc)?;
+                    if va != 0 {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x42 => {
+                    let (rel, a, _) = dec_br(ins);
+                    let va = self.get_reg_wide(a, num_regs, pc)?;
+                    if va == 0 {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x43..=0x48 => {
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                    let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                    if eval_cmp_i64(op - 0x43, va, vb) {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x49..=0x4E => {
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_wide(a, num_regs, pc)?;
+                    let vb = self.get_reg_wide(b, num_regs, pc)?;
+                    if eval_cmp_u64(op - 0x49, va, vb) {
+                        let target = rel_target(pc, rel)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel(&mut since_safepoint, pc)?;
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x4F => {
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                    let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                    if va < vb {
+                        let next = va.wrapping_add(1);
+                        self.set_reg_wide(a, next as u64, num_regs, pc)?;
+                        if next < vb {
+                            let target = rel_target(pc, rel)
+                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                            if CHECK_FUEL && target <= pc {
+                                self.charge_fuel(&mut since_safepoint, pc)?;
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
+                    pc += 1;
+                }
+                0x50 => {
+                    let (rel, a, b) = dec_br(ins);
+                    let va = self.get_reg_wide(a, num_regs, pc)?;
+                    let vb = self.get_reg_wide(b, num_regs, pc)?;
+                    if va < vb {
+                        let next = va.wrapping_add(1);
+                        self.set_reg_wide(a, next, num_regs, pc)?;
+                        if next < vb {
+                            let target = rel_target(pc, rel)
+                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                            if CHECK_FUEL && target <= pc {
+                                self.charge_fuel(&mut since_safepoint, pc)?;
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
+                    pc += 1;
+                }
+                0x51 => {
+                    let (_, dst, jt_idx) = dec_ri(ins);
+                    let idx = self.get_reg_wide(dst, num_regs, pc)? as usize;
+                    let target = self
+                        .vm
+                        .module
+                        .module()
+                        .jump_tables
+                        .get(jt_idx as usize)
+                        .and_then(|jt| jt.get(idx))
+                        .copied()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                        as usize;
+                    if CHECK_FUEL && target <= pc {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
+                    pc = target;
+                }
+                0xA0 => {
+                    let (dst, arg_base, fn_id) = dec_call(ins);
+                    if CHECK_FUEL {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
+                    let (pslots, ret_rt) = {
+                        let callee = self
+                            .vm
+                            .module
+                            .module()
+                            .functions
+                            .get(fn_id as usize)
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        (callee.param_reg_slots as usize, callee.ret_reg_ty)
+                    };
+                    let ret = self
+                        .vm
+                        .exec_subcall::<CHECK_FUEL, TRACK_STATS>(
+                            fn_id,
+                            self.reg_base + arg_base as usize,
+                            pslots,
+                            self.host,
+                        )
+                        .map_err(|e| self.append_frame(e, pc))?;
+                    match (ret_rt, ret) {
+                        (RegTy::Void, RawRet::Void) => {}
+                        (RegTy::I128Lo, RawRet::I128(lo, hi)) => {
+                            self.set_reg_wide(dst, lo, num_regs, pc)?;
+                            self.set_reg_wide(dst + 1, hi, num_regs, pc)?;
+                        }
+                        (_, RawRet::Val(v)) => {
+                            self.set_reg_wide(dst, v, num_regs, pc)?;
+                        }
+                        _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                    }
+                    pc += 1;
+                }
+                0xA2 => {
+                    let (_, _, a, _) = dec_rrr(ins);
+                    return Ok(RawRet::Val(self.get_reg_wide(a, num_regs, pc)?));
+                }
+                0xA3 => {
+                    let (_, _, a, _) = dec_rrr(ins);
+                    return Ok(RawRet::I128(
+                        self.get_reg_wide(a, num_regs, pc)?,
+                        self.get_reg_wide(a + 1, num_regs, pc)?,
+                    ));
+                }
+                0xA4 => return Ok(RawRet::Void),
+                _ => {
+                    self.exec_non_branch_op(op, ins, pc, num_regs)?;
+                    pc += 1;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get_reg_wide(&self, r: u16, num_regs: usize, pc: usize) -> Result<u64, VmTrapError> {
+        let ri = r as usize;
+        if ri >= num_regs {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        }
+        self.vm
+            .reg_stack
+            .get(self.reg_base + ri)
+            .copied()
+            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))
+    }
+
+    #[inline(always)]
+    fn set_reg_wide(
+        &mut self,
+        r: u16,
+        v: u64,
+        num_regs: usize,
+        pc: usize,
+    ) -> Result<(), VmTrapError> {
+        let ri = r as usize;
+        if ri >= num_regs {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        }
+        if let Some(slot) = self.vm.reg_stack.get_mut(self.reg_base + ri) {
+            *slot = v;
+            Ok(())
+        } else {
+            Err(self.wrap_trap(VmTrap::Unreachable, pc))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn charge_fuel(&mut self, since_safepoint: &mut u64, pc: usize) -> Result<(), VmTrapError> {
+        let cost = (*since_safepoint).max(1);
+        *since_safepoint = 0;
+        if self.vm.fuel_remaining < cost {
+            self.vm.fuel_remaining = 0;
+            return Err(self.wrap_trap(VmTrap::OutOfFuel, pc));
+        }
+        self.vm.fuel_remaining -= cost;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn eval_elem_ptr(&self, at: RegTy, base_val: u64, idx: u64) -> Result<u64, VmTrap> {
+        let m = self.vm.module.module();
+        match at {
+            RegTy::Slice(elid) => {
+                let (region, len, off) = decode_slice(base_val)?;
+                if idx >= len as u64 {
+                    return Err(VmTrap::IndexOutOfBounds);
+                }
+                let el = m.layouts.get(elid as usize).ok_or(VmTrap::Unreachable)?;
+                let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
+                    .ok_or(VmTrap::Unreachable)?;
+                let elem_off = (idx as usize)
+                    .checked_mul(stride)
+                    .and_then(|d| off.checked_add(d))
+                    .ok_or(VmTrap::Unreachable)?;
+                Ok(encode_ptr(region, elem_off))
+            }
+            RegTy::MutPtr(lid) | RegTy::ConstPtr(lid) | RegTy::StateView(lid) => {
+                let (region, off) = decode_ptr(base_val)?;
+                let lay = m.layouts.get(lid as usize).ok_or(VmTrap::Unreachable)?;
+                let LayoutKind::Array { cap, stride, .. } = lay.kind else {
+                    return Err(VmTrap::Unreachable);
+                };
+                if idx >= cap as u64 {
+                    return Err(VmTrap::IndexOutOfBounds);
+                }
+                let elem_off = (idx as usize)
+                    .checked_mul(stride as usize)
+                    .and_then(|d| off.checked_add(d))
+                    .ok_or(VmTrap::Unreachable)?;
+                Ok(encode_ptr(region, elem_off))
+            }
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_cold_op_fast(&mut self, op: u8, ins: u64, pc: usize) -> Result<(), VmTrapError> {
+        let num_regs = self.vm.module.module().functions[self.f_idx].reg_types.len();
+        self.exec_non_branch_op(op, ins, pc, num_regs)
+    }
+
+    /// 全部非分支通用指令执行（复用于快速路径的冷分支与宽路径全量指令）。
+    fn exec_non_branch_op(
+        &mut self,
+        op: u8,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let Some(opcode) = Opcode::from_u8(op) else {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        };
+        match opcode {
+            Opcode::Nop => Ok(()),
+            Opcode::Mov => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let v = self.get_reg_wide(a, num_regs, pc)?;
+                self.set_reg_wide(dst, v, num_regs, pc)
+            }
+            Opcode::MovI128 => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let lo = self.get_reg_wide(a, num_regs, pc)?;
+                let hi = self.get_reg_wide(a + 1, num_regs, pc)?;
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                self.set_reg_wide(dst + 1, hi, num_regs, pc)
+            }
+            Opcode::ConstBool => {
+                let (_, dst, imm) = dec_ri(ins);
+                self.set_reg_wide(dst, imm as u64, num_regs, pc)
+            }
+            Opcode::ConstI32Sign => {
+                let (_, dst, imm) = dec_ri(ins);
+                self.set_reg_wide(dst, ((imm as i32) as i64) as u64, num_regs, pc)
+            }
+            Opcode::ConstU32Zero => {
+                let (_, dst, imm) = dec_ri(ins);
+                self.set_reg_wide(dst, imm as u64, num_regs, pc)
+            }
+            Opcode::Const64 => {
+                let (_, dst, idx) = dec_ri(ins);
+                let v = *self
+                    .vm
+                    .module
+                    .module()
+                    .const64
+                    .get(idx as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.set_reg_wide(dst, v, num_regs, pc)
+            }
+            Opcode::ConstI128 => {
+                let (_, dst, idx) = dec_ri(ins);
+                let v = *self
+                    .vm
+                    .module
+                    .module()
+                    .const128
+                    .get(idx as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let (lo, hi) = split_i128(v);
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                self.set_reg_wide(dst + 1, hi, num_regs, pc)
+            }
+            Opcode::ConstStr => {
+                let (_, dst, idx) = dec_ri(ins);
+                if (idx as usize) >= self.vm.strings.len() {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                }
+                self.set_reg_wide(dst, idx as u64, num_regs, pc)
+            }
+            Opcode::AsConstPtr | Opcode::AsStateView => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let v = self.get_reg_wide(a, num_regs, pc)?;
+                self.set_reg_wide(dst, v, num_regs, pc)
+            }
+            Opcode::AddI64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                let r = va
+                    .checked_add(vb)
+                    .ok_or_else(|| self.wrap_trap(i64_ovf_trap(aux), pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::SubI64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                let r = va
+                    .checked_sub(vb)
+                    .ok_or_else(|| self.wrap_trap(i64_ovf_trap(aux), pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::MulI64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                let r = va
+                    .checked_mul(vb)
+                    .ok_or_else(|| self.wrap_trap(i64_ovf_trap(aux), pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::DivI64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                if vb == 0 {
+                    return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                }
+                let r = va
+                    .checked_div(vb)
+                    .ok_or_else(|| self.wrap_trap(i64_ovf_trap(aux), pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::RemI64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                if vb == 0 {
+                    return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                }
+                let r = va
+                    .checked_rem(vb)
+                    .ok_or_else(|| self.wrap_trap(i64_ovf_trap(aux), pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::NegI64 => {
+                let (aux, dst, a, _) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let r = va
+                    .checked_neg()
+                    .ok_or_else(|| self.wrap_trap(i64_ovf_trap(aux), pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::AddU64 => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let r = va
+                    .checked_add(vb)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::IntOverflow, pc))?;
+                self.set_reg_wide(dst, r, num_regs, pc)
+            }
+            Opcode::SubU64 => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let r = va
+                    .checked_sub(vb)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::IntOverflow, pc))?;
+                self.set_reg_wide(dst, r, num_regs, pc)
+            }
+            Opcode::MulU64 => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let r = va
+                    .checked_mul(vb)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::IntOverflow, pc))?;
+                self.set_reg_wide(dst, r, num_regs, pc)
+            }
+            Opcode::DivU64 => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                if vb == 0 {
+                    return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                }
+                self.set_reg_wide(dst, va / vb, num_regs, pc)
+            }
+            Opcode::RemU64 => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                if vb == 0 {
+                    return Err(self.wrap_trap(VmTrap::DivByZero, pc));
+                }
+                self.set_reg_wide(dst, va % vb, num_regs, pc)
+            }
+            Opcode::MulPriceQty => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                let scaled = ((va as i128) * (vb as i128)) / 100_000_000_i128;
+                let r = i64::try_from(scaled)
+                    .map_err(|_| self.wrap_trap(VmTrap::FixedOverflow, pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::MulFixedBps => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                let scaled = ((va as i128) * (vb as i128)) / 10_000_i128;
+                let r = i64::try_from(scaled)
+                    .map_err(|_| self.wrap_trap(VmTrap::FixedOverflow, pc))?;
+                self.set_reg_wide(dst, r as u64, num_regs, pc)
+            }
+            Opcode::FixedFromInt => {
+                let (scale, dst, a, _) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+                let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let factor = 10_i64.pow(scale as u32);
+                let res = va.checked_mul(factor).map(|v| (v as u64, 0));
+                self.vm
+                    .write_option_scalar(dst_ptr, opt_lid, res)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+
+            // ---- 窄位宽整数、全方法族、I128 与转换 ----
+            Opcode::IntBinNarrow => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let aop = ArithOp::from_u8(aux >> 4)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let w = code_to_int_width(aux & 0x0F)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let r = eval_narrow_bin(w, aop, va, vb).map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, r, num_regs, pc)
+            }
+            Opcode::IntNegNarrow => {
+                let (aux, dst, a, _) = dec_rrr(ins);
+                let w = code_to_int_width(aux)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let r = eval_narrow_neg(w, va).map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, r, num_regs, pc)
+            }
+            Opcode::IntMethod => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let mop = IntMethodOp::from_u8(aux >> 4)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let w = code_to_int_width(aux & 0x0F)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = if mop == IntMethodOp::SatAbs {
+                    0
+                } else {
+                    self.get_reg_wide(b, num_regs, pc)?
+                };
+                let r = eval_int_method(w, mop, va, vb).map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, r, num_regs, pc)
+            }
+            Opcode::IntCheckedBin => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let aop = ArithOp::from_u8(aux >> 4)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let w = code_to_int_width(aux & 0x0F)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+                let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let res = eval_int_checked_bin(w, aop, va, vb).map(|v| (v, 0));
+                self.vm
+                    .write_option_scalar(dst_ptr, opt_lid, res)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::IntCheckedAbs => {
+                let (aux, dst, a, _) = dec_rrr(ins);
+                let w = code_to_int_width(aux)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+                let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let res = eval_int_checked_abs(w, va).map(|v| (v, 0));
+                self.vm
+                    .write_option_scalar(dst_ptr, opt_lid, res)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::I128Bin => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let aop = ArithOp::from_u8(aux)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = combine_i128(
+                    self.get_reg_wide(a, num_regs, pc)?,
+                    self.get_reg_wide(a + 1, num_regs, pc)?,
+                );
+                let vb = combine_i128(
+                    self.get_reg_wide(b, num_regs, pc)?,
+                    self.get_reg_wide(b + 1, num_regs, pc)?,
+                );
+                let r = match aop {
+                    ArithOp::Add => va.checked_add(vb).ok_or(VmTrap::IntOverflow),
+                    ArithOp::Sub => va.checked_sub(vb).ok_or(VmTrap::IntOverflow),
+                    ArithOp::Mul => va.checked_mul(vb).ok_or(VmTrap::IntOverflow),
+                    ArithOp::Div => {
+                        if vb == 0 {
+                            Err(VmTrap::DivByZero)
+                        } else {
+                            va.checked_div(vb).ok_or(VmTrap::IntOverflow)
+                        }
+                    }
+                    ArithOp::Rem => {
+                        if vb == 0 {
+                            Err(VmTrap::DivByZero)
+                        } else {
+                            va.checked_rem(vb).ok_or(VmTrap::IntOverflow)
+                        }
+                    }
+                }
+                .map_err(|t| self.wrap_trap(t, pc))?;
+                let (lo, hi) = split_i128(r);
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                self.set_reg_wide(dst + 1, hi, num_regs, pc)
+            }
+            Opcode::I128Neg => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let va = combine_i128(
+                    self.get_reg_wide(a, num_regs, pc)?,
+                    self.get_reg_wide(a + 1, num_regs, pc)?,
+                );
+                let r = va
+                    .checked_neg()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::IntOverflow, pc))?;
+                let (lo, hi) = split_i128(r);
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                self.set_reg_wide(dst + 1, hi, num_regs, pc)
+            }
+            Opcode::I128Cmp => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = combine_i128(
+                    self.get_reg_wide(a, num_regs, pc)?,
+                    self.get_reg_wide(a + 1, num_regs, pc)?,
+                );
+                let vb = combine_i128(
+                    self.get_reg_wide(b, num_regs, pc)?,
+                    self.get_reg_wide(b + 1, num_regs, pc)?,
+                );
+                let cond = CmpCond::from_u8(aux)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let res = match cond {
+                    CmpCond::Eq => va == vb,
+                    CmpCond::Ne => va != vb,
+                    CmpCond::Lt => va < vb,
+                    CmpCond::Le => va <= vb,
+                    CmpCond::Gt => va > vb,
+                    CmpCond::Ge => va >= vb,
+                };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+            Opcode::I128Method => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let mop = IntMethodOp::from_u8(aux)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = combine_i128(
+                    self.get_reg_wide(a, num_regs, pc)?,
+                    self.get_reg_wide(a + 1, num_regs, pc)?,
+                );
+                let r = match mop {
+                    IntMethodOp::SatAbs => Ok(va.saturating_abs()),
+                    _ => {
+                        let vb = combine_i128(
+                            self.get_reg_wide(b, num_regs, pc)?,
+                            self.get_reg_wide(b + 1, num_regs, pc)?,
+                        );
+                        match mop {
+                            IntMethodOp::SatAdd => Ok(va.saturating_add(vb)),
+                            IntMethodOp::SatSub => Ok(va.saturating_sub(vb)),
+                            IntMethodOp::SatMul => Ok(va.saturating_mul(vb)),
+                            IntMethodOp::Min => Ok(va.min(vb)),
+                            IntMethodOp::Max => Ok(va.max(vb)),
+                            IntMethodOp::RemEuclid => {
+                                if vb == 0 {
+                                    Err(VmTrap::DivByZero)
+                                } else {
+                                    va.checked_rem_euclid(vb).ok_or(VmTrap::IntOverflow)
+                                }
+                            }
+                            IntMethodOp::SatAbs => unreachable!(),
+                        }
+                    }
+                }
+                .map_err(|t| self.wrap_trap(t, pc))?;
+                let (lo, hi) = split_i128(r);
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                self.set_reg_wide(dst + 1, hi, num_regs, pc)
+            }
+            Opcode::I128CheckedBin => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let aop = ArithOp::from_u8(aux)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = combine_i128(
+                    self.get_reg_wide(a, num_regs, pc)?,
+                    self.get_reg_wide(a + 1, num_regs, pc)?,
+                );
+                let vb = combine_i128(
+                    self.get_reg_wide(b, num_regs, pc)?,
+                    self.get_reg_wide(b + 1, num_regs, pc)?,
+                );
+                let res = match aop {
+                    ArithOp::Add => va.checked_add(vb),
+                    ArithOp::Sub => va.checked_sub(vb),
+                    ArithOp::Mul => va.checked_mul(vb),
+                    ArithOp::Div => va.checked_div(vb),
+                    ArithOp::Rem => None,
+                }
+                .map(split_i128);
+                let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+                let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.vm
+                    .write_option_scalar(dst_ptr, opt_lid, res)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::I128CheckedAbs => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let va = combine_i128(
+                    self.get_reg_wide(a, num_regs, pc)?,
+                    self.get_reg_wide(a + 1, num_regs, pc)?,
+                );
+                let res = va.checked_abs().map(split_i128);
+                let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+                let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.vm
+                    .write_option_scalar(dst_ptr, opt_lid, res)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::IntWiden => {
+                let (aux, dst, a, _) = dec_rrr(ins);
+                let sw = code_to_int_width(aux >> 4)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let dw = code_to_int_width(aux & 0x0F)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let v128 = self.read_int_as_i128(sw, a, num_regs, pc)?;
+                self.write_i128_as_int(dw, dst, v128, num_regs, pc)
+            }
+            Opcode::IntTryNarrow => {
+                let (aux, dst, a, _) = dec_rrr(ins);
+                let sw = code_to_int_width(aux >> 4)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let dw = code_to_int_width(aux & 0x0F)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let v128 = self.read_int_as_i128(sw, a, num_regs, pc)?;
+                let (lo_b, hi_b) = dw.bounds_i128();
+                let res = if v128 >= lo_b && v128 <= hi_b {
+                    Some(encode_i128_for_width(dw, v128))
+                } else {
+                    None
+                };
+                let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+                let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.vm
+                    .write_option_scalar(dst_ptr, opt_lid, res)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+
+            // ---- 布尔、比较与结构相等 ----
+            Opcode::NotBool => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                self.set_reg_wide(dst, u64::from(va == 0), num_regs, pc)
+            }
+            Opcode::CmpBool => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let eq = (self.get_reg_wide(a, num_regs, pc)? != 0)
+                    == (self.get_reg_wide(b, num_regs, pc)? != 0);
+                let res = if aux == 0 { eq } else { !eq };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+            Opcode::CmpI64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)? as i64;
+                let vb = self.get_reg_wide(b, num_regs, pc)? as i64;
+                self.set_reg_wide(dst, u64::from(eval_cmp_i64(aux, va, vb)), num_regs, pc)
+            }
+            Opcode::CmpU64 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                self.set_reg_wide(dst, u64::from(eval_cmp_u64(aux, va, vb)), num_regs, pc)
+            }
+            Opcode::CmpNarrow => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let cond = aux >> 4;
+                let w = code_to_int_width(aux & 0x0F)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let res = if w.is_signed() {
+                    eval_cmp_i64(cond, va as i64, vb as i64)
+                } else {
+                    eval_cmp_u64(cond, va, vb)
+                };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+            Opcode::StrEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let ha = self.get_reg_wide(a, num_regs, pc)?;
+                let hb = self.get_reg_wide(b, num_regs, pc)?;
+                let eq = if ha == hb {
+                    if (ha as usize) >= self.vm.strings.len() {
+                        return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                    }
+                    true
+                } else {
+                    let sa = self
+                        .vm
+                        .strings
+                        .get(ha as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let sb = self
+                        .vm
+                        .strings
+                        .get(hb as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    sa == sb
+                };
+                let res = if aux == 0 { eq } else { !eq };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+            Opcode::SliceEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let RegTy::Slice(elid) = self.vm.module.module().functions[self.f_idx].reg_types[a as usize] else {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                };
+                let eq = self
+                    .vm
+                    .slice_eq(elid, va, vb)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let res = if aux == 0 { eq } else { !eq };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+            Opcode::OptSliceEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let va = self.get_reg_wide(a, num_regs, pc)?;
+                let vb = self.get_reg_wide(b, num_regs, pc)?;
+                let RegTy::OptSlice(elid) = self.vm.module.module().functions[self.f_idx].reg_types[a as usize] else {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                };
+                let a_none = (va >> 62) == 3;
+                let b_none = (vb >> 62) == 3;
+                let eq = match (a_none, b_none) {
+                    (true, true) => true,
+                    (false, false) => self
+                        .vm
+                        .slice_eq(elid, va, vb)
+                        .map_err(|t| self.wrap_trap(t, pc))?,
+                    _ => false,
+                };
+                let res = if aux == 0 { eq } else { !eq };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+            Opcode::AggEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let (ra, oa) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (rb, ob) = decode_ptr(self.get_reg_wide(b, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let eq = self
+                    .vm
+                    .agg_eq_at(lid, ra, oa, rb, ob)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let res = if aux == 0 { eq } else { !eq };
+                self.set_reg_wide(dst, u64::from(res), num_regs, pc)
+            }
+
+            // ---- 栈槽、积类型内存与叶值读写 ----
+            Opcode::FrameSlotPtr => {
+                let (_, dst, slot_idx) = dec_ri(ins);
+                let slot_off = self.vm.module.module().functions[self.f_idx]
+                    .frame_slots
+                    .get(slot_idx as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                    .offset as usize;
+                self.set_reg_wide(
+                    dst,
+                    encode_ptr(REGION_STACK, self.frame_base + slot_off),
+                    num_regs,
+                    pc,
+                )
+            }
+            Opcode::FieldMutPtr | Opcode::FieldConstPtr => {
+                let (dst, base, off24) = dec_ptr_off(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(base, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let new_off = off
+                    .checked_add(off24 as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.set_reg_wide(dst, encode_ptr(region, new_off), num_regs, pc)
+            }
+            Opcode::LoadVal => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let kind = &self.vm.module.module().layouts[lid as usize].kind;
+                let (lo, hi_opt) = self
+                    .vm
+                    .load_leaf_at(region, off, kind)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                if let Some(hi) = hi_opt {
+                    self.set_reg_wide(dst + 1, hi, num_regs, pc)?;
+                }
+                Ok(())
+            }
+            Opcode::StoreVal => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let kind = self.vm.module.module().layouts[lid as usize].kind.clone();
+                let lo = self.get_reg_wide(a, num_regs, pc)?;
+                let hi = if matches!(kind, LayoutKind::Int(IntWidth::I128)) {
+                    self.get_reg_wide(a + 1, num_regs, pc)?
+                } else {
+                    0
+                };
+                self.vm
+                    .store_leaf_at(region, off, &kind, lo, hi)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::ZeroMem => {
+                let (_, dst, size) = dec_ri(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.vm
+                    .mem_write_fill(region, off, size as usize, 0)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::CopyBytes => {
+                let (dst, src, len24) = dec_ptr_off(ins);
+                let (dr, doff) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (sr, soff) = decode_ptr(self.get_reg_wide(src, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.vm
+                    .copy_mem(dr, doff, sr, soff, len24 as usize)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+
+            // ---- 积类型直偏移 Load*Off / Store*Off ----
+            Opcode::LoadBoolOff
+            | Opcode::LoadI8Off
+            | Opcode::LoadI16Off
+            | Opcode::LoadI32Off
+            | Opcode::LoadI64Off
+            | Opcode::LoadU8Off
+            | Opcode::LoadU16Off
+            | Opcode::LoadU32Off
+            | Opcode::LoadU64Off
+            | Opcode::LoadI128Off
+            | Opcode::LoadStrOff => {
+                let (dst, base, off24) = dec_ptr_off(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(base, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let abs = off
+                    .checked_add(off24 as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let kind = load_off_layout_kind(opcode);
+                let (lo, hi_opt) = self
+                    .vm
+                    .load_leaf_at(region, abs, &kind)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                if let Some(hi) = hi_opt {
+                    self.set_reg_wide(dst + 1, hi, num_regs, pc)?;
+                }
+                Ok(())
+            }
+            Opcode::StoreBoolOff
+            | Opcode::StoreI8Off
+            | Opcode::StoreI16Off
+            | Opcode::StoreI32Off
+            | Opcode::StoreI64Off
+            | Opcode::StoreU8Off
+            | Opcode::StoreU16Off
+            | Opcode::StoreU32Off
+            | Opcode::StoreU64Off
+            | Opcode::StoreI128Off
+            | Opcode::StoreStrOff => {
+                let (val_r, base, off24) = dec_ptr_off(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(base, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let abs = off
+                    .checked_add(off24 as usize)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let kind = store_off_layout_kind(opcode);
+                let lo = self.get_reg_wide(val_r, num_regs, pc)?;
+                let hi = if opcode == Opcode::StoreI128Off {
+                    self.get_reg_wide(val_r + 1, num_regs, pc)?
+                } else {
+                    0
+                };
+                self.vm
+                    .store_leaf_at(region, abs, &kind, lo, hi)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+
+            // ---- 原子受检和类型指令 ----
+            Opcode::ReadTag => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let lay = &self.vm.module.module().layouts[lid as usize];
+                let tag = self
+                    .vm
+                    .read_tag_at(region, off, lay)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, tag, num_regs, pc)
+            }
+            Opcode::InitVariant => {
+                let (_, dst, var_idx) = dec_ri(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (sz, tb) = {
+                    let m = self.vm.module.module();
+                    let lid = m.functions[self.f_idx].reg_types[dst as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let lay = &m.layouts[lid as usize];
+                    (
+                        lay.size as usize,
+                        lay.sum_tag_bytes()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?,
+                    )
+                };
+                self.vm
+                    .write_init_variant(region, off, sz, tb, var_idx)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::VariantStoreField => {
+                let (src_r, base, var12, fld12) = dec_ptr_var(ins);
+                let (base_reg, base_off) = decode_ptr(self.get_reg_wide(base, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (abs_off, fld_size, fld_leaf_kind) = {
+                    let m = self.vm.module.module();
+                    let sum_lid = m.functions[self.f_idx].reg_types[base as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let sum_lay = &m.layouts[sum_lid as usize];
+                    let cur_tag = self
+                        .vm
+                        .read_tag_at(base_reg, base_off, sum_lay)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    if cur_tag != var12 as u64 {
+                        return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                    }
+                    let (rel_off, fld_lid) = sum_lay
+                        .sum_variant_field(var12 as usize, fld12 as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let fld_lay = &m.layouts[fld_lid as usize];
+                    let abs = base_off
+                        .checked_add(rel_off as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let leaf = if fld_lay.is_leaf() {
+                        Some(fld_lay.kind.clone())
+                    } else {
+                        None
+                    };
+                    (abs, fld_lay.size as usize, leaf)
+                };
+                if let Some(kind) = fld_leaf_kind {
+                    let lo = self.get_reg_wide(src_r, num_regs, pc)?;
+                    let hi = if matches!(kind, LayoutKind::Int(IntWidth::I128)) {
+                        self.get_reg_wide(src_r + 1, num_regs, pc)?
+                    } else {
+                        0
+                    };
+                    self.vm
+                        .store_leaf_at(base_reg, abs_off, &kind, lo, hi)
+                        .map_err(|t| self.wrap_trap(t, pc))
+                } else {
+                    let (sr, soff) = decode_ptr(self.get_reg_wide(src_r, num_regs, pc)?)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    self.vm
+                        .copy_mem(base_reg, abs_off, sr, soff, fld_size)
+                        .map_err(|t| self.wrap_trap(t, pc))
+                }
+            }
+            Opcode::VariantLoadField => {
+                let (dst, base, var12, fld12) = dec_ptr_var(ins);
+                let (base_reg, base_off) = decode_ptr(self.get_reg_wide(base, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (abs_off, fld_size, fld_leaf_kind, dst_rt) = {
+                    let m = self.vm.module.module();
+                    let f = &m.functions[self.f_idx];
+                    let sum_lid = f.reg_types[base as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let sum_lay = &m.layouts[sum_lid as usize];
+                    let cur_tag = self
+                        .vm
+                        .read_tag_at(base_reg, base_off, sum_lay)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    if cur_tag != var12 as u64 {
+                        return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                    }
+                    let (rel_off, fld_lid) = sum_lay
+                        .sum_variant_field(var12 as usize, fld12 as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let fld_lay = &m.layouts[fld_lid as usize];
+                    let abs = base_off
+                        .checked_add(rel_off as usize)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let leaf = if fld_lay.is_leaf() {
+                        Some(fld_lay.kind.clone())
+                    } else {
+                        None
+                    };
+                    (abs, fld_lay.size as usize, leaf, f.reg_types[dst as usize])
+                };
+                if let Some(kind) = fld_leaf_kind {
+                    let (lo, hi_opt) = self
+                        .vm
+                        .load_leaf_at(base_reg, abs_off, &kind)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    self.set_reg_wide(dst, lo, num_regs, pc)?;
+                    if let Some(hi) = hi_opt {
+                        self.set_reg_wide(dst + 1, hi, num_regs, pc)?;
+                    }
+                    Ok(())
+                } else if matches!(dst_rt, RegTy::ConstPtr(_)) {
+                    // Hotfix 只读冷态嵌套投影（R3-M01：直接产出只读 ConstPtr）
+                    self.set_reg_wide(dst, encode_ptr(base_reg, abs_off), num_regs, pc)
+                } else {
+                    // 常规聚合：原子拷出至独立非重叠本地槽
+                    let (dr, doff) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    self.vm
+                        .copy_mem(dr, doff, base_reg, abs_off, fld_size)
+                        .map_err(|t| self.wrap_trap(t, pc))
+                }
+            }
+
+            // ---- 数组与 Slice ----
+            Opcode::ArrayAsSlice => {
+                let (dst, base, len24) = dec_ptr_off(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(base, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, encode_slice(region, len24 as usize, off), num_regs, pc)
+            }
+            Opcode::ElemMutPtr | Opcode::ElemConstPtr => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let idx = self.get_reg_wide(b, num_regs, pc)?;
+                let base_val = self.get_reg_wide(a, num_regs, pc)?;
+                let at = self.vm.module.module().functions[self.f_idx].reg_types[a as usize];
+                let ptr_bits = self
+                    .eval_elem_ptr(at, base_val, idx)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, ptr_bits, num_regs, pc)
+            }
+            Opcode::SliceLen => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let (_, len, _) = decode_slice(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, len as u64, num_regs, pc)
+            }
+            Opcode::SliceSub => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let (region, len, off) = decode_slice(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let start = self.get_reg_wide(b, num_regs, pc)?;
+                let end = self.get_reg_wide(b + 1, num_regs, pc)?;
+                let out = if start <= end && end <= len as u64 {
+                    let RegTy::Slice(elid) = self.vm.module.module().functions[self.f_idx].reg_types[a as usize] else {
+                        return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                    };
+                    let el = &self.vm.module.module().layouts[elid as usize];
+                    let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let new_off = (start as usize)
+                        .checked_mul(stride)
+                        .and_then(|d| off.checked_add(d))
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    encode_slice(region, (end - start) as usize, new_off)
+                } else {
+                    OPT_SLICE_NONE
+                };
+                self.set_reg_wide(dst, out, num_regs, pc)
+            }
+            Opcode::OptSliceNone => {
+                let (_, dst, _) = dec_ri(ins);
+                self.set_reg_wide(dst, OPT_SLICE_NONE, num_regs, pc)
+            }
+            Opcode::OptSliceSome => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let v = self.get_reg_wide(a, num_regs, pc)?;
+                self.set_reg_wide(dst, v, num_regs, pc)
+            }
+            Opcode::OptSliceIsSome => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let v = self.get_reg_wide(a, num_regs, pc)?;
+                self.set_reg_wide(dst, u64::from((v >> 62) != 3), num_regs, pc)
+            }
+            Opcode::OptSliceUnwrap => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let v = self.get_reg_wide(a, num_regs, pc)?;
+                if (v >> 62) == 3 {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                }
+                self.set_reg_wide(dst, v, num_regs, pc)
+            }
+
+            // ---- 不透明容器 FixedStr & RingBuf ----
+            Opcode::FixedStrFromStr => self.exec_fixed_str_from_str(ins, pc, num_regs),
+            Opcode::FixedStrFromAscii => self.exec_fixed_str_from_ascii(ins, pc, num_regs),
+            Opcode::FixedStrLen => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let LayoutKind::FixedStr { cap } = self.vm.module.module().layouts[lid as usize].kind else {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                };
+                let len = read_u64_le(
+                    self.vm
+                        .mem_read(region, off, 8)
+                        .map_err(|t| self.wrap_trap(t, pc))?,
+                );
+                if len > cap as u64 {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                }
+                self.set_reg_wide(dst, len, num_regs, pc)
+            }
+            Opcode::FixedStrByteAt => self.exec_fixed_str_byte_at(ins, pc, num_regs),
+            Opcode::FixedStrToUpper => self.exec_fixed_str_to_upper(ins, pc, num_regs),
+            Opcode::FixedStrEqStr => self.exec_fixed_str_eq_str(ins, pc, num_regs),
+            Opcode::RingBufLen => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (_, len) = self
+                    .read_ringbuf_header(a, region, off)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, len as u64, num_regs, pc)
+            }
+            Opcode::RingBufGet => self.exec_ringbuf_get(ins, pc, num_regs),
+            Opcode::RingBufLast => self.exec_ringbuf_last(ins, pc, num_regs),
+            Opcode::RingBufPushOverwrite => self.exec_ringbuf_push_overwrite(ins, pc, num_regs),
+            Opcode::RingBufTryPush => self.exec_ringbuf_try_push(ins, pc, num_regs),
+            Opcode::RingBufPopFront => self.exec_ringbuf_pop_front(ins, pc, num_regs),
+            Opcode::RingBufClear => {
+                let (_, _, a, _) = dec_rrr(ins);
+                let (region, off) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let sz = self.vm.module.module().layouts[lid as usize].size as usize;
+                self.vm
+                    .mem_write_fill(region, off, sz, 0)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+            Opcode::RingBufElemConstPtr => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                let idx = self.get_reg_wide(b, num_regs, pc)?;
+                let (region, off) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let (head, len) = self
+                    .read_ringbuf_header(a, region, off)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                if idx >= len as u64 {
+                    return Err(self.wrap_trap(VmTrap::IndexOutOfBounds, pc));
+                }
+                let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let LayoutKind::RingBuf {
+                    cap,
+                    stride,
+                    slots_off,
+                    ..
+                } = self.vm.module.module().layouts[lid as usize].kind
+                else {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                };
+                let cap_u = cap as u64;
+                // 闭环 R2-m01：无溢出环回取模
+                let slot = ((head as u64 % cap_u) + idx) % cap_u;
+                let elem_off = off
+                    .checked_add(slots_off as usize)
+                    .and_then(|v| v.checked_add((slot as usize).checked_mul(stride as usize)?))
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.set_reg_wide(dst, encode_ptr(region, elem_off), num_regs, pc)
+            }
+
+            // ---- 效应调用与陷阱 ----
+            Opcode::EffectCall => self.exec_effect_call(ins, pc, num_regs),
+            Opcode::Trap => {
+                let (_, _, kind_raw) = dec_ri(ins);
+                let trap = TrapKind::from_u32(kind_raw)
+                    .map(VmTrap::from_trap_kind)
+                    .unwrap_or(VmTrap::Unreachable);
+                Err(self.wrap_trap(trap, pc))
+            }
+            Opcode::AssertTrue => {
+                let (_, dst, kind_raw) = dec_ri(ins);
+                if self.get_reg_wide(dst, num_regs, pc)? == 0 {
+                    let trap = TrapKind::from_u32(kind_raw)
+                        .map(VmTrap::from_trap_kind)
+                        .unwrap_or(VmTrap::Unreachable);
+                    return Err(self.wrap_trap(trap, pc));
+                }
+                Ok(())
+            }
+
+            // 分支/调用/返回指令应已在外层分发处理
+            _ => Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+        }
+    }
+
+    // ==================== 冷路径复杂指令实现 ====================
+
+    fn read_int_as_i128(
+        &self,
+        w: IntWidth,
+        r: u16,
+        num_regs: usize,
+        pc: usize,
+    ) -> Result<i128, VmTrapError> {
+        if w == IntWidth::I128 {
+            Ok(combine_i128(
+                self.get_reg_wide(r, num_regs, pc)?,
+                self.get_reg_wide(r + 1, num_regs, pc)?,
+            ))
+        } else {
+            let v = self.get_reg_wide(r, num_regs, pc)?;
+            if w.is_signed() {
+                Ok((v as i64) as i128)
+            } else {
+                Ok(v as i128)
+            }
+        }
+    }
+
+    fn write_i128_as_int(
+        &mut self,
+        w: IntWidth,
+        dst: u16,
+        v: i128,
+        num_regs: usize,
+        pc: usize,
+    ) -> Result<(), VmTrapError> {
+        let (lo, hi) = encode_i128_for_width(w, v);
+        self.set_reg_wide(dst, lo, num_regs, pc)?;
+        if w == IntWidth::I128 {
+            self.set_reg_wide(dst + 1, hi, num_regs, pc)?;
+        }
+        Ok(())
+    }
+
+    fn exec_fixed_str_from_str(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, _) = dec_rrr(ins);
+        let h = self.get_reg_wide(a, num_regs, pc)? as usize;
+        let (dr, doff) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (opt_size, payload_off, cap) = {
+            let m = self.vm.module.module();
+            let opt_lid = m.functions[self.f_idx].reg_types[dst as usize]
+                .ptr_layout()
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            let opt_lay = &m.layouts[opt_lid as usize];
+            let LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } = opt_lay.kind
+            else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            let LayoutKind::FixedStr { cap } = m.layouts[some_layout as usize].kind else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            (opt_lay.size as usize, payload_off as usize, cap as usize)
+        };
+        let bytes = self
+            .vm
+            .strings
+            .get(h)
+            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+            .as_bytes()
+            .to_vec();
+        if bytes.len() > cap {
+            self.vm
+                .write_init_variant(dr, doff, opt_size, 1, 0)
+                .map_err(|t| self.wrap_trap(t, pc))
+        } else {
+            self.vm
+                .write_init_variant(dr, doff, opt_size, 1, 1)
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            let fs_off = doff
+                .checked_add(payload_off)
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            self.vm
+                .mem_write_copy(dr, fs_off, &(bytes.len() as u64).to_le_bytes())
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            if !bytes.is_empty() {
+                self.vm
+                    .mem_write_copy(dr, fs_off + 8, &bytes)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn exec_fixed_str_from_ascii(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, _) = dec_rrr(ins);
+        let (sr, slen, soff) = decode_slice(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (dr, doff) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (opt_size, payload_off, cap) = {
+            let m = self.vm.module.module();
+            let opt_lid = m.functions[self.f_idx].reg_types[dst as usize]
+                .ptr_layout()
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            let opt_lay = &m.layouts[opt_lid as usize];
+            let LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } = opt_lay.kind
+            else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            let LayoutKind::FixedStr { cap } = m.layouts[some_layout as usize].kind else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            (opt_lay.size as usize, payload_off as usize, cap as usize)
+        };
+        let bytes = self
+            .vm
+            .mem_read(sr, soff, slen)
+            .map_err(|t| self.wrap_trap(t, pc))?
+            .to_vec();
+        if bytes.len() > cap || bytes.iter().any(|&b| b > 0x7F) {
+            self.vm
+                .write_init_variant(dr, doff, opt_size, 1, 0)
+                .map_err(|t| self.wrap_trap(t, pc))
+        } else {
+            self.vm
+                .write_init_variant(dr, doff, opt_size, 1, 1)
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            let fs_off = doff
+                .checked_add(payload_off)
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            self.vm
+                .mem_write_copy(dr, fs_off, &(bytes.len() as u64).to_le_bytes())
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            if !bytes.is_empty() {
+                self.vm
+                    .mem_write_copy(dr, fs_off + 8, &bytes)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn exec_fixed_str_byte_at(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, b) = dec_rrr(ins);
+        let (sr, soff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let idx = self.get_reg_wide(b, num_regs, pc)?;
+        let dst_ptr = self.get_reg_wide(dst, num_regs, pc)?;
+        let (cap, opt_lid) = {
+            let m = self.vm.module.module();
+            let f = &m.functions[self.f_idx];
+            let alid = f.reg_types[a as usize]
+                .ptr_layout()
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            let LayoutKind::FixedStr { cap } = m.layouts[alid as usize].kind else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            let olid = f.reg_types[dst as usize]
+                .ptr_layout()
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            (cap as u64, olid)
+        };
+        let len = read_u64_le(
+            self.vm
+                .mem_read(sr, soff, 8)
+                .map_err(|t| self.wrap_trap(t, pc))?,
+        );
+        if len > cap {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        }
+        let val = if idx < len {
+            let byte = self
+                .vm
+                .mem_read(sr, soff + 8 + idx as usize, 1)
+                .map_err(|t| self.wrap_trap(t, pc))?[0];
+            Some((byte as u64, 0))
+        } else {
+            None
+        };
+        self.vm
+            .write_option_scalar(dst_ptr, opt_lid, val)
+            .map_err(|t| self.wrap_trap(t, pc))
+    }
+
+    fn exec_fixed_str_to_upper(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, _) = dec_rrr(ins);
+        let (dr, doff) = decode_ptr(self.get_reg_wide(dst, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (sr, soff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (cap, sz) = {
+            let m = self.vm.module.module();
+            let lid = m.functions[self.f_idx].reg_types[dst as usize]
+                .ptr_layout()
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            let lay = &m.layouts[lid as usize];
+            let LayoutKind::FixedStr { cap } = lay.kind else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            (cap as usize, lay.size as usize)
+        };
+        let len = read_u64_le(
+            self.vm
+                .mem_read(sr, soff, 8)
+                .map_err(|t| self.wrap_trap(t, pc))?,
+        ) as usize;
+        if len > cap {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        }
+        let mut content = self
+            .vm
+            .mem_read(sr, soff + 8, len)
+            .map_err(|t| self.wrap_trap(t, pc))?
+            .to_vec();
+        for ch in &mut content {
+            *ch = ch.to_ascii_uppercase();
+        }
+        self.vm
+            .mem_write_fill(dr, doff, sz, 0)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        self.vm
+            .mem_write_copy(dr, doff, &(len as u64).to_le_bytes())
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        if !content.is_empty() {
+            self.vm
+                .mem_write_copy(dr, doff + 8, &content)
+                .map_err(|t| self.wrap_trap(t, pc))?;
+        }
+        Ok(())
+    }
+
+    fn exec_fixed_str_eq_str(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, b) = dec_rrr(ins);
+        let (sr, soff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let h = self.get_reg_wide(b, num_regs, pc)? as usize;
+        let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
+            .ptr_layout()
+            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+        let LayoutKind::FixedStr { cap } = self.vm.module.module().layouts[lid as usize].kind else {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        };
+        let len = read_u64_le(
+            self.vm
+                .mem_read(sr, soff, 8)
+                .map_err(|t| self.wrap_trap(t, pc))?,
+        ) as usize;
+        if len > cap as usize {
+            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+        }
+        let fs_bytes = self
+            .vm
+            .mem_read(sr, soff + 8, len)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let target = self
+            .vm
+            .strings
+            .get(h)
+            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+            .as_bytes();
+        self.set_reg_wide(dst, u64::from(fs_bytes == target), num_regs, pc)
+    }
+
+    fn read_ringbuf_header(
+        &self,
+        rb_reg: u16,
+        region: u8,
+        off: usize,
+    ) -> Result<(usize, usize), VmTrap> {
+        let m = self.vm.module.module();
+        let lid = m.functions[self.f_idx].reg_types[rb_reg as usize]
+            .ptr_layout()
+            .ok_or(VmTrap::Unreachable)?;
+        let LayoutKind::RingBuf { cap, .. } = m.layouts[lid as usize].kind else {
+            return Err(VmTrap::Unreachable);
+        };
+        let cap_u = cap as usize;
+        if cap_u == 0 {
+            return Err(VmTrap::Unreachable);
+        }
+        let hdr = self.vm.mem_read(region, off, 16)?;
+        let head = read_u64_le(&hdr[..8]) as usize;
+        let len = read_u64_le(&hdr[8..16]) as usize;
+        if head >= cap_u || len > cap_u {
+            return Err(VmTrap::Unreachable);
+        }
+        Ok((head, len))
+    }
+
+    fn ringbuf_info(&self, rb_reg: u16) -> Result<RingBufMeta, VmTrap> {
+        let m = self.vm.module.module();
+        let lid = m.functions[self.f_idx].reg_types[rb_reg as usize]
+            .ptr_layout()
+            .ok_or(VmTrap::Unreachable)?;
+        let LayoutKind::RingBuf {
+            elem_layout,
+            cap,
+            stride,
+            slots_off,
+        } = m.layouts[lid as usize].kind
+        else {
+            return Err(VmTrap::Unreachable);
+        };
+        let el = &m.layouts[elem_layout as usize];
+        let leaf_kind = if el.is_leaf() {
+            Some(el.kind.clone())
+        } else {
+            None
+        };
+        Ok(RingBufMeta {
+            cap: cap as usize,
+            stride: stride as usize,
+            slots_off: slots_off as usize,
+            elem_size: el.size as usize,
+            leaf_kind,
+        })
+    }
+
+    fn write_ringbuf_slot_from_reg(
+        &mut self,
+        rb_region: u8,
+        slot_abs_off: usize,
+        meta: &RingBufMeta,
+        val_reg: u16,
+        num_regs: usize,
+        pc: usize,
+    ) -> Result<(), VmTrapError> {
+        if let Some(kind) = &meta.leaf_kind {
+            let lo = self.get_reg_wide(val_reg, num_regs, pc)?;
+            let hi = if matches!(kind, LayoutKind::Int(IntWidth::I128)) {
+                self.get_reg_wide(val_reg + 1, num_regs, pc)?
+            } else {
+                0
+            };
+            self.vm
+                .store_leaf_at(rb_region, slot_abs_off, kind, lo, hi)
+                .map_err(|t| self.wrap_trap(t, pc))
+        } else {
+            let (sr, soff) = decode_ptr(self.get_reg_wide(val_reg, num_regs, pc)?)
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            self.vm
+                .copy_mem(rb_region, slot_abs_off, sr, soff, meta.elem_size)
+                .map_err(|t| self.wrap_trap(t, pc))
+        }
+    }
+
+    fn write_option_from_mem(
+        &mut self,
+        dst_reg: u16,
+        src_opt: Option<(u8, usize, usize)>,
+        num_regs: usize,
+        pc: usize,
+    ) -> Result<(), VmTrapError> {
+        let (dr, doff) = decode_ptr(self.get_reg_wide(dst_reg, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (opt_size, payload_off) = {
+            let m = self.vm.module.module();
+            let opt_lid = m.functions[self.f_idx].reg_types[dst_reg as usize]
+                .ptr_layout()
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            let opt_lay = &m.layouts[opt_lid as usize];
+            let LayoutKind::Option { payload_off, .. } = opt_lay.kind else {
+                return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+            };
+            (opt_lay.size as usize, payload_off as usize)
+        };
+        match src_opt {
+            None => self
+                .vm
+                .write_init_variant(dr, doff, opt_size, 1, 0)
+                .map_err(|t| self.wrap_trap(t, pc)),
+            Some((sr, soff, esz)) => {
+                self.vm
+                    .write_init_variant(dr, doff, opt_size, 1, 1)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                let target = doff
+                    .checked_add(payload_off)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.vm
+                    .copy_mem(dr, target, sr, soff, esz)
+                    .map_err(|t| self.wrap_trap(t, pc))
+            }
+        }
+    }
+
+    fn exec_ringbuf_get(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, b) = dec_rrr(ins);
+        let idx = self.get_reg_wide(b, num_regs, pc)?;
+        let (rr, roff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (head, len) = self
+            .read_ringbuf_header(a, rr, roff)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let meta = self.ringbuf_info(a).map_err(|t| self.wrap_trap(t, pc))?;
+        if idx < len as u64 {
+            let slot = ((head as u64 % meta.cap as u64) + idx) % meta.cap as u64;
+            let eoff = roff + meta.slots_off + (slot as usize) * meta.stride;
+            self.write_option_from_mem(dst, Some((rr, eoff, meta.elem_size)), num_regs, pc)
+        } else {
+            self.write_option_from_mem(dst, None, num_regs, pc)
+        }
+    }
+
+    fn exec_ringbuf_last(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, _) = dec_rrr(ins);
+        let (rr, roff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (head, len) = self
+            .read_ringbuf_header(a, rr, roff)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let meta = self.ringbuf_info(a).map_err(|t| self.wrap_trap(t, pc))?;
+        if len == 0 {
+            self.write_option_from_mem(dst, None, num_regs, pc)
+        } else {
+            let slot = (head + len - 1) % meta.cap;
+            let eoff = roff + meta.slots_off + slot * meta.stride;
+            self.write_option_from_mem(dst, Some((rr, eoff, meta.elem_size)), num_regs, pc)
+        }
+    }
+
+    fn exec_ringbuf_push_overwrite(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, b) = dec_rrr(ins);
+        let (rr, roff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (head, len) = self
+            .read_ringbuf_header(a, rr, roff)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let meta = self.ringbuf_info(a).map_err(|t| self.wrap_trap(t, pc))?;
+
+        if len == meta.cap {
+            let old_off = roff + meta.slots_off + head * meta.stride;
+            // 先把即将被覆盖的旧槽写入 Option 返回槽，再将新元素写入该槽并推进 head
+            self.write_option_from_mem(dst, Some((rr, old_off, meta.elem_size)), num_regs, pc)?;
+            self.write_ringbuf_slot_from_reg(rr, old_off, &meta, b, num_regs, pc)?;
+            let new_head = (head + 1) % meta.cap;
+            self.vm
+                .mem_write_copy(rr, roff, &(new_head as u64).to_le_bytes())
+                .map_err(|t| self.wrap_trap(t, pc))
+        } else {
+            let slot = (head + len) % meta.cap;
+            let target_off = roff + meta.slots_off + slot * meta.stride;
+            self.write_ringbuf_slot_from_reg(rr, target_off, &meta, b, num_regs, pc)?;
+            let new_len = len + 1;
+            self.vm
+                .mem_write_copy(rr, roff + 8, &(new_len as u64).to_le_bytes())
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            self.write_option_from_mem(dst, None, num_regs, pc)
+        }
+    }
+
+    fn exec_ringbuf_try_push(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, b) = dec_rrr(ins);
+        let (rr, roff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (head, len) = self
+            .read_ringbuf_header(a, rr, roff)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let meta = self.ringbuf_info(a).map_err(|t| self.wrap_trap(t, pc))?;
+        if len == meta.cap {
+            self.set_reg_wide(dst, 0, num_regs, pc)
+        } else {
+            let slot = (head + len) % meta.cap;
+            let target_off = roff + meta.slots_off + slot * meta.stride;
+            self.write_ringbuf_slot_from_reg(rr, target_off, &meta, b, num_regs, pc)?;
+            let new_len = len + 1;
+            self.vm
+                .mem_write_copy(rr, roff + 8, &(new_len as u64).to_le_bytes())
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            self.set_reg_wide(dst, 1, num_regs, pc)
+        }
+    }
+
+    fn exec_ringbuf_pop_front(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (_, dst, a, _) = dec_rrr(ins);
+        let (rr, roff) = decode_ptr(self.get_reg_wide(a, num_regs, pc)?)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let (head, len) = self
+            .read_ringbuf_header(a, rr, roff)
+            .map_err(|t| self.wrap_trap(t, pc))?;
+        let meta = self.ringbuf_info(a).map_err(|t| self.wrap_trap(t, pc))?;
+        if len == 0 {
+            self.write_option_from_mem(dst, None, num_regs, pc)
+        } else {
+            let old_off = roff + meta.slots_off + head * meta.stride;
+            self.write_option_from_mem(dst, Some((rr, old_off, meta.elem_size)), num_regs, pc)?;
+            // 清零出队槽防止旧数据残留
+            self.vm
+                .mem_write_fill(rr, old_off, meta.elem_size, 0)
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            let new_head = (head + 1) % meta.cap;
+            let new_len = len - 1;
+            let mut hdr_bytes = [0u8; 16];
+            hdr_bytes[..8].copy_from_slice(&(new_head as u64).to_le_bytes());
+            hdr_bytes[8..16].copy_from_slice(&(new_len as u64).to_le_bytes());
+            self.vm
+                .mem_write_copy(rr, roff, &hdr_bytes)
+                .map_err(|t| self.wrap_trap(t, pc))
+        }
+    }
+
+    fn exec_effect_call(
+        &mut self,
+        ins: u64,
+        pc: usize,
+        num_regs: usize,
+    ) -> Result<(), VmTrapError> {
+        let (dst, arg_base, site_id) = dec_call(ins);
+        let (eff_id_str, method_name, has_sret, sret_lid, param_tys, ret_rt) = {
+            let m = self.vm.module.module();
+            let cs = m
+                .effect_call_sites
+                .get(site_id as usize)
+                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+            let eff = &m.effects[cs.eff_id as usize];
+            let meth = &eff.methods[cs.method_idx as usize];
+            (
+                eff.canonical_id.clone(),
+                meth.name.clone(),
+                meth.has_sret,
+                meth.sret_layout_id,
+                meth.param_reg_tys.clone(),
+                meth.ret_reg_ty,
+            )
+        };
+
+        let mut sret_ptr_val: Option<u64> = None;
+        let mut k = 0usize;
+        if has_sret {
+            sret_ptr_val = Some(self.get_reg_wide(arg_base, num_regs, pc)?);
+            k = 1;
+        }
+        let mut host_args = Vec::with_capacity(param_tys.len());
+        while k < param_tys.len() {
+            let r = arg_base + k as u16;
+            match param_tys[k] {
+                RegTy::Void => {
+                    host_args.push(HostVal::Unit);
+                    k += 1;
+                }
+                RegTy::Bool => {
+                    host_args.push(HostVal::Bool(self.get_reg_wide(r, num_regs, pc)? != 0));
+                    k += 1;
+                }
+                RegTy::I8 => {
+                    host_args.push(HostVal::I8(self.get_reg_wide(r, num_regs, pc)? as i8));
+                    k += 1;
+                }
+                RegTy::I16 => {
+                    host_args.push(HostVal::I16(self.get_reg_wide(r, num_regs, pc)? as i16));
+                    k += 1;
+                }
+                RegTy::I32 => {
+                    host_args.push(HostVal::I32(self.get_reg_wide(r, num_regs, pc)? as i32));
+                    k += 1;
+                }
+                RegTy::I64 => {
+                    host_args.push(HostVal::I64(self.get_reg_wide(r, num_regs, pc)? as i64));
+                    k += 1;
+                }
+                RegTy::U8 => {
+                    host_args.push(HostVal::U8(self.get_reg_wide(r, num_regs, pc)? as u8));
+                    k += 1;
+                }
+                RegTy::U16 => {
+                    host_args.push(HostVal::U16(self.get_reg_wide(r, num_regs, pc)? as u16));
+                    k += 1;
+                }
+                RegTy::U32 => {
+                    host_args.push(HostVal::U32(self.get_reg_wide(r, num_regs, pc)? as u32));
+                    k += 1;
+                }
+                RegTy::U64 => {
+                    host_args.push(HostVal::U64(self.get_reg_wide(r, num_regs, pc)?));
+                    k += 1;
+                }
+                RegTy::I128Lo => {
+                    let lo = self.get_reg_wide(r, num_regs, pc)?;
+                    let hi = self.get_reg_wide(r + 1, num_regs, pc)?;
+                    host_args.push(HostVal::I128(combine_i128(lo, hi)));
+                    k += 2;
+                }
+                RegTy::Str => {
+                    let h = self.get_reg_wide(r, num_regs, pc)? as usize;
+                    let s = self
+                        .vm
+                        .strings
+                        .get(h)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                        .clone();
+                    host_args.push(HostVal::Str(s));
+                    k += 1;
+                }
+                RegTy::MutPtr(lid) | RegTy::ConstPtr(lid) | RegTy::StateView(lid) => {
+                    let (reg, off) = decode_ptr(self.get_reg_wide(r, num_regs, pc)?)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    let sz = self.vm.module.module().layouts[lid as usize].size as usize;
+                    let data = self
+                        .vm
+                        .mem_read(reg, off, sz)
+                        .map_err(|t| self.wrap_trap(t, pc))?
+                        .to_vec();
+                    host_args.push(HostVal::Bytes(data));
+                    k += 1;
+                }
+                RegTy::Slice(elid) => {
+                    let (reg, len, off) = decode_slice(self.get_reg_wide(r, num_regs, pc)?)
+                        .map_err(|t| self.wrap_trap(t, pc))?;
+                    let el = &self.vm.module.module().layouts[elid as usize];
+                    let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let total = len
+                        .checked_mul(stride)
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                    let data = self
+                        .vm
+                        .mem_read(reg, off, total)
+                        .map_err(|t| self.wrap_trap(t, pc))?
+                        .to_vec();
+                    host_args.push(HostVal::SliceBytes {
+                        elem_stride: stride,
+                        len,
+                        data,
+                    });
+                    k += 1;
+                }
+                RegTy::OptSlice(_) | RegTy::I128Hi => {
+                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                }
+            }
+        }
+
+        let host_res = self
+            .host
+            .call_effect(&eff_id_str, &method_name, &host_args)
+            .map_err(|msg| self.wrap_trap(VmTrap::HostError(msg), pc))?;
+
+        if let Some(sret_ptr) = sret_ptr_val {
+            let HostVal::Bytes(buf) = host_res else {
+                return Err(self.wrap_trap(
+                    VmTrap::HostError(format!(
+                        "效应方法 '{eff_id_str}.{method_name}' 要求返回 HostVal::Bytes"
+                    )),
+                    pc,
+                ));
+            };
+            let exp_sz = self.vm.module.module().layouts[sret_lid as usize].size as usize;
+            if buf.len() != exp_sz {
+                return Err(self.wrap_trap(
+                    VmTrap::HostError(format!(
+                        "效应方法 '{eff_id_str}.{method_name}' 返回字节长 {} 与 sret 尺寸 {exp_sz} 不符",
+                        buf.len()
+                    )),
+                    pc,
+                ));
+            }
+            let (dr, doff) = decode_ptr(sret_ptr).map_err(|t| self.wrap_trap(t, pc))?;
+            self.vm
+                .mem_write_copy(dr, doff, &buf)
+                .map_err(|t| self.wrap_trap(t, pc))?;
+            return Ok(());
+        }
+
+        match (ret_rt, host_res) {
+            (RegTy::Void, HostVal::Unit) => Ok(()),
+            (RegTy::I128Lo, HostVal::I128(v)) => {
+                let (lo, hi) = split_i128(v);
+                self.set_reg_wide(dst, lo, num_regs, pc)?;
+                self.set_reg_wide(dst + 1, hi, num_regs, pc)
+            }
+            (rt, hv) => {
+                let raw = self
+                    .vm
+                    .marshal_scalar_host_val(rt, &hv)
+                    .map_err(|msg| self.wrap_trap(VmTrap::HostError(msg), pc))?;
+                self.set_reg_wide(dst, raw, num_regs, pc)
+            }
+        }
+    }
+}
+
+// ==================== 纯计算辅助函数 ====================
+
+#[inline(always)]
+const fn i64_ovf_trap(aux: u8) -> VmTrap {
+    if aux == 0 {
+        VmTrap::IntOverflow
+    } else {
+        VmTrap::FixedOverflow
+    }
+}
+
+#[inline(always)]
+const fn align_up_usize(val: usize, align: usize) -> Option<usize> {
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+#[inline(always)]
+const fn encode_ptr(region: u8, byte_off: usize) -> u64 {
+    (((region as u64) & 0x3) << 62) | ((byte_off as u64) & 0xFFFF_FFFF)
+}
+
+#[inline(always)]
+const fn decode_ptr(bits: u64) -> Result<(u8, usize), VmTrap> {
+    let region = (bits >> 62) as u8;
+    if region > 1 {
+        return Err(VmTrap::Unreachable);
+    }
+    Ok((region, (bits & 0xFFFF_FFFF) as usize))
+}
+
+#[inline(always)]
+const fn encode_slice(region: u8, len: usize, byte_off: usize) -> u64 {
+    (((region as u64) & 0x3) << 62)
+        | (((len as u64) & 0x3FFF_FFFF) << 32)
+        | ((byte_off as u64) & 0xFFFF_FFFF)
+}
+
+#[inline(always)]
+const fn decode_slice(bits: u64) -> Result<(u8, usize, usize), VmTrap> {
+    let region = (bits >> 62) as u8;
+    if region > 1 {
+        return Err(VmTrap::Unreachable);
+    }
+    let len = ((bits >> 32) & 0x3FFF_FFFF) as usize;
+    let off = (bits & 0xFFFF_FFFF) as usize;
+    Ok((region, len, off))
+}
+
+#[inline(always)]
+const fn rel_target(pc: usize, rel: i32) -> Option<usize> {
+    let base = (pc as i64) + 1 + (rel as i64);
+    if base < 0 {
+        None
+    } else {
+        Some(base as usize)
+    }
+}
+
+#[inline(always)]
+const fn combine_i128(lo: u64, hi: u64) -> i128 {
+    ((lo as u128) | ((hi as u128) << 64)) as i128
+}
+
+#[inline(always)]
+const fn split_i128(v: i128) -> (u64, u64) {
+    let bits = v as u128;
+    (bits as u64, (bits >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline(always)]
+const fn eval_cmp_i64(cond: u8, a: i64, b: i64) -> bool {
+    match cond {
+        0 => a == b,
+        1 => a != b,
+        2 => a < b,
+        3 => a <= b,
+        4 => a > b,
+        5 => a >= b,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+const fn eval_cmp_u64(cond: u8, a: u64, b: u64) -> bool {
+    match cond {
+        0 => a == b,
+        1 => a != b,
+        2 => a < b,
+        3 => a <= b,
+        4 => a > b,
+        5 => a >= b,
+        _ => false,
+    }
+}
+
+#[inline]
+const fn encode_i128_for_width(w: IntWidth, v: i128) -> (u64, u64) {
+    match w {
+        IntWidth::I8 => (((v as i8) as i64) as u64, 0),
+        IntWidth::I16 => (((v as i16) as i64) as u64, 0),
+        IntWidth::I32 => (((v as i32) as i64) as u64, 0),
+        IntWidth::I64 => ((v as i64) as u64, 0),
+        IntWidth::U8 => ((v as u8) as u64, 0),
+        IntWidth::U16 => ((v as u16) as u64, 0),
+        IntWidth::U32 => ((v as u32) as u64, 0),
+        IntWidth::U64 => (v as u64, 0),
+        IntWidth::I128 => split_i128(v),
+    }
+}
+
+fn eval_narrow_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Result<u64, VmTrap> {
+    macro_rules! signed_op {
+        ($ty:ty) => {{
+            let x = a as $ty;
+            let y = b as $ty;
+            let r = match op {
+                ArithOp::Add => x.checked_add(y).ok_or(VmTrap::IntOverflow)?,
+                ArithOp::Sub => x.checked_sub(y).ok_or(VmTrap::IntOverflow)?,
+                ArithOp::Mul => x.checked_mul(y).ok_or(VmTrap::IntOverflow)?,
+                ArithOp::Div => {
+                    if y == 0 {
+                        return Err(VmTrap::DivByZero);
+                    }
+                    x.checked_div(y).ok_or(VmTrap::IntOverflow)?
+                }
+                ArithOp::Rem => {
+                    if y == 0 {
+                        return Err(VmTrap::DivByZero);
+                    }
+                    x.checked_rem(y).ok_or(VmTrap::IntOverflow)?
+                }
+            };
+            Ok((r as i64) as u64)
+        }};
+    }
+    macro_rules! unsigned_op {
+        ($ty:ty) => {{
+            let x = a as $ty;
+            let y = b as $ty;
+            let r = match op {
+                ArithOp::Add => x.checked_add(y).ok_or(VmTrap::IntOverflow)?,
+                ArithOp::Sub => x.checked_sub(y).ok_or(VmTrap::IntOverflow)?,
+                ArithOp::Mul => x.checked_mul(y).ok_or(VmTrap::IntOverflow)?,
+                ArithOp::Div => {
+                    if y == 0 {
+                        return Err(VmTrap::DivByZero);
+                    }
+                    x / y
+                }
+                ArithOp::Rem => {
+                    if y == 0 {
+                        return Err(VmTrap::DivByZero);
+                    }
+                    x % y
+                }
+            };
+            Ok(r as u64)
+        }};
+    }
+    match w {
+        IntWidth::I8 => signed_op!(i8),
+        IntWidth::I16 => signed_op!(i16),
+        IntWidth::I32 => signed_op!(i32),
+        IntWidth::U8 => unsigned_op!(u8),
+        IntWidth::U16 => unsigned_op!(u16),
+        IntWidth::U32 => unsigned_op!(u32),
+        _ => Err(VmTrap::Unreachable),
+    }
+}
+
+fn eval_narrow_neg(w: IntWidth, a: u64) -> Result<u64, VmTrap> {
+    match w {
+        IntWidth::I8 => (a as i8)
+            .checked_neg()
+            .map(|r| (r as i64) as u64)
+            .ok_or(VmTrap::IntOverflow),
+        IntWidth::I16 => (a as i16)
+            .checked_neg()
+            .map(|r| (r as i64) as u64)
+            .ok_or(VmTrap::IntOverflow),
+        IntWidth::I32 => (a as i32)
+            .checked_neg()
+            .map(|r| (r as i64) as u64)
+            .ok_or(VmTrap::IntOverflow),
+        _ => Err(VmTrap::Unreachable),
+    }
+}
+
+fn eval_int_method(w: IntWidth, op: IntMethodOp, a: u64, b: u64) -> Result<u64, VmTrap> {
+    macro_rules! signed_m {
+        ($ty:ty) => {{
+            let x = a as $ty;
+            let y = b as $ty;
+            let r = match op {
+                IntMethodOp::SatAdd => x.saturating_add(y),
+                IntMethodOp::SatSub => x.saturating_sub(y),
+                IntMethodOp::SatMul => x.saturating_mul(y),
+                IntMethodOp::Min => x.min(y),
+                IntMethodOp::Max => x.max(y),
+                IntMethodOp::RemEuclid => {
+                    if y == 0 {
+                        return Err(VmTrap::DivByZero);
+                    }
+                    x.checked_rem_euclid(y).ok_or(VmTrap::IntOverflow)?
+                }
+                IntMethodOp::SatAbs => x.saturating_abs(),
+            };
+            Ok((r as i64) as u64)
+        }};
+    }
+    macro_rules! unsigned_m {
+        ($ty:ty) => {{
+            let x = a as $ty;
+            let y = b as $ty;
+            let r = match op {
+                IntMethodOp::SatAdd => x.saturating_add(y),
+                IntMethodOp::SatSub => x.saturating_sub(y),
+                IntMethodOp::SatMul => x.saturating_mul(y),
+                IntMethodOp::Min => x.min(y),
+                IntMethodOp::Max => x.max(y),
+                IntMethodOp::RemEuclid => {
+                    if y == 0 {
+                        return Err(VmTrap::DivByZero);
+                    }
+                    x.rem_euclid(y)
+                }
+                IntMethodOp::SatAbs => return Err(VmTrap::Unreachable),
+            };
+            Ok(r as u64)
+        }};
+    }
+    match w {
+        IntWidth::I8 => signed_m!(i8),
+        IntWidth::I16 => signed_m!(i16),
+        IntWidth::I32 => signed_m!(i32),
+        IntWidth::I64 => signed_m!(i64),
+        IntWidth::U8 => unsigned_m!(u8),
+        IntWidth::U16 => unsigned_m!(u16),
+        IntWidth::U32 => unsigned_m!(u32),
+        IntWidth::U64 => unsigned_m!(u64),
+        IntWidth::I128 => Err(VmTrap::Unreachable),
+    }
+}
+
+fn eval_int_checked_bin(w: IntWidth, op: ArithOp, a: u64, b: u64) -> Option<u64> {
+    macro_rules! signed_c {
+        ($ty:ty) => {{
+            let x = a as $ty;
+            let y = b as $ty;
+            let r = match op {
+                ArithOp::Add => x.checked_add(y),
+                ArithOp::Sub => x.checked_sub(y),
+                ArithOp::Mul => x.checked_mul(y),
+                ArithOp::Div => x.checked_div(y),
+                ArithOp::Rem => None,
+            }?;
+            Some((r as i64) as u64)
+        }};
+    }
+    macro_rules! unsigned_c {
+        ($ty:ty) => {{
+            let x = a as $ty;
+            let y = b as $ty;
+            let r = match op {
+                ArithOp::Add => x.checked_add(y),
+                ArithOp::Sub => x.checked_sub(y),
+                ArithOp::Mul => x.checked_mul(y),
+                ArithOp::Div => x.checked_div(y),
+                ArithOp::Rem => None,
+            }?;
+            Some(r as u64)
+        }};
+    }
+    match w {
+        IntWidth::I8 => signed_c!(i8),
+        IntWidth::I16 => signed_c!(i16),
+        IntWidth::I32 => signed_c!(i32),
+        IntWidth::I64 => signed_c!(i64),
+        IntWidth::U8 => unsigned_c!(u8),
+        IntWidth::U16 => unsigned_c!(u16),
+        IntWidth::U32 => unsigned_c!(u32),
+        IntWidth::U64 => unsigned_c!(u64),
+        IntWidth::I128 => None,
+    }
+}
+
+fn eval_int_checked_abs(w: IntWidth, a: u64) -> Option<u64> {
+    match w {
+        IntWidth::I8 => (a as i8).checked_abs().map(|r| (r as i64) as u64),
+        IntWidth::I16 => (a as i16).checked_abs().map(|r| (r as i64) as u64),
+        IntWidth::I32 => (a as i32).checked_abs().map(|r| (r as i64) as u64),
+        IntWidth::I64 => (a as i64).checked_abs().map(|r| r as u64),
+        _ => None,
+    }
+}
+
+const fn load_off_layout_kind(op: Opcode) -> LayoutKind {
+    match op {
+        Opcode::LoadBoolOff => LayoutKind::Bool,
+        Opcode::LoadI8Off => LayoutKind::Int(IntWidth::I8),
+        Opcode::LoadI16Off => LayoutKind::Int(IntWidth::I16),
+        Opcode::LoadI32Off => LayoutKind::Int(IntWidth::I32),
+        Opcode::LoadI64Off => LayoutKind::Int(IntWidth::I64),
+        Opcode::LoadU8Off => LayoutKind::Int(IntWidth::U8),
+        Opcode::LoadU16Off => LayoutKind::Int(IntWidth::U16),
+        Opcode::LoadU32Off => LayoutKind::Int(IntWidth::U32),
+        Opcode::LoadU64Off => LayoutKind::Int(IntWidth::U64),
+        Opcode::LoadI128Off => LayoutKind::Int(IntWidth::I128),
+        Opcode::LoadStrOff => LayoutKind::Str,
+        _ => LayoutKind::Unit,
+    }
+}
+
+const fn store_off_layout_kind(op: Opcode) -> LayoutKind {
+    match op {
+        Opcode::StoreBoolOff => LayoutKind::Bool,
+        Opcode::StoreI8Off => LayoutKind::Int(IntWidth::I8),
+        Opcode::StoreI16Off => LayoutKind::Int(IntWidth::I16),
+        Opcode::StoreI32Off => LayoutKind::Int(IntWidth::I32),
+        Opcode::StoreI64Off => LayoutKind::Int(IntWidth::I64),
+        Opcode::StoreU8Off => LayoutKind::Int(IntWidth::U8),
+        Opcode::StoreU16Off => LayoutKind::Int(IntWidth::U16),
+        Opcode::StoreU32Off => LayoutKind::Int(IntWidth::U32),
+        Opcode::StoreU64Off => LayoutKind::Int(IntWidth::U64),
+        Opcode::StoreI128Off => LayoutKind::Int(IntWidth::I128),
+        Opcode::StoreStrOff => LayoutKind::Str,
+        _ => LayoutKind::Unit,
+    }
+}
+
+/// 供测试或辅助工具查看函数是否处于快速 256 寄存器路径。
+pub fn func_uses_fast_reg_path(f: &JbcFunc) -> bool {
+    f.reg_types.len() <= 256
+}

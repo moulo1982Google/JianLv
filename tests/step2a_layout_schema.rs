@@ -459,3 +459,63 @@ fn priv_helper() -> I64 uses [] { return 1; }
     assert_eq!(hash_of(v1), hash_of(v1_body_change));
     assert_ne!(hash_of(v1), hash_of(v2_sig_change));
 }
+
+#[test]
+fn t1_11_and_t1_12_jbc_roundtrip_and_cross_call_determinism() {
+    use jian::jbc::{decode_jbc, encode_jbc};
+    use jian::sha256::sha256_bytes;
+
+    // 1. 单文件编译 -> 编解码往返无损 & 连续两次 SHA-256 100% 相同
+    let src = r#"
+state Vault { balance: Price, count: U64 }
+enum Side { Buy, Sell }
+struct Entry { side: Side, px: Price, tag: FixedStr<8> }
+pub fn inspect(v: StateView<Vault>) -> I64 reads [Vault] uses [] {
+    return v.balance.raw() + I64::try_from(v.count).unwrap_or(0);
+}
+fn main() -> I64 reads [Vault] uses [] {
+    let v: Vault = Vault { balance: 10.0_px, count: 5_u64 };
+    return inspect(v.as_view());
+}
+"#;
+    let (b1, _) = jian::compile_to_jbc("det.jian", src).unwrap();
+    let (b2, _) = jian::compile_to_jbc("det.jian", src).unwrap();
+    assert_eq!(sha256_bytes(&b1), sha256_bytes(&b2));
+    let m1 = decode_jbc("det.jbc", &b1).unwrap();
+    let b3 = encode_jbc(&m1).unwrap();
+    assert_eq!(b1, b3);
+
+    // 2. 多包工程连续编译确定性（与加载顺序无关）
+    let dir = fresh_dir("t1_12_det");
+    write_file(
+        &dir,
+        "Jian.toml",
+        "[workspace]\nmembers = [\"s_pkg\", \"a_pkg\"]\n",
+    );
+    write_file(
+        &dir,
+        "s_pkg/Jian.toml",
+        "[package]\nname = \"s_pkg\"\nversion = \"0.1.0\"\nkind = \"lib\"\nlayer = \"state\"\n",
+    );
+    write_file(
+        &dir,
+        "s_pkg/src/lib.jian",
+        "state module;\npub state S { pub x: I64 }\n",
+    );
+    write_file(
+        &dir,
+        "a_pkg/Jian.toml",
+        "[package]\nname = \"a_pkg\"\nversion = \"0.1.0\"\nkind = \"app\"\nlayer = \"mixed\"\n\n[dependencies]\ns_pkg = { path = \"../s_pkg\" }\n",
+    );
+    write_file(
+        &dir,
+        "a_pkg/src/main.jian",
+        "import s_pkg::S;\nfn main() -> I64 uses [] { let s: S = S { x: 42 }; return s.x; }\n",
+    );
+    let (pb1, _) = jian::compile_project_to_jbc(&dir, &ResolveOptions::default()).unwrap();
+    let (pb2, _) = jian::compile_project_to_jbc(&dir, &ResolveOptions::default()).unwrap();
+    assert_eq!(pb1, pb2);
+    let pm = decode_jbc("proj.jbc", &pb1).unwrap();
+    assert_eq!(encode_jbc(&pm).unwrap(), pb1);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1040,3 +1040,351 @@ fn t2_26_and_t2_27_verifier_roundtrip_disasm_and_int_ops() {
     assert!(txt.contains("cold_schema_hash:"));
     assert!(txt.contains("ConstI32Sign"));
 }
+
+#[test]
+fn t2_23_runtime_variant_tag_mismatch_stack_zero_fill_and_empty_enum() {
+    use jian::vm::{CaptureHost, HostVal, Vm, VmConfig, VmTrap};
+
+    // 1. T2-23 ②：Enum(I64|Str) 执行 InitVariant(1)->InitVariant(0)->VariantStoreField(0, 0xDEAD_BEEF)->VariantLoadField(1) 触发 Unreachable
+    let mut m = minimal_valid_module();
+    m.const64.push(0xDEAD_BEEF_u64);
+    m.layouts.push(TypeLayout {
+        canonical_name: "Str".to_string(),
+        kind: LayoutKind::Str,
+        size: 8,
+        align: 8,
+        flags: layout_flags::CONTAINS_STR,
+    }); // L2 = Str
+    m.layouts.push(TypeLayout {
+        canonical_name: "NumOrStr".to_string(),
+        kind: LayoutKind::Enum {
+            tag_bytes: 1,
+            payload_off: 8,
+            variants: vec![
+                VariantDesc {
+                    name: "Num".to_string(),
+                    is_initial: false,
+                    is_terminal: false,
+                    fields: vec![FieldDesc {
+                        name: "0".to_string(),
+                        offset: 0,
+                        layout_id: 0,
+                        refinement: None,
+                    }],
+                },
+                VariantDesc {
+                    name: "Txt".to_string(),
+                    is_initial: false,
+                    is_terminal: false,
+                    fields: vec![FieldDesc {
+                        name: "0".to_string(),
+                        offset: 0,
+                        layout_id: 2,
+                        refinement: None,
+                    }],
+                },
+            ],
+        },
+        size: 16,
+        align: 8,
+        flags: layout_flags::CONTAINS_STR,
+    }); // L3 = NumOrStr
+    m.functions[0].frame_mem_bytes = 16;
+    m.functions[0].frame_slots = vec![FrameSlotDesc {
+        offset: 0,
+        layout_id: 3,
+    }];
+    m.functions[0].reg_types = vec![RegTy::MutPtr(3), RegTy::I64, RegTy::Str, RegTy::I64];
+    m.functions[0].code = vec![
+        enc_ri(Opcode::FrameSlotPtr, 0, 0, 0),
+        enc_ri(Opcode::InitVariant, 0, 0, 1),
+        enc_ri(Opcode::InitVariant, 0, 0, 0),
+        enc_ri(Opcode::Const64, 0, 1, 0),
+        enc_ptr_var(Opcode::VariantStoreField, 1, 0, 0, 0),
+        enc_ptr_var(Opcode::VariantLoadField, 2, 0, 1, 0), // 当前 tag==0 != 1 -> 运行时 Unreachable!
+        enc_ri(Opcode::ConstI32Sign, 0, 3, 0),
+        enc_rrr(Opcode::Ret, 0, 0, 3, 0),
+    ];
+    let vm_mod = verify_module("t2_23_toctou.jbc", m).unwrap();
+    let mut vm = Vm::new(vm_mod, VmConfig::default()).unwrap();
+    let mut host = CaptureHost::new();
+    let err = vm.run_main(&mut host).unwrap_err();
+    assert_eq!(err.trap, VmTrap::Unreachable);
+
+    // 2. T2-23 ③：子帧写 0xDEAD_BEEF 返回后，新帧读零初始化含 Str 槽得合法 ""
+    let mut m2 = minimal_valid_module();
+    m2.const64.push(0xDEAD_BEEF_u64);
+    m2.layouts.push(TypeLayout {
+        canonical_name: "Str".to_string(),
+        kind: LayoutKind::Str,
+        size: 8,
+        align: 8,
+        flags: layout_flags::CONTAINS_STR,
+    }); // L2 = Str
+    m2.layouts.push(TypeLayout {
+        canonical_name: "SNum".to_string(),
+        kind: LayoutKind::Struct {
+            fields: vec![FieldDesc {
+                name: "x".to_string(),
+                offset: 0,
+                layout_id: 0,
+                refinement: None,
+            }],
+        },
+        size: 8,
+        align: 8,
+        flags: layout_flags::POD_BITWISE_EQ,
+    }); // L3 = SNum
+    m2.layouts.push(TypeLayout {
+        canonical_name: "SStr".to_string(),
+        kind: LayoutKind::Struct {
+            fields: vec![FieldDesc {
+                name: "s".to_string(),
+                offset: 0,
+                layout_id: 2,
+                refinement: None,
+            }],
+        },
+        size: 8,
+        align: 8,
+        flags: layout_flags::CONTAINS_STR,
+    }); // L4 = SStr
+    // F1: poison() -> I64（在本地栈写 0xDEAD_BEEF）
+    m2.functions.push(JbcFunc {
+        name: "poison".to_string(),
+        file: "t.jian".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 8,
+        frame_slots: vec![FrameSlotDesc {
+            offset: 0,
+            layout_id: 3,
+        }],
+        reg_types: vec![RegTy::MutPtr(3), RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::FrameSlotPtr, 0, 0, 0),
+            enc_ri(Opcode::Const64, 0, 1, 0),
+            enc_ptr_off(Opcode::StoreI64Off, 1, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    // F2: read_clean() -> Str（直接读零清槽内 Str 字段，必为合法 ""）
+    m2.functions.push(JbcFunc {
+        name: "read_clean".to_string(),
+        file: "t.jian".to_string(),
+        module_kind: ModuleKind::Normal,
+        fn_flags: 0,
+        param_reg_slots: 0,
+        has_sret: false,
+        ret_reg_ty: RegTy::Str,
+        sret_layout_id: 0,
+        frame_mem_bytes: 8,
+        frame_slots: vec![FrameSlotDesc {
+            offset: 0,
+            layout_id: 4,
+        }],
+        reg_types: vec![RegTy::MutPtr(4), RegTy::Str],
+        required_effects: Vec::new(),
+        reads_states: Vec::new(),
+        code: vec![
+            enc_ri(Opcode::FrameSlotPtr, 0, 0, 0),
+            enc_ptr_off(Opcode::LoadStrOff, 1, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    m2.functions[0].reg_types = vec![RegTy::I64, RegTy::Str, RegTy::Str, RegTy::Bool];
+    m2.functions[0].code = vec![
+        enc_call(Opcode::Call, 0, 0, 1),
+        enc_call(Opcode::Call, 1, 0, 2),
+        enc_ri(Opcode::ConstStr, 0, 2, 0), // ""
+        enc_rrr(Opcode::StrEq, 0, 3, 1, 2),
+        enc_ri(Opcode::AssertTrue, 0, 3, TrapKind::Unreachable as u32),
+        enc_ri(Opcode::ConstI32Sign, 0, 0, 77),
+        enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+    ];
+    let vm_mod2 = verify_module("t2_23_zero_fill.jbc", m2).unwrap();
+    let mut vm2 = Vm::new(vm_mod2, VmConfig::default()).unwrap();
+    assert_eq!(vm2.run_main(&mut host).unwrap(), 77);
+    assert_eq!(
+        vm2.call_by_name("read_clean", &[], &mut host).unwrap(),
+        HostVal::Str(String::new())
+    );
+
+    // 3. T2-23 ④：0 变体空枚举执行 ReadTag 零越界返回 VmTrap::Unreachable
+    let mut m3 = minimal_valid_module();
+    m3.layouts.push(TypeLayout {
+        canonical_name: "EmptyEnum".to_string(),
+        kind: LayoutKind::Enum {
+            tag_bytes: 0,
+            payload_off: 0,
+            variants: Vec::new(),
+        },
+        size: 0,
+        align: 1,
+        flags: 0,
+    }); // L2
+    m3.functions[0].frame_mem_bytes = 0;
+    m3.functions[0].frame_slots = vec![FrameSlotDesc {
+        offset: 0,
+        layout_id: 2,
+    }];
+    m3.functions[0].reg_types = vec![RegTy::MutPtr(2), RegTy::U64, RegTy::I64];
+    m3.functions[0].code = vec![
+        enc_ri(Opcode::FrameSlotPtr, 0, 0, 0),
+        enc_rrr(Opcode::ReadTag, 0, 1, 0, 0),
+        enc_ri(Opcode::ConstI32Sign, 0, 2, 0),
+        enc_rrr(Opcode::Ret, 0, 0, 2, 0),
+    ];
+    let vm_mod3 = verify_module("t2_23_empty_enum.jbc", m3).unwrap();
+    let mut vm3 = Vm::new(vm_mod3, VmConfig::default()).unwrap();
+    let err3 = vm3.run_main(&mut host).unwrap_err();
+    assert_eq!(err3.trap, VmTrap::Unreachable);
+}
+
+#[test]
+fn t2_24_runtime_cold_handle_mismatch_and_t2_26_loop_max_and_jmp_fuel() {
+    use jian::vm::{CaptureHost, ColdHandle, HostVal, Vm, VmArg, VmConfig, VmTrap};
+
+    // 1. T2-24 ④：宿主传错 ColdHandle 哈希或越界偏移必须被拒
+    let mut mc = minimal_valid_module();
+    mc.layouts.push(TypeLayout {
+        canonical_name: "ColdS".to_string(),
+        kind: LayoutKind::StateBlock {
+            fields: vec![FieldDesc {
+                name: "x".to_string(),
+                offset: 0,
+                layout_id: 0,
+                refinement: None,
+            }],
+        },
+        size: 8,
+        align: 8,
+        flags: layout_flags::POD_BITWISE_EQ | layout_flags::CONTAINS_STATE_OR_SM,
+    }); // L2
+    let h = compute_cold_schema_hash(&mc.layouts, 2).unwrap();
+    mc.cold_schemas.push(ColdSchemaEntry {
+        canonical_name: "ColdS".to_string(),
+        role: ColdSchemaRole::DefinedColdState,
+        layout_id: 2,
+        size: 8,
+        align: 8,
+        schema_hash: h,
+    });
+    mc.cold_schema_hash = compute_cold_table_hash(&mc.cold_schemas);
+    mc.functions.push(JbcFunc {
+        name: "read_cold".to_string(),
+        file: "c.jian".to_string(),
+        module_kind: ModuleKind::Hotfix,
+        fn_flags: fn_flags::IS_HOTFIX,
+        param_reg_slots: 1,
+        has_sret: false,
+        ret_reg_ty: RegTy::I64,
+        sret_layout_id: 0,
+        frame_mem_bytes: 0,
+        frame_slots: Vec::new(),
+        reg_types: vec![RegTy::StateView(2), RegTy::I64],
+        required_effects: Vec::new(),
+        reads_states: vec![2],
+        code: vec![
+            enc_ptr_off(Opcode::LoadI64Off, 1, 0, 0),
+            enc_rrr(Opcode::Ret, 0, 0, 1, 0),
+        ],
+        line_table: Vec::new(),
+    });
+    let vm_mod = verify_module("t2_24_cold_call.jbc", mc).unwrap();
+    let mut vm = Vm::new(vm_mod, VmConfig::default()).unwrap();
+    let mut host = CaptureHost::new();
+    let good = vm
+        .alloc_cold_state(2, Some(&42_i64.to_le_bytes()))
+        .unwrap();
+    assert_eq!(
+        vm.call_by_name("read_cold", &[VmArg::ColdView(&good)], &mut host)
+            .unwrap(),
+        HostVal::I64(42)
+    );
+    let mut bad_hash = good.clone();
+    bad_hash.schema_hash[0] ^= 0xFF;
+    let err = vm
+        .call_by_name("read_cold", &[VmArg::ColdView(&bad_hash)], &mut host)
+        .unwrap_err();
+    assert!(matches!(err.trap, VmTrap::ColdSchemaMismatch(_)));
+    let bad_oob = ColdHandle {
+        offset: 1024 * 1024 * 1024,
+        ..good
+    };
+    let err2 = vm
+        .call_by_name("read_cold", &[VmArg::ColdView(&bad_oob)], &mut host)
+        .unwrap_err();
+    assert!(matches!(err2.trap, VmTrap::ColdSchemaMismatch(_)));
+
+    // 2. T2-26 ①：LoopIncLtI64(I64::MAX) 零溢出零死循环正常落出
+    let mut m_loop = minimal_valid_module();
+    let max_idx = m_loop.const64.len() as u32;
+    m_loop.const64.push(i64::MAX as u64);
+    m_loop.functions[0].reg_types = vec![RegTy::I64, RegTy::I64];
+    m_loop.functions[0].code = vec![
+        enc_ri(Opcode::Const64, 0, 0, max_idx), // r0 = I64::MAX
+        enc_ri(Opcode::Const64, 0, 1, max_idx), // r1 = I64::MAX
+        enc_br(Opcode::LoopIncLtI64, -1, 0, 1),
+        enc_rrr(Opcode::Ret, 0, 0, 0, 0),
+    ];
+    let vm_mod_l = verify_module("t2_26_loop_max.jbc", m_loop).unwrap();
+    let mut vm_l = Vm::new(vm_mod_l, VmConfig::default()).unwrap();
+    assert_eq!(vm_l.run_main(&mut host).unwrap(), i64::MAX);
+
+    // 3. T2-26 ②：恶意 0: Jmp(-1) 在 fuel_limit = Some(100) 下精准触发 VmTrap::OutOfFuel
+    let mut m_inf = minimal_valid_module();
+    m_inf.functions[0].reg_types = vec![RegTy::I64];
+    m_inf.functions[0].code = vec![enc_ri(Opcode::Jmp, 0, 0, (-1_i32) as u32)];
+    let vm_mod_inf = verify_module("t2_26_jmp_fuel.jbc", m_inf).unwrap();
+    let mut vm_inf = Vm::new(
+        vm_mod_inf,
+        VmConfig {
+            fuel_limit: Some(100),
+            ..VmConfig::default()
+        },
+    )
+    .unwrap();
+    let err_fuel = vm_inf.run_main(&mut host).unwrap_err();
+    assert_eq!(err_fuel.trap, VmTrap::OutOfFuel);
+}
+
+#[test]
+fn t2_27_effect_call_refined_return_guard() {
+    use jian::vm::{CaptureHost, HostVal, Vm, VmConfig, VmTrap};
+
+    let src = r#"
+effect FeeOracle {
+    fn fee_rate() -> Bps<0..=1000>;
+}
+fn main() -> I64 uses [FeeOracle] {
+    let f: Bps<0..=1000> = FeeOracle.fee_rate();
+    let n: Notional = 100.0_px * 100.0_qty;
+    let fee: Notional = n * f;
+    return fee.raw();
+}
+"#;
+    let (bytes, _) = jian::compile_to_jbc("t2_27.jian", src).unwrap();
+    let verified = verify_jbc_bytes("t2_27.jbc", &bytes).unwrap();
+
+    // 正常区间值通过（10000.0 * 250 / 10000 = 250.0 => raw 25_000_000_000）
+    let mut vm_ok = Vm::new(verified.clone(), VmConfig::default()).unwrap();
+    let mut host_ok = CaptureHost::new();
+    host_ok.register("FeeOracle", |_, _| Ok(HostVal::I64(250)));
+    assert_eq!(vm_ok.run_main(&mut host_ok).unwrap(), 25_000_000_000);
+
+    // 恶意宿主返回越界 9999 -> MIR 守卫精准触发 RefinementViolation
+    let mut vm_bad = Vm::new(verified, VmConfig::default()).unwrap();
+    let mut host_bad = CaptureHost::new();
+    host_bad.register("FeeOracle", |_, _| Ok(HostVal::I64(9999)));
+    let err = vm_bad.run_main(&mut host_bad).unwrap_err();
+    assert_eq!(err.trap, VmTrap::RefinementViolation);
+}
