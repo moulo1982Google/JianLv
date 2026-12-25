@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use jian::diag::{diagnostics_to_json_with_catalog, Diagnostic};
+use jian::diag::{diagnostics_to_json_with_catalog, Diagnostic, Span};
+use jian::exe_pack::EmbeddedPayload;
+#[cfg(feature = "jit")]
+use jian::host::{run_verified_with_host_loop_and_tier1, StdHost};
 use jian::host::{run_jbc_bytes_with_std_host, WalMode};
 use jian::i18n::{Locale, MessageCatalog};
 use jian::pkg::{self, ResolveOptions};
@@ -77,16 +80,22 @@ fn main() {
         .and_then(|v| Locale::parse(&v))
         .unwrap_or(Locale::Zh);
 
-    // 启动入口 O(1) 探测 `JIAN_EXE_V1` 52 字节尾标：命中则作为零依赖单文件可执行体直接运行内嵌 `.jbc`
+    // 启动入口 O(1) 探测 `JIAN_EXE_V1` (52B) 与 `JIAN_EAO_V1` (60B) 尾标：命中则作为单文件可执行体直接运行
     if let Ok(exe_path) = env::current_exe() {
-        match jian::exe_pack::try_extract_embedded_jbc(&exe_path) {
-            Ok(Some(jbc_bytes)) => {
+        match jian::exe_pack::try_extract_embedded_payload(&exe_path) {
+            Ok(Some(EmbeddedPayload::JbcOnly(jbc_bytes))) => {
                 let exe_disp = pkg::normalize_display_path(&exe_path);
                 let vm_cfg = VmConfig {
                     max_cold_bytes: 0,
                     ..VmConfig::default()
                 };
-                match run_jbc_bytes_with_std_host(&exe_disp, &jbc_bytes, vm_cfg, &WalMode::None, true) {
+                match run_jbc_bytes_with_std_host(
+                    &exe_disp,
+                    &jbc_bytes,
+                    vm_cfg,
+                    &WalMode::None,
+                    true,
+                ) {
                     Ok(code) => process::exit(code as i32),
                     Err(VmRunError::Diagnostics(diags)) => {
                         let catalog = MessageCatalog::builtin(default_locale);
@@ -97,6 +106,80 @@ fn main() {
                         let catalog = MessageCatalog::builtin(default_locale);
                         eprintln!("{}", trap_err.format_text(&catalog));
                         process::exit(101);
+                    }
+                }
+            }
+            Ok(Some(EmbeddedPayload::JbcAndAot {
+                jbc: jbc_bytes,
+                aot: aot_bytes,
+            })) => {
+                let exe_disp = pkg::normalize_display_path(&exe_path);
+                #[cfg(not(feature = "jit"))]
+                {
+                    let _ = (jbc_bytes, aot_bytes);
+                    let diag = Diagnostic::error_key(
+                        "E_AOT_INVALID",
+                        "E_AOT_INVALID.msg",
+                        &exe_disp,
+                        Span::new(1, 1, 1),
+                    )
+                    .with_arg(
+                        "detail",
+                        "binary compiled without `jit` feature cannot execute JIAN_EAO_V1 AOT payload",
+                    );
+                    let catalog = MessageCatalog::builtin(default_locale);
+                    print_diagnostics(&[diag], "text", &catalog);
+                    process::exit(1);
+                }
+                #[cfg(feature = "jit")]
+                {
+                    let vm_cfg = VmConfig {
+                        max_cold_bytes: 0,
+                        ..VmConfig::default()
+                    };
+                    let res: Result<i64, VmRunError> = (|| {
+                        let verified = jian::jbc_verify::verify_jbc_bytes(&exe_disp, &jbc_bytes)
+                            .map_err(VmRunError::Diagnostics)?;
+                        jian::validate_jbc_runnable_main(&exe_disp, &verified, true)
+                            .map_err(VmRunError::Diagnostics)?;
+                        let aot_eng =
+                            jian_jit::AotEngine::load_verified(&verified, &jbc_bytes, &aot_bytes)
+                                .map_err(|e| {
+                                    VmRunError::Diagnostics(vec![Diagnostic::error_key(
+                                        "E_AOT_INVALID",
+                                        "E_AOT_INVALID.msg",
+                                        &exe_disp,
+                                        Span::new(1, 1, 1),
+                                    )
+                                    .with_arg("detail", e.to_string())])
+                                })?;
+                        let jbc_sha256 = jian::sha256::sha256_bytes(&jbc_bytes);
+                        let mut std_host = StdHost::new();
+                        run_verified_with_host_loop_and_tier1(
+                            &exe_disp,
+                            verified,
+                            jbc_sha256,
+                            vm_cfg,
+                            &mut std_host,
+                            &WalMode::None,
+                            Some((
+                                Box::new(aot_eng),
+                                jian::jit_hook::ExecutionTier::JitEager,
+                            )),
+                        )
+                    })();
+                    match res {
+                        Ok(code) => process::exit(code as i32),
+                        Err(VmRunError::Diagnostics(diags)) => {
+                            let catalog = MessageCatalog::builtin(default_locale);
+                            print_diagnostics(&diags, "text", &catalog);
+                            process::exit(1);
+                        }
+                        Err(VmRunError::Trap(trap_err)) => {
+                            let catalog = MessageCatalog::builtin(default_locale);
+                            eprintln!("{}", trap_err.format_text(&catalog));
+                            process::exit(101);
+                        }
                     }
                 }
             }
@@ -172,6 +255,7 @@ fn main() {
     let mut wal_record: Option<PathBuf> = None;
     let mut wal_replay: Option<PathBuf> = None;
     let mut build_exe = false;
+    let mut build_aot = false;
     let mut no_cache = false;
     let mut offline = false;
     let mut frozen = false;
@@ -268,6 +352,9 @@ fn main() {
             "--exe" => {
                 build_exe = true;
             }
+            "--aot" => {
+                build_aot = true;
+            }
             "--no-cache" => {
                 no_cache = true;
             }
@@ -304,7 +391,18 @@ fn main() {
         MessageCatalog::builtin(locale)
     };
 
-    // 统一在加载多语言配置表后校验 Step 2A CLI 选项，确保中英文错误提示 100% 本地化（闭环 M-06 / T5-09）
+    // 统一在加载多语言配置表后校验 CLI 选项，确保中英文错误提示 100% 本地化
+    if build_aot && (cmd != "build" || !build_exe) {
+        eprintln!("{}", catalog.render("ui.err_aot_build_only", &[]));
+        process::exit(2);
+    }
+    if build_aot {
+        #[cfg(not(feature = "jit"))]
+        {
+            eprintln!("{}", catalog.render("ui.err_aot_requires_jit", &[]));
+            process::exit(2);
+        }
+    }
     let backend = match backend_raw.as_deref() {
         None => "vm",
         Some("vm") => "vm",
@@ -320,25 +418,58 @@ fn main() {
                 "jit"
             }
         }
+        Some("tiered") => {
+            #[cfg(not(feature = "jit"))]
+            {
+                eprintln!("{}", catalog.render("ui.err_jit_feature_disabled", &[]));
+                process::exit(2);
+            }
+            #[cfg(feature = "jit")]
+            {
+                "tiered"
+            }
+        }
         Some(other) => {
             eprintln!("{}", catalog.render("ui.err_invalid_backend", &[("val", other)]));
             process::exit(2);
         }
     };
-    let emit = match emit_raw.as_deref() {
+    let emit_inferred = match emit_raw.as_deref() {
         None => {
             if output.as_deref().is_some_and(|o| o.ends_with(".jbc")) {
                 "jbc"
+            } else if output.as_deref().is_some_and(|o| o.ends_with(".jaot")) {
+                "aot"
+            } else if output
+                .as_deref()
+                .is_some_and(|o| o.ends_with(".o") || o.ends_with(".obj"))
+            {
+                "obj"
             } else {
                 "rust"
             }
         }
         Some("rust") => "rust",
         Some("jbc") => "jbc",
+        Some("aot") => "aot",
+        Some("obj") => "obj",
         Some(other) => {
             eprintln!("{}", catalog.render("ui.err_invalid_emit", &[("val", other)]));
             process::exit(2);
         }
+    };
+    let emit = if emit_inferred == "aot" || emit_inferred == "obj" {
+        #[cfg(not(feature = "jit"))]
+        {
+            eprintln!("{}", catalog.render("ui.err_aot_requires_jit", &[]));
+            process::exit(2);
+        }
+        #[cfg(feature = "jit")]
+        {
+            emit_inferred
+        }
+    } else {
+        emit_inferred
     };
     let fuel_limit = match fuel_raw.as_deref() {
         None => None,
@@ -571,19 +702,65 @@ fn main() {
                             process::exit(1);
                         }
                     };
-                    if let Err(diags) = jian::exe_builder::build_single_file_exe(
-                        &host_exe,
-                        &jbc_bytes,
-                        Path::new(&out_path),
-                    ) {
-                        print_diagnostics(&diags, &format, &catalog);
-                        process::exit(1);
-                    }
-                    if format != "json" {
-                        println!(
-                            "{}",
-                            catalog.render("ui.exe_built", &[("file", &file), ("out", &out_path)])
-                        );
+                    if build_aot {
+                        #[cfg(feature = "jit")]
+                        {
+                            let verified = match jian::jbc_verify::verify_jbc_bytes(&file, &jbc_bytes) {
+                                Ok(v) => v,
+                                Err(diags) => {
+                                    print_diagnostics(&diags, &format, &catalog);
+                                    process::exit(1);
+                                }
+                            };
+                            let aot_bytes =
+                                match jian_jit::AotCompiler::compile_module_to_jaot(&verified, &jbc_bytes) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        let diag = Diagnostic::error_key(
+                                            "E_JIT_COMPILE_FAILED",
+                                            "E_JIT_COMPILE_FAILED.msg",
+                                            &file,
+                                            Span::new(1, 1, 1),
+                                        )
+                                        .with_arg("detail", e.to_string());
+                                        print_diagnostics(&[diag], &format, &catalog);
+                                        process::exit(1);
+                                    }
+                                };
+                            if let Err(diags) = jian::exe_builder::build_single_file_exe_with_aot(
+                                &host_exe,
+                                &jbc_bytes,
+                                &aot_bytes,
+                                Path::new(&out_path),
+                            ) {
+                                print_diagnostics(&diags, &format, &catalog);
+                                process::exit(1);
+                            }
+                            if format != "json" {
+                                println!(
+                                    "{}",
+                                    catalog.render(
+                                        "ui.exe_aot_built",
+                                        &[("file", &file), ("out", &out_path)]
+                                    )
+                                );
+                            }
+                        }
+                    } else {
+                        if let Err(diags) = jian::exe_builder::build_single_file_exe(
+                            &host_exe,
+                            &jbc_bytes,
+                            Path::new(&out_path),
+                        ) {
+                            print_diagnostics(&diags, &format, &catalog);
+                            process::exit(1);
+                        }
+                        if format != "json" {
+                            println!(
+                                "{}",
+                                catalog.render("ui.exe_built", &[("file", &file), ("out", &out_path)])
+                            );
+                        }
                     }
                 }
                 Err(diags) => {
@@ -593,7 +770,103 @@ fn main() {
             }
         }
         "compile" => {
-            if emit == "jbc" {
+            if emit == "aot" || emit == "obj" {
+                let Some(out_path) = output else {
+                    eprintln!("{}", catalog.render("ui.err_aot_output_required", &[]));
+                    process::exit(2);
+                };
+                let is_jbc_input = !project_mode && file.ends_with(".jbc");
+                let compiled = if is_jbc_input {
+                    match fs::read(&file) {
+                        Ok(b) => Ok((b, Vec::new())),
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
+                        }
+                    }
+                } else if project_mode {
+                    jian::compile_project_to_jbc_with_cache(path, &resolve_opts, "jbc", !no_cache)
+                        .map(|(b, w, _)| (b, w))
+                } else {
+                    let src = match fs::read_to_string(&file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
+                        }
+                    };
+                    jian::compile_to_jbc_with_cache(&file, &src, !no_cache)
+                        .map(|(b, w, _)| (b, w))
+                };
+                match compiled {
+                    Ok((jbc_bytes, warnings)) => {
+                        if format == "json" {
+                            println!("{}", diagnostics_to_json_with_catalog(&warnings, &catalog));
+                        } else {
+                            for w in &warnings {
+                                eprintln!("{}", w.format_text(&catalog));
+                            }
+                        }
+                        #[cfg(feature = "jit")]
+                        {
+                            let verified =
+                                match jian::jbc_verify::verify_jbc_bytes(&file, &jbc_bytes) {
+                                    Ok(v) => v,
+                                    Err(diags) => {
+                                        print_diagnostics(&diags, &format, &catalog);
+                                        process::exit(1);
+                                    }
+                                };
+                            let out_res = if emit == "obj" {
+                                jian_jit::AotCompiler::compile_module_to_object(&verified)
+                            } else {
+                                jian_jit::AotCompiler::compile_module_to_jaot(&verified, &jbc_bytes)
+                            };
+                            match out_res {
+                                Ok(artifact_bytes) => {
+                                    if let Err(e) = fs::write(&out_path, artifact_bytes) {
+                                        eprintln!("failed to write '{out_path}': {e}");
+                                        process::exit(1);
+                                    }
+                                    if format != "json" {
+                                        let key = if emit == "obj" {
+                                            "ui.obj_compiled"
+                                        } else {
+                                            "ui.aot_compiled"
+                                        };
+                                        println!(
+                                            "{}",
+                                            catalog.render(
+                                                key,
+                                                &[("file", &file), ("out", &out_path)]
+                                            )
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    let diag = Diagnostic::error_key(
+                                        "E_JIT_COMPILE_FAILED",
+                                        "E_JIT_COMPILE_FAILED.msg",
+                                        &file,
+                                        Span::new(1, 1, 1),
+                                    )
+                                    .with_arg("detail", e.to_string());
+                                    print_diagnostics(&[diag], &format, &catalog);
+                                    process::exit(1);
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "jit"))]
+                        {
+                            let _ = (jbc_bytes, out_path);
+                        }
+                    }
+                    Err(diags) => {
+                        print_diagnostics(&diags, &format, &catalog);
+                        process::exit(1);
+                    }
+                }
+            } else if emit == "jbc" {
                 let Some(out_path) = output else {
                     eprintln!("{}", catalog.render("ui.err_jbc_output_required", &[]));
                     process::exit(2);
@@ -727,7 +1000,7 @@ fn main() {
         }
         "run" => {
             let is_jbc_input = !project_mode && file.ends_with(".jbc");
-            if is_jbc_input || backend == "vm" || backend == "jit" {
+            if is_jbc_input || backend == "vm" || backend == "tiered" || backend == "jit" {
                 let vm_cfg = VmConfig {
                     fuel_limit,
                     max_cold_bytes: 0,
@@ -735,29 +1008,53 @@ fn main() {
                 };
                 let run_jbc = |label: &str, bytes: &[u8]| -> Result<i64, VmRunError> {
                     #[cfg(feature = "jit")]
-                    if backend == "jit" && matches!(wal_mode, WalMode::None) {
+                    if backend == "jit" || backend == "tiered" {
                         let verified = jian::jbc_verify::verify_jbc_bytes(label, bytes)
                             .map_err(VmRunError::Diagnostics)?;
                         jian::validate_jbc_runnable_main(label, &verified, true)
                             .map_err(VmRunError::Diagnostics)?;
-                        let entry_id = verified.module().entry_fn_id as usize;
-                        if jian_jit::is_smoke_jit_eligible(verified.module(), entry_id) {
-                            let engine = jian_jit::JitSmokeEngine::compile_module(&verified)
-                                .map_err(|e| {
-                                    VmRunError::Trap(jian::vm::VmTrapError {
-                                        trap: jian::vm::VmTrap::HostError(e.to_string()),
-                                        backtrace: Vec::new(),
-                                        index_oob: None,
-                                        fuel_limit: None,
-                                    })
+                        let (eng, tier) = if backend == "jit" {
+                            let e = jian_jit::CraneliftJitEngine::compile_all_eager(&verified)
+                                .map_err(|err| {
+                                    VmRunError::Diagnostics(vec![Diagnostic::error_key(
+                                        "E_JIT_COMPILE_FAILED",
+                                        "E_JIT_COMPILE_FAILED.msg",
+                                        label,
+                                        Span::new(1, 1, 1),
+                                    )
+                                    .with_arg("detail", err.to_string())])
                                 })?;
-                            let hv = engine
-                                .execute(entry_id, &[], &[], vm_cfg.fuel_limit)
-                                .map_err(VmRunError::Trap)?;
-                            if let jian::vm::HostVal::I64(code) = hv {
-                                return Ok(code);
-                            }
-                        }
+                            (e, jian::jit_hook::ExecutionTier::JitEager)
+                        } else {
+                            let e = jian_jit::CraneliftJitEngine::new_lazy(&verified).map_err(
+                                |err| {
+                                    VmRunError::Diagnostics(vec![Diagnostic::error_key(
+                                        "E_JIT_COMPILE_FAILED",
+                                        "E_JIT_COMPILE_FAILED.msg",
+                                        label,
+                                        Span::new(1, 1, 1),
+                                    )
+                                    .with_arg("detail", err.to_string())])
+                                },
+                            )?;
+                            (
+                                e,
+                                jian::jit_hook::ExecutionTier::Tiered {
+                                    hot_threshold: 32,
+                                },
+                            )
+                        };
+                        let jbc_sha256 = jian::sha256::sha256_bytes(bytes);
+                        let mut std_host = StdHost::new();
+                        return run_verified_with_host_loop_and_tier1(
+                            label,
+                            verified,
+                            jbc_sha256,
+                            vm_cfg.clone(),
+                            &mut std_host,
+                            &wal_mode,
+                            Some((Box::new(eng), tier)),
+                        );
                     }
                     run_jbc_bytes_with_std_host(label, bytes, vm_cfg.clone(), &wal_mode, true)
                 };

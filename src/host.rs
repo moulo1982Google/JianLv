@@ -13,6 +13,7 @@ use jian_core::{validate_jbc_runnable_main, VmRunError};
 use jian_vm::diag::{Diagnostic, Span};
 use jian_vm::jbc::fn_flags;
 use jian_vm::jbc_verify::{verify_jbc_bytes, VerifiedModule};
+use jian_vm::jit_hook::{ExecutionTier, Tier1Engine};
 use jian_vm::sha256::sha256_bytes;
 use jian_vm::vm::{HostHandler, HostVal, Vm, VmConfig};
 use jian_vm::vm_coro::{AsyncEffectOutcome, AsyncHost, CoroStep};
@@ -533,18 +534,38 @@ pub fn run_jbc_bytes_with_std_host(
     wal_mode: &WalMode,
     strict_std_host_only: bool,
 ) -> Result<i64, VmRunError> {
+    run_jbc_bytes_with_std_host_and_tier1(
+        file,
+        jbc_bytes,
+        config,
+        wal_mode,
+        strict_std_host_only,
+        None,
+    )
+}
+
+/// 在单线程 `HostLoop` 上以标准宿主、可选 `Tier1Engine`（实时 JIT 或 AOT）与 `JWAL_V1` 录制/回放运行 `.jbc`。
+pub fn run_jbc_bytes_with_std_host_and_tier1(
+    file: &str,
+    jbc_bytes: &[u8],
+    config: VmConfig,
+    wal_mode: &WalMode,
+    strict_std_host_only: bool,
+    tier1: Option<(Box<dyn Tier1Engine>, ExecutionTier)>,
+) -> Result<i64, VmRunError> {
     let verified = verify_jbc_bytes(file, jbc_bytes).map_err(VmRunError::Diagnostics)?;
     validate_jbc_runnable_main(file, &verified, strict_std_host_only)
         .map_err(VmRunError::Diagnostics)?;
     let jbc_sha256 = sha256_bytes(jbc_bytes);
     let mut std_host = StdHost::new();
-    run_verified_with_host_loop(
+    run_verified_with_host_loop_and_tier1(
         file,
         verified,
         jbc_sha256,
         config,
         &mut std_host,
         wal_mode,
+        tier1,
     )
 }
 
@@ -557,6 +578,27 @@ pub fn run_verified_with_host_loop(
     std_host: &mut StdHost,
     wal_mode: &WalMode,
 ) -> Result<i64, VmRunError> {
+    run_verified_with_host_loop_and_tier1(
+        file,
+        verified,
+        jbc_sha256,
+        config,
+        std_host,
+        wal_mode,
+        None,
+    )
+}
+
+/// 允许调用方同时注入自定义 `StdHost` 与可选 `Tier1Engine`（JIT/AOT），统一复用同步/异步 `HostLoop` 与 WAL。
+pub fn run_verified_with_host_loop_and_tier1(
+    file: &str,
+    verified: VerifiedModule,
+    jbc_sha256: [u8; 32],
+    config: VmConfig,
+    std_host: &mut StdHost,
+    wal_mode: &WalMode,
+    tier1: Option<(Box<dyn Tier1Engine>, ExecutionTier)>,
+) -> Result<i64, VmRunError> {
     let entry_fn_id = verified.module().entry_fn_id;
     let entry_is_async = (verified.module().functions[entry_fn_id as usize].fn_flags
         & fn_flags::IS_ASYNC)
@@ -564,6 +606,9 @@ pub fn run_verified_with_host_loop(
     let cold_schema_hash = verified.module().cold_schema_hash;
 
     let mut vm = Vm::new(verified, config).map_err(|d| VmRunError::Diagnostics(vec![*d]))?;
+    if let Some((engine, tier)) = tier1 {
+        vm.attach_tier1(engine, tier);
+    }
 
     match wal_mode {
         WalMode::None => {

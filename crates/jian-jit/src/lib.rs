@@ -8,6 +8,10 @@
 //! - 向后完整保留 Step 2B `JitSmokeEngine` 兼容门面，确保既有 `step2b_jit_smoke` 套件零回归。
 
 pub mod abi_ctx;
+pub mod aot;
+pub mod aot_format;
+pub mod aot_mem;
+pub mod aot_obj;
 pub mod bg_compile;
 pub mod engine;
 pub mod lower;
@@ -21,6 +25,11 @@ pub use abi_ctx::{
     TRAP_FIXED_OVERFLOW, TRAP_HOST_ERROR, TRAP_INDEX_OUT_OF_BOUNDS, TRAP_INT_OVERFLOW,
     TRAP_OUT_OF_FUEL, TRAP_REFINEMENT_VIOLATION, TRAP_REQUIRES_VIOLATION, TRAP_STACK_OVERFLOW,
     TRAP_UNREACHABLE,
+};
+pub use aot::{build_aot_isa_for_triple, AotCompiler, AotEngine};
+pub use aot_format::{
+    decode_aot_artifact, encode_aot_artifact, AotArtifact, AotTargetArch, AotTargetOs,
+    CompiledFnRecord, JIAN_AOT_ABI_VERSION, JIAN_AOT_MAGIC,
 };
 pub use bg_compile::BgCompileHandle;
 pub use engine::CraneliftJitEngine;

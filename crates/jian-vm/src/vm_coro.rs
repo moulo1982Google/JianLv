@@ -608,9 +608,17 @@ impl VmCore {
             };
             let mut op = dec_op_raw(ins);
 
-            // 分段 JIT 恢复：当前指令非 AwaitEffect/AwaitCall 且满足分层策略时切入原生码执行，
-            // 遇 Await* 精确同步 active_handler 与 since_safepoint 后无缝落入下方单步挂起逻辑（闭环 C-02 & C-03）。
-            if op != 0xA7 && op != 0xA8 {
+            // 分段 JIT 恢复：仅在合法分段入口 R = {0} ∪ {await_pc + 1}（且当前指令非 AwaitEffect/AwaitCall）
+            // 时检查热计数与分层升级并切入原生码执行，防止 Tiered 模式下在函数体中间 pc 误入分段入口（闭环 C-02 & C-03）。
+            let is_coro_segment_entry = pc == 0
+                || matches!(
+                    self.module.module().functions[f_idx]
+                        .code
+                        .get(pc - 1)
+                        .map(|&prev| dec_op_raw(prev)),
+                    Some(0xA7 | 0xA8)
+                );
+            if is_coro_segment_entry && op != 0xA7 && op != 0xA8 {
                 if let Some(eng) = self.maybe_promote_tier1(f_idx, tier1) {
                     match eng.resume_coro_segment(
                         self,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub use jian_vm::{abi, diag, exe_pack, i18n, jbc, jbc_verify, sha256, vm};
+pub use jian_vm::{abi, diag, exe_pack, i18n, jbc, jbc_verify, jit_hook, sha256, vm};
 
 pub mod ast;
 pub mod cache;
