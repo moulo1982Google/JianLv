@@ -109,6 +109,10 @@ pub(crate) struct CheckCtx<'a> {
     pub(crate) in_pure_predicate: bool,
     pub(crate) in_contract: bool,
     pub(crate) in_sm_guard: bool,
+    pub(crate) is_async_fn: bool,
+    pub(crate) in_slice_for_loop: bool,
+    pub(crate) has_temp_view_in_expr: bool,
+    pub(crate) direct_await_expr_id: Option<usize>,
     pub(crate) ensures_param_vids: Vec<(usize, String)>,
     pub(crate) loop_depth: usize,
     pub(crate) scope_depth: usize,
@@ -719,6 +723,11 @@ impl Checker {
                             .with_arg("method", &m.name),
                         );
                     } else {
+                        if m.is_async {
+                            self.info
+                                .effect_async_methods
+                                .insert((key.clone(), m.name.clone()));
+                        }
                         methods.insert(m.name.clone(), (p_tys, ret_ty));
                     }
                 }
@@ -749,6 +758,42 @@ impl Checker {
                             .with_symbol(&f.name),
                     );
                     continue;
+                }
+                if f.is_async {
+                    self.info.fn_async.insert(key.clone());
+                    if self.scope.module_kind == ModuleKind::State {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_ASYNC_IN_STATE_MODULE",
+                                "E_ASYNC_IN_STATE_MODULE.msg",
+                                &self.file,
+                                f.span,
+                            )
+                            .with_arg("context", &f.name),
+                        );
+                    }
+                    if f.name == "sleep" {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_ASYNC_FORBIDDEN_SLEEP",
+                                "E_ASYNC_FORBIDDEN_SLEEP.msg",
+                                &self.file,
+                                f.span,
+                            )
+                            .with_arg("target", &f.name),
+                        );
+                    }
+                    for (rpath, rsp) in &f.reads {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                                "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                                &self.file,
+                                *rsp,
+                            )
+                            .with_arg("name", rpath.join("::")),
+                        );
+                    }
                 }
                 // 先解析 `reads [...]`
                 let mut reads_vec = Vec::new();
@@ -795,6 +840,17 @@ impl Checker {
                                 .with_hint_key("E_READS_VIOLATION.hint"),
                             );
                         }
+                    }
+                    if f.is_async && self.type_contains_view(&ty) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                                "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                                &self.file,
+                                p.span,
+                            )
+                            .with_arg("name", &p.name),
+                        );
                     }
                     p_tys.push(ty);
                 }
@@ -1164,6 +1220,7 @@ impl Checker {
 
     pub(crate) fn freeze_if_slice(&self, ctx: &mut CheckCtx<'_>, ty: &Ty, roots: &SliceRoots) {
         if let Some(vk) = self.type_view_kind(ty) {
+            ctx.has_temp_view_in_expr = true;
             for (rvid, rname, _) in roots {
                 if *rvid != 0 {
                     ctx.temp_frozen_roots.push((*rvid, rname.clone(), vk));
@@ -1950,6 +2007,35 @@ impl Checker {
             .into_iter()
             .collect();
 
+        if f.is_async {
+            for (p, pty) in f.params.iter().zip(param_tys.iter()) {
+                if pty.contains_state_or_sm(self.tables()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_ASYNC_FORBIDDEN_STATE_OR_SM",
+                            "E_ASYNC_FORBIDDEN_STATE_OR_SM.msg",
+                            &self.file,
+                            p.span,
+                        )
+                        .with_arg("context", &f.name)
+                        .with_arg("ty", self.fmt_ty(pty)),
+                    );
+                }
+            }
+            if ret_ty.contains_state_or_sm(self.tables()) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_FORBIDDEN_STATE_OR_SM",
+                        "E_ASYNC_FORBIDDEN_STATE_OR_SM.msg",
+                        &self.file,
+                        f.span,
+                    )
+                    .with_arg("context", &f.name)
+                    .with_arg("ty", self.fmt_ty(&ret_ty)),
+                );
+            }
+        }
+
         let mut env: HashMap<String, VarEntry> = HashMap::new();
         let mut init_active_slices: HashMap<usize, (String, ViewKind, SliceRoots)> = HashMap::new();
         for (p, ty) in f.params.iter().zip(param_tys) {
@@ -2007,6 +2093,10 @@ impl Checker {
             in_pure_predicate: true,
             in_contract: true,
             in_sm_guard: false,
+            is_async_fn: false,
+            in_slice_for_loop: false,
+            has_temp_view_in_expr: false,
+            direct_await_expr_id: None,
             ensures_param_vids: Vec::new(),
             loop_depth: 0,
             scope_depth: 0,
@@ -2087,6 +2177,10 @@ impl Checker {
             in_pure_predicate: false,
             in_contract: false,
             in_sm_guard: false,
+            is_async_fn: f.is_async,
+            in_slice_for_loop: false,
+            has_temp_view_in_expr: false,
+            direct_await_expr_id: None,
             ensures_param_vids,
             loop_depth: 0,
             scope_depth: 0,
@@ -2156,6 +2250,18 @@ impl Checker {
                         self.check_local_view_type(rty, *span);
                         self.check_hotfix_no_direct_state_value(rty, *span);
                         self.check_nested_containers_not_linear(rty, *span);
+                        if stmt_ctx.is_async_fn && rty.contains_state_or_sm(self.tables()) {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_ASYNC_FORBIDDEN_STATE_OR_SM",
+                                    "E_ASYNC_FORBIDDEN_STATE_OR_SM.msg",
+                                    &self.file,
+                                    *span,
+                                )
+                                .with_arg("context", &stmt_ctx.fn_name)
+                                .with_arg("ty", self.fmt_ty(rty)),
+                            );
+                        }
                     }
                     let mut val_roots = Vec::new();
                     let mut val_ty_opt = None;
@@ -2466,6 +2572,9 @@ impl Checker {
                             if rvid != 0 {
                                 loop_ctx.for_frozen_roots.insert(rvid);
                             }
+                        }
+                        if matches!(ity, Ty::Slice(_)) {
+                            loop_ctx.in_slice_for_loop = true;
                         }
                         match ity {
                             Ty::Array(et, _) | Ty::Slice(et) | Ty::RingBuf(et, _) => {
@@ -4419,9 +4528,92 @@ impl Checker {
                 ty_opt.map(|t| (t, roots))
             }
             ExprKind::Block(blk) => self.check_value_block(blk, env, ctx, expected),
+            ExprKind::Await { call } => {
+                if ctx.state_fields.is_some() {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_ASYNC_IN_STATE_MODULE",
+                            "E_ASYNC_IN_STATE_MODULE.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("context", &ctx.fn_name),
+                    );
+                } else if !ctx.is_async_fn || ctx.in_pure_predicate {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_AWAIT_IN_SYNC_FN",
+                            "E_AWAIT_IN_SYNC_FN.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("context", &ctx.fn_name),
+                    );
+                }
+                if ctx.in_slice_for_loop {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                            "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("name", "for Slice"),
+                    );
+                }
+                if ctx.has_temp_view_in_expr {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                            "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("name", "<expr>"),
+                    );
+                }
+                let mut held: Vec<String> = ctx
+                    .active_slices
+                    .iter()
+                    .filter(|(vid, _)| ctx.future_reads.contains(vid))
+                    .map(|(_, (name, _, _))| name.clone())
+                    .collect();
+                held.sort();
+                held.dedup();
+                for vname in held {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                            "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("name", &vname),
+                    );
+                }
+                let mut call_ctx = ctx.clone();
+                call_ctx.direct_await_expr_id = Some(call.id);
+                self.check_expr(call, env, &call_ctx, expected)
+            }
+            ExprKind::With(w) => self.check_value_block(&w.body, env, ctx, expected),
         };
 
         if let Some((ref ty, _)) = res {
+            if ctx.is_async_fn
+                && !matches!(expr.kind, ExprKind::Ident(_))
+                && ty.contains_state_or_sm(self.tables())
+            {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_FORBIDDEN_STATE_OR_SM",
+                        "E_ASYNC_FORBIDDEN_STATE_OR_SM.msg",
+                        &self.file,
+                        expr.span,
+                    )
+                    .with_arg("context", &ctx.fn_name)
+                    .with_arg("ty", self.fmt_ty(ty)),
+                );
+            }
             self.info.expr_tys.insert(expr.id, ty.clone());
         }
         res
@@ -4449,6 +4641,42 @@ impl Checker {
         self.info
             .resolved_paths
             .insert(expr_id, ResolvedPathTarget::FnCall(fn_key.to_string()));
+
+        // 0. 异步函数调用与 Direct-Await / 禁 sleep 校验
+        let is_awaited = ctx.direct_await_expr_id == Some(expr_id);
+        let is_async_target = self.info.fn_async.contains(fn_key);
+        let short_name = display_callee.rsplit("::").next().unwrap_or(display_callee);
+        if is_awaited && short_name == "sleep" {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_ASYNC_FORBIDDEN_SLEEP",
+                    "E_ASYNC_FORBIDDEN_SLEEP.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", display_callee),
+            );
+        } else if is_async_target && !is_awaited {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_ASYNC_CALL_MUST_AWAIT",
+                    "E_ASYNC_CALL_MUST_AWAIT.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", display_callee),
+            );
+        } else if !is_async_target && is_awaited {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_AWAIT_NON_ASYNC",
+                    "E_AWAIT_NON_ASYNC.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", display_callee),
+            );
+        }
 
         // 1. 传递效应检查（含热更禁区传递防护）
         let mut missing_effs: Vec<String> = Vec::new();
@@ -4520,6 +4748,7 @@ impl Checker {
             );
         }
         let mut seq_ctx = ctx.clone();
+        seq_ctx.direct_await_expr_id = None;
         for (i, arg) in args.iter().enumerate() {
             let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
             let exp_p = param_tys.get(i);
@@ -4869,6 +5098,43 @@ impl Checker {
                 return None;
             };
             self.check_hotfix_no_direct_state_value(&ret_ty, span);
+            let is_awaited = ctx.direct_await_expr_id == Some(expr_id);
+            let is_async_meth = self
+                .info
+                .effect_async_methods
+                .contains(&(eff_key.clone(), method.to_string()));
+            let target_disp = format!("{eff_disp}.{method}");
+            if is_awaited && method == "sleep" {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_FORBIDDEN_SLEEP",
+                        "E_ASYNC_FORBIDDEN_SLEEP.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("target", &target_disp),
+                );
+            } else if is_async_meth && !is_awaited {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_CALL_MUST_AWAIT",
+                        "E_ASYNC_CALL_MUST_AWAIT.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("target", &target_disp),
+                );
+            } else if !is_async_meth && is_awaited {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_AWAIT_NON_ASYNC",
+                        "E_AWAIT_NON_ASYNC.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("target", &target_disp),
+                );
+            }
             if args.len() != params.len() {
                 self.diags.push(
                     Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.effect.msg", &self.file, span)
@@ -4880,6 +5146,7 @@ impl Checker {
                 );
             }
             let mut seq_ctx = ctx.clone();
+            seq_ctx.direct_await_expr_id = None;
             for (i, arg) in args.iter().enumerate() {
                 let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
                 let exp_p = params.get(i);
@@ -4894,6 +5161,29 @@ impl Checker {
         }
 
         // 2. 普通值方法调用（按可变 / 消费 / 只读借用分类处理 Move 与视图冻结）
+        if ctx.direct_await_expr_id == Some(expr_id) {
+            if method == "sleep" {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_FORBIDDEN_SLEEP",
+                        "E_ASYNC_FORBIDDEN_SLEEP.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("target", method),
+                );
+            } else {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_AWAIT_NON_ASYNC",
+                        "E_AWAIT_NON_ASYNC.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("target", method),
+                );
+            }
+        }
         let is_mutating_method = matches!(
             method,
             "set" | "push_overwrite" | "try_push" | "pop_front" | "clear"
@@ -5574,6 +5864,18 @@ impl Checker {
             } else if self.diags.len() > before_diags {
                 return None;
             }
+        }
+
+        if ctx.direct_await_expr_id == Some(expr_id) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_AWAIT_NON_ASYNC",
+                    "E_AWAIT_NON_ASYNC.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", path.join("::")),
+            );
         }
 
         // 1. Option::Some(v)
@@ -6755,6 +7057,18 @@ impl Checker {
                     }
                 }
                 for (bname, bty) in binds {
+                    if arm_ctx.is_async_fn && bty.contains_state_or_sm(self.tables()) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_ASYNC_FORBIDDEN_STATE_OR_SM",
+                                "E_ASYNC_FORBIDDEN_STATE_OR_SM.msg",
+                                &self.file,
+                                arm.span,
+                            )
+                            .with_arg("context", &arm_ctx.fn_name)
+                            .with_arg("ty", self.fmt_ty(&bty)),
+                        );
+                    }
                     let vid = self.alloc_var_id();
                     self.move_states.insert(vid, MoveState::Live);
                     let broots = if let Some(vk) = self.type_view_kind(&bty) {
@@ -7805,6 +8119,10 @@ impl Checker {
                         in_pure_predicate: true,
                         in_contract: false,
                         in_sm_guard: true,
+                        is_async_fn: false,
+                        in_slice_for_loop: false,
+                        has_temp_view_in_expr: false,
+                        direct_await_expr_id: None,
                         ensures_param_vids: Vec::new(),
                         loop_depth: 0,
                         scope_depth: 0,

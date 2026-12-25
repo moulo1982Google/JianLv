@@ -8,12 +8,281 @@
 //! 5. `StateBlock` / `StateView<S>`（`&S`）与一等 `state machine`（`{Name}State`/`Event`/`Error`，错误字段为 `String`）。
 
 use crate::ast::*;
+use crate::diag::Diagnostic;
 use crate::project_check::ParsedModule;
 use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumVariantDefKind, FoldedConst, IntWidth,
     OwnershipKind, ResolvedPathTarget, Ty, TypeInfo, UnitDef,
 };
 use std::collections::HashMap;
+
+/// 校验单文件程序是否包含旧 Rust 转译后端不支持的 Step 2B 特性（`async`/`await`/`with`/非 `Console` 的 `std::host`）。
+pub fn check_rust_backend_supported(
+    file: &str,
+    prog: &Program,
+    info: &TypeInfo,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    check_prog_rust_backend(file, prog, info, &mut diags);
+    diags
+}
+
+/// 校验多文件工程是否包含旧 Rust 转译后端不支持的 Step 2B 特性。
+pub fn check_project_rust_backend_supported(
+    modules: &[ParsedModule],
+    info: &TypeInfo,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for pm in modules {
+        check_prog_rust_backend(&pm.display_path, &pm.program, info, &mut diags);
+    }
+    diags
+}
+
+fn check_prog_rust_backend(
+    file: &str,
+    prog: &Program,
+    info: &TypeInfo,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for imp in &prog.imports {
+        let is_std_host = imp.path.len() >= 2
+            && imp.path[0] == "std"
+            && imp.path[1] == "host"
+            && match &imp.kind {
+                ImportKind::Group(items) => items.iter().any(|it| it.name != "Console"),
+                ImportKind::Single { .. } => {
+                    !(imp.path.len() == 3 && imp.path[2] == "Console")
+                }
+                ImportKind::Wildcard => true,
+            };
+        if is_std_host {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    imp.span,
+                )
+                .with_arg("feature", "std::host"),
+            );
+        }
+    }
+    for item in &prog.items {
+        match item {
+            Item::Effect(e) => {
+                for m in &e.methods {
+                    if m.is_async {
+                        diags.push(
+                            Diagnostic::error_key(
+                                "E_RUST_BACKEND_UNSUPPORTED",
+                                "E_RUST_BACKEND_UNSUPPORTED.msg",
+                                file,
+                                m.span,
+                            )
+                            .with_arg("feature", "async effect method"),
+                        );
+                    }
+                }
+            }
+            Item::Fn(f) => {
+                if f.is_async {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            f.span,
+                        )
+                        .with_arg("feature", "async fn"),
+                    );
+                }
+                for req in &f.requires {
+                    scan_expr_rust_backend(file, req, info, diags);
+                }
+                for ens in &f.ensures {
+                    scan_expr_rust_backend(file, ens, info, diags);
+                }
+                scan_stmts_rust_backend(file, &f.body, info, diags);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_stmts_rust_backend(
+    file: &str,
+    stmts: &[Stmt],
+    info: &TypeInfo,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { value, .. } => {
+                scan_expr_rust_backend(file, value, info, diags);
+            }
+            Stmt::Assign { target, value, .. } => {
+                scan_expr_rust_backend(file, target, info, diags);
+                scan_expr_rust_backend(file, value, info, diags);
+            }
+            Stmt::If(node) => scan_if_rust_backend(file, node, info, diags),
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                scan_expr_rust_backend(file, scrutinee, info, diags);
+                for a in arms {
+                    scan_expr_rust_backend(file, &a.body, info, diags);
+                }
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                scan_expr_rust_backend(file, start, info, diags);
+                scan_expr_rust_backend(file, end, info, diags);
+                scan_stmts_rust_backend(file, &body.stmts, info, diags);
+            }
+            Stmt::ForIter { iter, body, .. } => {
+                scan_expr_rust_backend(file, iter, info, diags);
+                scan_stmts_rust_backend(file, &body.stmts, info, diags);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+}
+
+fn scan_if_rust_backend(
+    file: &str,
+    node: &IfNode,
+    info: &TypeInfo,
+    diags: &mut Vec<Diagnostic>,
+) {
+    scan_expr_rust_backend(file, &node.cond, info, diags);
+    scan_stmts_rust_backend(file, &node.then_block.stmts, info, diags);
+    if let Some(ref t) = node.then_block.tail {
+        scan_expr_rust_backend(file, t, info, diags);
+    }
+    if let Some(eb) = node.else_branch.as_deref() {
+        match eb {
+            ElseBranch::Block(b) => {
+                scan_stmts_rust_backend(file, &b.stmts, info, diags);
+                if let Some(ref t) = b.tail {
+                    scan_expr_rust_backend(file, t, info, diags);
+                }
+            }
+            ElseBranch::ElseIf(inner) => scan_if_rust_backend(file, inner, info, diags),
+        }
+    }
+}
+
+fn scan_expr_rust_backend(
+    file: &str,
+    expr: &Expr,
+    info: &TypeInfo,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match &expr.kind {
+        ExprKind::Await { call } => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "await"),
+            );
+            scan_expr_rust_backend(file, call, info, diags);
+        }
+        ExprKind::With(w) => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "with"),
+            );
+            for m in &w.methods {
+                scan_stmts_rust_backend(file, &m.body, info, diags);
+            }
+            scan_stmts_rust_backend(file, &w.body.stmts, info, diags);
+            if let Some(ref t) = w.body.tail {
+                scan_expr_rust_backend(file, t, info, diags);
+            }
+        }
+        ExprKind::FieldAccess { base, .. }
+        | ExprKind::Unary { expr: base, .. }
+        | ExprKind::Try { expr: base } => scan_expr_rust_backend(file, base, info, diags),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            if info
+                .resolved_effect_calls
+                .get(&expr.id)
+                .is_some_and(|k| k.starts_with("std::host::") && k != "std::host::Console")
+            {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        expr.span,
+                    )
+                    .with_arg("feature", "std::host"),
+                );
+            }
+            scan_expr_rust_backend(file, receiver, info, diags);
+            for a in args {
+                scan_expr_rust_backend(file, a, info, diags);
+            }
+        }
+        ExprKind::Index { base, index } => {
+            scan_expr_rust_backend(file, base, info, diags);
+            scan_expr_rust_backend(file, index, info, diags);
+        }
+        ExprKind::FnCall { args, .. } | ExprKind::PathCall { args, .. } => {
+            for a in args {
+                scan_expr_rust_backend(file, a, info, diags);
+            }
+        }
+        ExprKind::PathStruct { fields, .. } | ExprKind::StructLit { fields, .. } => {
+            for (_, e, _) in fields {
+                scan_expr_rust_backend(file, e, info, diags);
+            }
+        }
+        ExprKind::ArrayLit { elems } => {
+            for e in elems {
+                scan_expr_rust_backend(file, e, info, diags);
+            }
+        }
+        ExprKind::ArrayRepeat { init, .. } => scan_expr_rust_backend(file, init, info, diags),
+        ExprKind::Binary { left, right, .. } => {
+            scan_expr_rust_backend(file, left, info, diags);
+            scan_expr_rust_backend(file, right, info, diags);
+        }
+        ExprKind::If(node) => scan_if_rust_backend(file, node, info, diags),
+        ExprKind::Match { scrutinee, arms } => {
+            scan_expr_rust_backend(file, scrutinee, info, diags);
+            for a in arms {
+                scan_expr_rust_backend(file, &a.body, info, diags);
+            }
+        }
+        ExprKind::Block(b) => {
+            scan_stmts_rust_backend(file, &b.stmts, info, diags);
+            if let Some(ref t) = b.tail {
+                scan_expr_rust_backend(file, t, info, diags);
+            }
+        }
+        ExprKind::UnitLit
+        | ExprKind::IntLit { .. }
+        | ExprKind::DecLit { .. }
+        | ExprKind::BoolLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Ident(_)
+        | ExprKind::StateField { .. }
+        | ExprKind::EventField { .. }
+        | ExprKind::PathValue { .. } => {}
+    }
+}
 
 /// 单文件模式代码生成（保持 100% 兼容，无前缀裸名）。
 pub fn generate_rust(prog: &Program, info: &TypeInfo) -> String {
@@ -2017,6 +2286,9 @@ impl std::ops::Neg for {rname} {{
             ExprKind::If(node) => self.emit_if_node(node, 1, true),
             ExprKind::Match { scrutinee, arms } => self.emit_match(expr.id, scrutinee, arms, 1),
             ExprKind::Block(blk) => self.emit_block_expr(blk, 1),
+            ExprKind::Await { .. } | ExprKind::With(_) => {
+                "unreachable!(\"Step 2B async/with is unsupported in Rust backend\")".to_string()
+            }
         }
     }
 

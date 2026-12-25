@@ -21,8 +21,8 @@ use std::fmt::Write as _;
 pub const JBC_MAGIC: [u8; 4] = *b"JBC\0";
 /// 当前格式主版本号。
 pub const JBC_FORMAT_MAJOR: u16 = 0;
-/// 当前格式次版本号。
-pub const JBC_FORMAT_MINOR: u16 = 1;
+/// 当前格式次版本号（v0.2 兼容解码 v0.1，并新增无栈协程与词法效应处理器表）。
+pub const JBC_FORMAT_MINOR: u16 = 2;
 /// 固定文件头字节长度。
 pub const JBC_HEADER_LEN: usize = 120;
 
@@ -40,10 +40,11 @@ pub mod fn_flags {
     pub const IS_HOTFIX: u32 = 1 << 1;
     pub const IS_SM_STEP: u32 = 1 << 2;
     pub const HAS_ENSURES: u32 = 1 << 3;
-    pub const ALL_KNOWN: u32 = IS_COLD_STATE | IS_HOTFIX | IS_SM_STEP | HAS_ENSURES;
+    pub const IS_ASYNC: u32 = 1 << 4;
+    pub const ALL_KNOWN: u32 = IS_COLD_STATE | IS_HOTFIX | IS_SM_STEP | HAS_ENSURES | IS_ASYNC;
 }
 
-/// 防 DoS 安全配额上限（与 §5.1 P1 严格对齐）。
+/// 防 DoS 安全配额上限（与 P1 严格对齐）。
 pub mod jbc_limits {
     pub const MAX_STRING_POOL_BYTES: usize = 16 * 1024 * 1024;
     pub const MAX_CONST_COUNT: usize = 65_536;
@@ -53,6 +54,9 @@ pub mod jbc_limits {
     pub const MAX_COLD_SCHEMA_COUNT: usize = 16_384;
     pub const MAX_EFFECT_COUNT: usize = 4_096;
     pub const MAX_EFFECT_CALL_SITES: usize = 65_536;
+    pub const MAX_EFFECT_HANDLERS: usize = 4_096;
+    pub const MAX_HANDLER_CAPTURES: usize = 256;
+    pub const MAX_HANDLER_DEPTH: usize = 64;
     pub const MAX_FN_COUNT: usize = 65_536;
     pub const MAX_CODE_LEN_PER_FN: usize = 1_000_000;
     pub const MAX_REGS_PER_FN: usize = 65_535;
@@ -108,6 +112,37 @@ impl RegTy {
     /// 是否为只读指针或只读冷态视图。
     pub const fn is_readonly_ptr(self) -> bool {
         matches!(self, Self::ConstPtr(_) | Self::StateView(_))
+    }
+
+    /// 是否为严禁跨越 `AwaitEffect`/`AwaitCall` 挂起点保持活跃的指针或视图寄存器。
+    pub const fn is_non_suspendable_ptr(self) -> bool {
+        matches!(
+            self,
+            Self::MutPtr(_)
+                | Self::ConstPtr(_)
+                | Self::StateView(_)
+                | Self::Slice(_)
+                | Self::OptSlice(_)
+        )
+    }
+
+    /// 是否允许被 `with` 处理器按值捕获（仅限标量原语、`I128` 寄存器对与不可变 `Str`）。
+    pub const fn is_capturable_pure_val(self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::I128Lo
+                | Self::I128Hi
+                | Self::Str
+        )
     }
 
     /// 将整数位宽映射为对应寄存器类型（`I128` 返回 `I128Lo`）。
@@ -428,7 +463,7 @@ pub enum Opcode {
     RingBufClear = 0x9C,
     RingBufElemConstPtr = 0x9D,
 
-    // 10. 调用、效应、返回与陷阱
+    // 10. 调用、效应、返回、陷阱、无栈协程与词法处理器（v0.2 扩展 0xA7..=0xAA）
     Call = 0xA0,
     EffectCall = 0xA1,
     Ret = 0xA2,
@@ -436,6 +471,10 @@ pub enum Opcode {
     RetVoid = 0xA4,
     Trap = 0xA5,
     AssertTrue = 0xA6,
+    AwaitEffect = 0xA7,
+    AwaitCall = 0xA8,
+    PushHandler = 0xA9,
+    PopHandler = 0xAA,
 }
 
 impl Opcode {
@@ -569,6 +608,10 @@ impl Opcode {
             0xA4 => Some(Self::RetVoid),
             0xA5 => Some(Self::Trap),
             0xA6 => Some(Self::AssertTrue),
+            0xA7 => Some(Self::AwaitEffect),
+            0xA8 => Some(Self::AwaitCall),
+            0xA9 => Some(Self::PushHandler),
+            0xAA => Some(Self::PopHandler),
             _ => None,
         }
     }
@@ -683,14 +726,23 @@ pub struct FrameSlotDesc {
     pub layout_id: LayoutId,
 }
 
-/// 效应方法 ABI 描述（支持标量、`I128`、`Str`、聚合 `sret`、`Slice`、`StateView`）。
+/// 效应方法 ABI 描述（支持标量、`I128`、`Str`、聚合 `sret`、`Slice`、`StateView` 与 `is_async`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectMethodDesc {
     pub name: String,
+    pub is_async: bool,
     pub has_sret: bool,
     pub sret_layout_id: LayoutId,
     pub param_reg_tys: Vec<RegTy>,
     pub ret_reg_ty: RegTy,
+}
+
+/// 词法作用域 `with` 效应处理器描述符（v0.2 存入 Section 5 尾部子段）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectHandlerDesc {
+    pub eff_id: u16,
+    pub capture_reg_tys: Vec<RegTy>,
+    pub method_fn_ids: Vec<u32>,
 }
 
 /// 效应能力描述符。
@@ -760,6 +812,7 @@ pub struct JbcModule {
     pub cold_schemas: Vec<ColdSchemaEntry>,
     pub effects: Vec<EffectDesc>,
     pub effect_call_sites: Vec<EffectCallSite>,
+    pub effect_handlers: Vec<EffectHandlerDesc>,
     pub functions: Vec<JbcFunc>,
 }
 
@@ -994,7 +1047,8 @@ pub fn encode_jbc(module: &JbcModule) -> Result<Vec<u8>, String> {
     }
     write_section(&mut payload, SEC_COLD_SCHEMAS, &s4)?;
 
-    // Section 5: EffectTable + EffectCallSite
+    // Section 5: EffectTable + EffectCallSite (+ v0.2 EffectHandlerTable)
+    let is_v2 = module.format_minor >= 2;
     let mut s5 = Vec::new();
     write_u32(&mut s5, module.effects.len() as u32);
     for eff in &module.effects {
@@ -1003,6 +1057,9 @@ pub fn encode_jbc(module: &JbcModule) -> Result<Vec<u8>, String> {
         write_u32(&mut s5, eff.methods.len() as u32);
         for m in &eff.methods {
             write_u32(&mut s5, sid(&m.name));
+            if is_v2 {
+                s5.push(u8::from(m.is_async));
+            }
             s5.push(u8::from(m.has_sret));
             write_u32(&mut s5, m.sret_layout_id);
             write_u32(&mut s5, m.param_reg_tys.len() as u32);
@@ -1016,6 +1073,20 @@ pub fn encode_jbc(module: &JbcModule) -> Result<Vec<u8>, String> {
     for cs in &module.effect_call_sites {
         write_u16(&mut s5, cs.eff_id);
         write_u16(&mut s5, cs.method_idx);
+    }
+    if is_v2 {
+        write_u32(&mut s5, module.effect_handlers.len() as u32);
+        for h in &module.effect_handlers {
+            write_u16(&mut s5, h.eff_id);
+            write_u32(&mut s5, h.capture_reg_tys.len() as u32);
+            for &rt in &h.capture_reg_tys {
+                encode_reg_ty(&mut s5, rt);
+            }
+            write_u32(&mut s5, h.method_fn_ids.len() as u32);
+            for &fid in &h.method_fn_ids {
+                write_u32(&mut s5, fid);
+            }
+        }
     }
     write_section(&mut payload, SEC_EFFECTS, &s5)?;
 
@@ -1320,7 +1391,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let _ = hdr.read_bytes(4)?;
     let format_major = hdr.read_u16()?;
     let format_minor = hdr.read_u16()?;
-    if format_major != JBC_FORMAT_MAJOR || format_minor != JBC_FORMAT_MINOR {
+    if format_major != JBC_FORMAT_MAJOR || (format_minor != 1 && format_minor != JBC_FORMAT_MINOR) {
         return Err(Box::new(
             Diagnostic::error_key(
                 "E_JBC_UNSUPPORTED_VERSION",
@@ -1642,7 +1713,8 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     }
     r4.ensure_eof("ColdSchemaTable")?;
 
-    // Section 5: EffectTable
+    // Section 5: EffectTable (+ v0.2 EffectHandlerTable)
+    let is_v2 = format_minor >= 2;
     let s5_bytes = pr.read_section_slice(SEC_EFFECTS)?;
     let mut r5 = Reader::new(file, s5_bytes);
     let eff_count = r5.read_u32()? as usize;
@@ -1660,6 +1732,11 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         let mut methods = Vec::with_capacity(m_count.min(32));
         for _ in 0..m_count {
             let name = get_str(r5.read_u32()?)?;
+            let is_async = if is_v2 {
+                r5.read_bool_u8("is_async")?
+            } else {
+                false
+            };
             let has_sret = r5.read_bool_u8("has_sret")?;
             let sret_layout_id = r5.read_u32()?;
             let p_count = r5.read_u32()? as usize;
@@ -1673,6 +1750,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
             let ret_reg_ty = decode_reg_ty(&mut r5)?;
             methods.push(EffectMethodDesc {
                 name,
+                is_async,
                 has_sret,
                 sret_layout_id,
                 param_reg_tys,
@@ -1695,6 +1773,38 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
             eff_id: r5.read_u16()?,
             method_idx: r5.read_u16()?,
         });
+    }
+    let mut effect_handlers = Vec::new();
+    if is_v2 {
+        let h_count = r5.read_u32()? as usize;
+        if h_count > jbc_limits::MAX_EFFECT_HANDLERS {
+            return Err(r5.err_limit(format!("EffectHandlerTable count {h_count} exceeds limit")));
+        }
+        effect_handlers = Vec::with_capacity(h_count.min(64));
+        for _ in 0..h_count {
+            let eff_id = r5.read_u16()?;
+            let cap_count = r5.read_u32()? as usize;
+            if cap_count > jbc_limits::MAX_HANDLER_CAPTURES {
+                return Err(r5.err_limit(format!("EffectHandler captures {cap_count} exceeds limit")));
+            }
+            let mut capture_reg_tys = Vec::with_capacity(cap_count.min(64));
+            for _ in 0..cap_count {
+                capture_reg_tys.push(decode_reg_ty(&mut r5)?);
+            }
+            let fn_count = r5.read_u32()? as usize;
+            if fn_count > MAX_FIELDS_PER_RECORD {
+                return Err(r5.err_limit(format!("EffectHandler methods {fn_count} exceeds limit")));
+            }
+            let mut method_fn_ids = Vec::with_capacity(fn_count.min(32));
+            for _ in 0..fn_count {
+                method_fn_ids.push(r5.read_u32()?);
+            }
+            effect_handlers.push(EffectHandlerDesc {
+                eff_id,
+                capture_reg_tys,
+                method_fn_ids,
+            });
+        }
     }
     r5.ensure_eof("EffectTable")?;
 
@@ -1831,6 +1941,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
         cold_schemas,
         effects,
         effect_call_sites,
+        effect_handlers,
         functions,
     })
 }

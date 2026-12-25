@@ -60,6 +60,7 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
         }),
         Item::Fn(FnDecl {
             vis: Visibility::Private,
+            is_async: false,
             name: "f".to_string(),
             params: vec![],
             ret_ty: TypeRef::Unit,

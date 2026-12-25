@@ -47,6 +47,11 @@ pub enum TokenKind {
     Module,
     Hotfix,
 
+    // Step 2B 新增 3 个硬保留关键字
+    Async,
+    Await,
+    With,
+
     // 标识符、通配符与字面量
     Ident(String),
     Underscore,
@@ -430,6 +435,9 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "as" => TokenKind::As,
                     "module" => TokenKind::Module,
                     "hotfix" => TokenKind::Hotfix,
+                    "async" => TokenKind::Async,
+                    "await" => TokenKind::Await,
+                    "with" => TokenKind::With,
                     _ => TokenKind::Ident(word.to_string()),
                 };
                 tokens.push(Token {

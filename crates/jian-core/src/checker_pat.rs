@@ -700,6 +700,17 @@ pub fn collect_read_var_ids_in_expr(
             }
         }
         ExprKind::Block(b) => collect_read_var_ids_in_block(b, visible, out),
+        ExprKind::Await { call } => collect_read_var_ids_in_expr(call, visible, out),
+        ExprKind::With(w) => {
+            for m in &w.methods {
+                let mut m_vis = visible.clone();
+                for p in &m.params {
+                    m_vis.remove(&p.name);
+                }
+                collect_read_var_ids_in_stmts_and_tail(&m.body, None, &m_vis, out);
+            }
+            collect_read_var_ids_in_block(&w.body, visible, out);
+        }
         ExprKind::UnitLit
         | ExprKind::IntLit { .. }
         | ExprKind::DecLit { .. }
@@ -1113,6 +1124,24 @@ fn scan_rebind_expr(
         }
         ExprKind::Block(b) => {
             scan_rebind_block(b, visible, locals, outer_slice_vids, rebinds, out_sources);
+        }
+        ExprKind::Await { call } => {
+            let mut sink = HashSet::new();
+            scan_rebind_expr(call, visible, locals, outer_slice_vids, rebinds, &mut sink);
+        }
+        ExprKind::With(w) => {
+            for m in &w.methods {
+                let mut m_vis = visible.clone();
+                let mut m_locals = locals.clone();
+                for p in &m.params {
+                    m_vis.remove(&p.name);
+                    m_locals.remove(&p.name);
+                }
+                for s in &m.body {
+                    scan_rebind_stmt(s, &mut m_vis, &mut m_locals, outer_slice_vids, rebinds);
+                }
+            }
+            scan_rebind_block(&w.body, visible, locals, outer_slice_vids, rebinds, out_sources);
         }
         ExprKind::UnitLit
         | ExprKind::IntLit { .. }

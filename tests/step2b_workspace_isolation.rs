@@ -152,8 +152,8 @@ fn t1_04_bilingual_catalog_parity_and_jian_vm_embed() {
 }
 
 #[test]
-fn t1_05_jian_vm_standalone_execution_without_frontend() {
-    // 仅由前端编出字节流后，验证 jian_vm 独立校验并执行（不耦合前端 AST）
+fn t1_05_jian_vm_standalone_and_export_abi_hash_sensitivity() {
+    // 1. 仅由前端编出字节流后，验证 jian_vm 独立校验并执行（不耦合前端 AST）
     let (bytes, _) = jian::compile_to_jbc(
         "standalone.jian",
         "fn main() -> I64 uses [Console] { let _: I64 = Console.println(\"vm_only_ok\"); return 42; }\n",
@@ -165,4 +165,86 @@ fn t1_05_jian_vm_standalone_execution_without_frontend() {
     let code = vm.run_main(&mut host).unwrap();
     assert_eq!(code, 42);
     assert_eq!(host.stdout.trim(), "vm_only_ok");
+
+    // 2. export_abi_hash 对 pub fn <-> pub async fn 切换敏感
+    let (sync_jbc, _) = jian::compile_to_jbc(
+        "abi_sync.jian",
+        "pub fn work(x: I64) -> I64 uses [] { return x + 1; }\n",
+    )
+    .unwrap();
+    let (async_jbc, _) = jian::compile_to_jbc(
+        "abi_async.jian",
+        "pub async fn work(x: I64) -> I64 uses [] { return x + 1; }\n",
+    )
+    .unwrap();
+    let m_sync = verify_jbc_bytes("abi_sync.jbc", &sync_jbc).unwrap();
+    let m_async = verify_jbc_bytes("abi_async.jbc", &async_jbc).unwrap();
+    assert_ne!(
+        m_sync.module().export_abi_hash,
+        m_async.module().export_abi_hash,
+        "export_abi_hash must change when pub fn toggles async"
+    );
+
+    // 3. export_abi_hash 对 pub effect 方法同步/异步与签名变更敏感
+    let (eff_sync, _) = jian::compile_to_jbc(
+        "eff_sync.jian",
+        "pub effect Io { fn read(id: U64) -> Str; }\n",
+    )
+    .unwrap();
+    let (eff_async, _) = jian::compile_to_jbc(
+        "eff_async.jian",
+        "pub effect Io { async fn read(id: U64) -> Str; }\n",
+    )
+    .unwrap();
+    let me_sync = verify_jbc_bytes("eff_sync.jbc", &eff_sync).unwrap();
+    let me_async = verify_jbc_bytes("eff_async.jbc", &eff_async).unwrap();
+    assert_ne!(
+        me_sync.module().export_abi_hash,
+        me_async.module().export_abi_hash,
+        "export_abi_hash must change when pub effect method toggles async"
+    );
+}
+
+#[test]
+fn t1_06_existing_examples_zero_conflict_and_rust_backend_guard() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // 1. 既有 examples/futures_order.jian（自定义 effect Clock）零冲突编译与校验
+    let futures_src = fs::read_to_string(root.join("examples/futures_order.jian")).unwrap();
+    let (jbc, _) = jian::compile_to_jbc("examples/futures_order.jian", &futures_src).unwrap();
+    let _ = verify_jbc_bytes("futures_order.jbc", &jbc).unwrap();
+
+    // 2. --emit rust 对 async fn / await / with 返回 E_RUST_BACKEND_UNSUPPORTED
+    let async_src = r#"
+effect Io {
+    async fn fetch(id: I64) -> I64;
+}
+async fn run(x: I64) -> I64 uses [Io] {
+    let v: I64 = await Io.fetch(x);
+    return v;
+}
+"#;
+    let err_async = jian::compile_to_rust("a.jian", async_src).unwrap_err();
+    assert!(
+        err_async.iter().any(|d| d.code == "E_RUST_BACKEND_UNSUPPORTED"),
+        "expected E_RUST_BACKEND_UNSUPPORTED for async, got: {err_async:?}"
+    );
+
+    let with_src = r#"
+effect Clock {
+    fn now() -> I64;
+}
+fn run() -> I64 uses [Clock] {
+    let x: I64 = with Clock {
+        fn now() -> I64 { return 7; }
+    } in {
+        Clock.now()
+    };
+    return x;
+}
+"#;
+    let err_with = jian::compile_to_rust("w.jian", with_src).unwrap_err();
+    assert!(
+        err_with.iter().any(|d| d.code == "E_RUST_BACKEND_UNSUPPORTED"),
+        "expected E_RUST_BACKEND_UNSUPPORTED for with, got: {err_with:?}"
+    );
 }

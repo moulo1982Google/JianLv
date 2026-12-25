@@ -12,3 +12,5 @@ pub mod jbc_verify;
 pub mod layout;
 pub mod sha256;
 pub mod vm;
+pub mod vm_coro;
+mod vm_marshal;

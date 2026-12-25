@@ -117,6 +117,7 @@ pub struct EffectDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectMethod {
+    pub is_async: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeRef,
@@ -308,6 +309,7 @@ pub enum PathArg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnDecl {
     pub vis: Visibility,
+    pub is_async: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeRef,
@@ -317,6 +319,24 @@ pub struct FnDecl {
     pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithMethod {
+    pub is_async: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeRef,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithExpr {
+    pub effect_path: Vec<String>,
+    pub effect_span: Span,
+    pub methods: Vec<WithMethod>,
+    pub body: Block,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,6 +549,12 @@ pub enum ExprKind {
         arms: Vec<MatchArm>,
     },
     Block(Block),
+    /// Direct-Await 协程挂起调用表达式：`await f(...)` / `await alias::Eff.m(...)`。
+    Await {
+        call: Box<Expr>,
+    },
+    /// 词法作用域效应处理器表达式：`with Eff { ... } in { ... }`。
+    With(Box<WithExpr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

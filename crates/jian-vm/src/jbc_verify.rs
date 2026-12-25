@@ -114,6 +114,8 @@ impl<'a> Verifier<'a> {
             "E_JBC_CALL_MISMATCH" => "E_JBC_CALL_MISMATCH.msg",
             "E_JBC_EFFECT_VIOLATION" => "E_JBC_EFFECT_VIOLATION.msg",
             "E_JBC_HOTFIX_VIOLATION" => "E_JBC_HOTFIX_VIOLATION.msg",
+            "E_JBC_ASYNC_VIOLATION" => "E_JBC_ASYNC_VIOLATION.msg",
+            "E_JBC_HANDLER_BALANCE" => "E_JBC_HANDLER_BALANCE.msg",
             _ => "E_JBC_INVALID_OPCODE.msg",
         };
         self.err(
@@ -130,13 +132,26 @@ impl<'a> Verifier<'a> {
     // ==================== P1：内存级容器与配额复核 ====================
 
     fn phase1_container_invariants(&mut self) {
-        if self.m.format_major != JBC_FORMAT_MAJOR || self.m.format_minor != JBC_FORMAT_MINOR {
+        if self.m.format_major != JBC_FORMAT_MAJOR
+            || (self.m.format_minor != 1 && self.m.format_minor != JBC_FORMAT_MINOR)
+        {
             self.err(
                 "E_JBC_UNSUPPORTED_VERSION",
                 "E_JBC_UNSUPPORTED_VERSION.msg",
                 &[
                     ("major", self.m.format_major.to_string()),
                     ("minor", self.m.format_minor.to_string()),
+                ],
+            );
+        }
+        if self.m.format_minor == 1 && !self.m.effect_handlers.is_empty() {
+            self.err(
+                "E_JBC_ASYNC_VIOLATION",
+                "E_JBC_ASYNC_VIOLATION.msg",
+                &[
+                    ("func", "<module>".to_string()),
+                    ("pc", "0".to_string()),
+                    ("detail", "v0.1 module forbids non-empty effect_handlers".to_string()),
                 ],
             );
         }
@@ -185,7 +200,14 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        let handler_cap_overflow = self.m.effect_handlers.len() > jbc_limits::MAX_EFFECT_HANDLERS
+            || self
+                .m
+                .effect_handlers
+                .iter()
+                .any(|h| h.capture_reg_tys.len() > jbc_limits::MAX_HANDLER_CAPTURES);
         if jt_overflow
+            || handler_cap_overflow
             || self.m.const64.len() > jbc_limits::MAX_CONST_COUNT
             || self.m.const128.len() > jbc_limits::MAX_CONST_COUNT
             || self.m.layouts.len() > jbc_limits::MAX_LAYOUT_COUNT
@@ -425,6 +447,14 @@ impl<'a> Verifier<'a> {
                 );
             }
             for m in &eff.methods {
+                if self.m.format_minor == 1 && m.is_async {
+                    self.err_inst(
+                        "E_JBC_ASYNC_VIOLATION",
+                        &format!("{}.{}", eff.canonical_id, m.name),
+                        0,
+                        "v0.1 module forbids async effect method",
+                    );
+                }
                 if !self.is_valid_reg_ty(m.ret_reg_ty) || !Self::is_valid_return_reg_ty(m.ret_reg_ty) {
                     self.err(
                         "E_JBC_INVALID_FN",
@@ -727,6 +757,164 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+
+            // IS_ASYNC 无栈协程函数静态安全约束（Step 2B §3.4）
+            let is_async_fn = (f.fn_flags & fn_flags::IS_ASYNC) != 0;
+            if is_async_fn {
+                if self.m.format_minor == 1 {
+                    self.err_inst("E_JBC_ASYNC_VIOLATION", &f.name, 0, "v0.1 module forbids IS_ASYNC fn");
+                }
+                if f.module_kind == ModuleKind::State
+                    || (f.fn_flags & (fn_flags::IS_COLD_STATE | fn_flags::IS_SM_STEP)) != 0
+                {
+                    self.err_inst(
+                        "E_JBC_ASYNC_VIOLATION",
+                        &f.name,
+                        0,
+                        "IS_ASYNC fn cannot be cold state or state machine step",
+                    );
+                }
+                if !f.reads_states.is_empty() {
+                    self.err_inst(
+                        "E_JBC_ASYNC_VIOLATION",
+                        &f.name,
+                        0,
+                        "IS_ASYNC fn forbids non-empty reads_states",
+                    );
+                }
+                if f.has_sret
+                    && self
+                        .m
+                        .layouts
+                        .get(f.sret_layout_id as usize)
+                        .is_some_and(|l| l.contains_state_or_sm())
+                {
+                    self.err_inst(
+                        "E_JBC_ASYNC_VIOLATION",
+                        &f.name,
+                        0,
+                        "IS_ASYNC fn sret layout forbids CONTAINS_STATE_OR_SM",
+                    );
+                }
+                for (si, sl) in f.frame_slots.iter().enumerate() {
+                    if self
+                        .m
+                        .layouts
+                        .get(sl.layout_id as usize)
+                        .is_some_and(|l| l.contains_state_or_sm())
+                    {
+                        self.err_inst(
+                            "E_JBC_ASYNC_VIOLATION",
+                            &f.name,
+                            0,
+                            format!("IS_ASYNC fn frame_slots[{si}] forbids CONTAINS_STATE_OR_SM"),
+                        );
+                    }
+                }
+                for (pi, &rt) in f.reg_types[..f.param_reg_slots as usize].iter().enumerate() {
+                    let ok = match rt {
+                        RegTy::MutPtr(_) => f.has_sret && pi == 0,
+                        RegTy::ConstPtr(lid) => !self
+                            .m
+                            .layouts
+                            .get(lid as usize)
+                            .is_some_and(|l| l.contains_state_or_sm()),
+                        RegTy::StateView(_) | RegTy::Slice(_) | RegTy::OptSlice(_) => false,
+                        _ => true,
+                    };
+                    if !ok {
+                        self.err_inst(
+                            "E_JBC_ASYNC_VIOLATION",
+                            &f.name,
+                            0,
+                            format!("IS_ASYNC fn param r{pi} has forbidden RegTy {rt:?}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. EffectHandlerTable 签名与捕获类型校核（v0.2）
+        for (hi, h) in self.m.effect_handlers.iter().enumerate() {
+            let Some(eff) = self.m.effects.get(h.eff_id as usize) else {
+                self.err_inst(
+                    "E_JBC_HANDLER_BALANCE",
+                    "<module>",
+                    0,
+                    format!("EffectHandler[{hi}] references invalid effect E{}", h.eff_id),
+                );
+                continue;
+            };
+            for (ci, &rt) in h.capture_reg_tys.iter().enumerate() {
+                if !self.is_valid_reg_ty(rt) || !rt.is_capturable_pure_val() {
+                    self.err_inst(
+                        "E_JBC_HANDLER_BALANCE",
+                        "<module>",
+                        0,
+                        format!("EffectHandler[{hi}] capture[{ci}] forbids non-scalar RegTy {rt:?}"),
+                    );
+                }
+            }
+            self.check_param_reg_ty_list(&h.capture_reg_tys, &format!("EffectHandler[{hi}]"));
+            if h.method_fn_ids.len() != eff.methods.len() {
+                self.err_inst(
+                    "E_JBC_HANDLER_BALANCE",
+                    "<module>",
+                    0,
+                    format!(
+                        "EffectHandler[{hi}] method_fn_ids len {} != effect '{}' methods len {}",
+                        h.method_fn_ids.len(),
+                        eff.canonical_id,
+                        eff.methods.len()
+                    ),
+                );
+                continue;
+            }
+            for (mi, (&fid, method)) in h.method_fn_ids.iter().zip(&eff.methods).enumerate() {
+                let Some(mf) = self.m.functions.get(fid as usize) else {
+                    self.err_inst(
+                        "E_JBC_HANDLER_BALANCE",
+                        "<module>",
+                        0,
+                        format!("EffectHandler[{hi}].method[{mi}] references invalid F{fid}"),
+                    );
+                    continue;
+                };
+                let mf_async = (mf.fn_flags & fn_flags::IS_ASYNC) != 0;
+                if mf_async != method.is_async
+                    || mf.has_sret != method.has_sret
+                    || mf.sret_layout_id != method.sret_layout_id
+                    || mf.ret_reg_ty != method.ret_reg_ty
+                {
+                    self.err_inst(
+                        "E_JBC_HANDLER_BALANCE",
+                        &mf.name,
+                        0,
+                        format!("EffectHandler[{hi}].method[{mi}] signature/async mismatch"),
+                    );
+                    continue;
+                }
+                let mut expected_params: Vec<RegTy> = Vec::new();
+                let method_rest = if method.has_sret {
+                    expected_params.push(RegTy::MutPtr(method.sret_layout_id));
+                    &method.param_reg_tys[1..]
+                } else {
+                    &method.param_reg_tys[..]
+                };
+                expected_params.extend_from_slice(&h.capture_reg_tys);
+                expected_params.extend_from_slice(method_rest);
+                let actual_params = &mf.reg_types[..(mf.param_reg_slots as usize).min(mf.reg_types.len())];
+                if actual_params != expected_params.as_slice() {
+                    self.err_inst(
+                        "E_JBC_HANDLER_BALANCE",
+                        &mf.name,
+                        0,
+                        format!(
+                            "EffectHandler[{hi}].method[{mi}] param mismatch (expected {expected_params:?}, got {actual_params:?})"
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -814,7 +1002,6 @@ impl<'a> Verifier<'a> {
         }
 
         let num_regs = f.reg_types.len();
-        let caller_effs: HashSet<u16> = f.required_effects.iter().copied().collect();
         let caller_reads: HashSet<LayoutId> = f.reads_states.iter().copied().collect();
         let is_hotfix = f.module_kind == ModuleKind::Hotfix;
 
@@ -2327,7 +2514,15 @@ impl<'a> Verifier<'a> {
                 }
 
                 // P6：跨函数调用、效应、返回与陷阱
-                Opcode::Call => {
+                Opcode::Call | Opcode::AwaitCall => {
+                    let is_await_call = op == Opcode::AwaitCall;
+                    let caller_is_async = (f.fn_flags & fn_flags::IS_ASYNC) != 0;
+                    if is_await_call && self.m.format_minor == 1 {
+                        self.err_inst("E_JBC_ASYNC_VIOLATION", &fname, pc, "v0.1 module forbids AwaitCall");
+                    }
+                    if is_await_call && !caller_is_async {
+                        self.err_inst("E_JBC_ASYNC_VIOLATION", &fname, pc, "AwaitCall requires IS_ASYNC caller");
+                    }
                     let (dst, arg_base, fn_id) = dec_call(ins);
                     let Some(callee) = self.m.functions.get(fn_id as usize) else {
                         self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, format!("Call target F{fn_id} out of bounds"));
@@ -2338,6 +2533,22 @@ impl<'a> Verifier<'a> {
                         });
                         continue;
                     };
+                    let callee_is_async = (callee.fn_flags & fn_flags::IS_ASYNC) != 0;
+                    if is_await_call && !callee_is_async {
+                        self.err_inst(
+                            "E_JBC_ASYNC_VIOLATION",
+                            &fname,
+                            pc,
+                            format!("AwaitCall target '{}' is not IS_ASYNC", callee.name),
+                        );
+                    } else if !is_await_call && callee_is_async {
+                        self.err_inst(
+                            "E_JBC_ASYNC_VIOLATION",
+                            &fname,
+                            pc,
+                            format!("sync Call cannot invoke IS_ASYNC fn '{}'", callee.name),
+                        );
+                    }
                     let pslots = callee.param_reg_slots as usize;
                     if (arg_base as usize) + pslots > num_regs {
                         self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "Call arg window out of bounds");
@@ -2358,19 +2569,8 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
-                    // 返回值 dst 校验（闭环 M-01.5）
+                    // 返回值 dst 校验（效应包含校核移至 P5 精确效应栈数据流统一验证）
                     self.check_call_dst(f, dst, callee.ret_reg_ty, pc, &mut def_handles);
-                    // 效应包含校验
-                    for &req_eff in &callee.required_effects {
-                        if !caller_effs.contains(&req_eff) {
-                            self.err_inst(
-                                "E_JBC_EFFECT_VIOLATION",
-                                &fname,
-                                pc,
-                                format!("call to '{}' requires undeclared effect E{req_eff}", callee.name),
-                            );
-                        }
-                    }
                     // reads_states 包含校验（闭环 C-03 盲区 B）
                     for &req_st in &callee.reads_states {
                         if !caller_reads.contains(&req_st) {
@@ -2406,7 +2606,15 @@ impl<'a> Verifier<'a> {
                         succs.push(n);
                     }
                 }
-                Opcode::EffectCall => {
+                Opcode::EffectCall | Opcode::AwaitEffect => {
+                    let is_await_eff = op == Opcode::AwaitEffect;
+                    let caller_is_async = (f.fn_flags & fn_flags::IS_ASYNC) != 0;
+                    if is_await_eff && self.m.format_minor == 1 {
+                        self.err_inst("E_JBC_ASYNC_VIOLATION", &fname, pc, "v0.1 module forbids AwaitEffect");
+                    }
+                    if is_await_eff && !caller_is_async {
+                        self.err_inst("E_JBC_ASYNC_VIOLATION", &fname, pc, "AwaitEffect requires IS_ASYNC caller");
+                    }
                     let (dst, arg_base, site_id) = dec_call(ins);
                     let Some(cs) = self.m.effect_call_sites.get(site_id as usize) else {
                         self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("EffectCall site {site_id} out of bounds"));
@@ -2417,15 +2625,28 @@ impl<'a> Verifier<'a> {
                         });
                         continue;
                     };
-                    if !caller_effs.contains(&cs.eff_id) {
+                    let method = &self.m.effects[cs.eff_id as usize].methods[cs.method_idx as usize];
+                    if is_await_eff && !method.is_async {
                         self.err_inst(
-                            "E_JBC_EFFECT_VIOLATION",
+                            "E_JBC_ASYNC_VIOLATION",
                             &fname,
                             pc,
-                            format!("fn missing required effect E{}", cs.eff_id),
+                            format!(
+                                "AwaitEffect target '{}.{}' is not async",
+                                self.m.effects[cs.eff_id as usize].canonical_id, method.name
+                            ),
+                        );
+                    } else if !is_await_eff && method.is_async {
+                        self.err_inst(
+                            "E_JBC_ASYNC_VIOLATION",
+                            &fname,
+                            pc,
+                            format!(
+                                "sync EffectCall cannot invoke async '{}.{}'",
+                                self.m.effects[cs.eff_id as usize].canonical_id, method.name
+                            ),
                         );
                     }
-                    let method = &self.m.effects[cs.eff_id as usize].methods[cs.method_idx as usize];
                     let pslots = method.param_reg_tys.len();
                     if (arg_base as usize) + pslots > num_regs {
                         self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "EffectCall arg window out of bounds");
@@ -2446,6 +2667,58 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     self.check_call_dst(f, dst, method.ret_reg_ty, pc, &mut def_handles);
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::PushHandler => {
+                    if self.m.format_minor == 1 {
+                        self.err_inst("E_JBC_HANDLER_BALANCE", &fname, pc, "v0.1 module forbids PushHandler");
+                    }
+                    let (dst, arg_base, hid) = dec_call(ins);
+                    if dst != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "PushHandler dst must be 0");
+                    }
+                    let Some(h) = self.m.effect_handlers.get(hid as usize) else {
+                        self.err_inst("E_JBC_OFFSET_OOB", &fname, pc, format!("PushHandler id {hid} out of bounds"));
+                        flows.push(InstFlow {
+                            read_handles,
+                            def_handles,
+                            succs,
+                        });
+                        continue;
+                    };
+                    let cslots = h.capture_reg_tys.len();
+                    if (arg_base as usize) + cslots > num_regs {
+                        self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "PushHandler capture window out of bounds");
+                    } else {
+                        for (k, &ct_exp) in h.capture_reg_tys.iter().enumerate() {
+                            let caller_r = arg_base + k as u16;
+                            let ct_got = f.reg_types[caller_r as usize];
+                            if ct_got != ct_exp {
+                                self.err_inst(
+                                    "E_JBC_TYPE_MISMATCH",
+                                    &fname,
+                                    pc,
+                                    format!("PushHandler capture #{k} mismatch (expected {ct_exp:?}, got {ct_got:?})"),
+                                );
+                            } else if ct_got.is_handle() {
+                                read_handles.push(caller_r);
+                            }
+                        }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::PopHandler => {
+                    if self.m.format_minor == 1 {
+                        self.err_inst("E_JBC_HANDLER_BALANCE", &fname, pc, "v0.1 module forbids PopHandler");
+                    }
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    if aux != 0 || dst != 0 || a != 0 || b != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "PopHandler unused fields non-zero");
+                    }
                     if let Some(n) = fallthrough {
                         succs.push(n);
                     }
@@ -2514,20 +2787,6 @@ impl<'a> Verifier<'a> {
         if code_len == 0 {
             return;
         }
-        // 收集所有非标量句柄寄存器并压缩映射到紧凑位索引 0..handle_cnt
-        let mut reg_to_bit: HashMap<u16, usize> = HashMap::new();
-        let mut bit_to_reg: Vec<u16> = Vec::new();
-        for (ri, &rt) in f.reg_types.iter().enumerate() {
-            if rt.is_handle() {
-                let b = bit_to_reg.len();
-                reg_to_bit.insert(ri as u16, b);
-                bit_to_reg.push(ri as u16);
-            }
-        }
-        let handle_cnt = bit_to_reg.len();
-        if handle_cnt == 0 {
-            return;
-        }
 
         // 1. 切分基本块：pc=0、任意跳转目标及分支/终结指令的下一条为块首
         let mut is_leader = vec![false; code_len];
@@ -2589,7 +2848,7 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // 2. 自入口块 0 标记可达块（闭环 M-03：过滤 0 前驱不可达块）
+        // 2. 自入口块 0 标记可达块（过滤 0 前驱不可达块）
         let mut reachable = vec![false; num_bb];
         let mut q = VecDeque::new();
         reachable[0] = true;
@@ -2603,7 +2862,30 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // 3. 预计算每块静态 gen 集合（块内所有 def_handles）
+        // 2A. 精确活跃效应处理器栈（Vec<u16>）平衡性、Call/EffectCall 权限放行与 PushHandler 上界证明（闭环 Critical-04）
+        self.phase5_handler_stack_and_effects(fi, &bb_ranges, &bb_succs, &reachable);
+
+        // 2B. 异步函数跨 AwaitEffect/AwaitCall 反向指针活性证明（严禁 MutPtr/ConstPtr/StateView/Slice/OptSlice 跨挂起存活）
+        if (f.fn_flags & fn_flags::IS_ASYNC) != 0 {
+            self.phase5_async_suspension_liveness(fi, flows, &bb_ranges, &bb_succs, &bb_preds, &reachable);
+        }
+
+        // 3. 收集所有非标量句柄寄存器并压缩映射到紧凑位索引 0..handle_cnt
+        let mut reg_to_bit: HashMap<u16, usize> = HashMap::new();
+        let mut bit_to_reg: Vec<u16> = Vec::new();
+        for (ri, &rt) in f.reg_types.iter().enumerate() {
+            if rt.is_handle() {
+                let b = bit_to_reg.len();
+                reg_to_bit.insert(ri as u16, b);
+                bit_to_reg.push(ri as u16);
+            }
+        }
+        let handle_cnt = bit_to_reg.len();
+        if handle_cnt == 0 {
+            return;
+        }
+
+        // 4. 预计算每块静态 gen 集合（块内所有 def_handles）
         let words = handle_cnt.div_ceil(64);
         let all_ones = BitSet::all_ones(handle_cnt, words);
         let mut entry_init = BitSet::zeros(words);
@@ -2686,6 +2968,310 @@ impl<'a> Verifier<'a> {
                 for &r in &fl.def_handles {
                     if let Some(&b) = reg_to_bit.get(&r) {
                         cur.set(b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// P5A：精确追踪活跃 `with` 效应处理器栈 `Vec<u16>`，统一验证：
+    /// 1. 汇合点逐层 `eff_id` 一致与返回点栈空（`E_JBC_HANDLER_BALANCE`）；
+    /// 2. `Call`/`AwaitCall`/`EffectCall`/`AwaitEffect` 效应满足 `required_effects ∪ active_eff_stack`；
+    /// 3. `PushHandler` 目标处理器函数权限不越界（严禁包含新压入的 `eff_id`）且服从 Hotfix 防火墙。
+    fn phase5_handler_stack_and_effects(
+        &mut self,
+        fi: usize,
+        bb_ranges: &[(usize, usize)],
+        bb_succs: &[Vec<usize>],
+        reachable: &[bool],
+    ) {
+        let f = &self.m.functions[fi];
+        let fname = f.name.clone();
+        let caller_effs: HashSet<u16> = f.required_effects.iter().copied().collect();
+        let caller_reads: HashSet<LayoutId> = f.reads_states.iter().copied().collect();
+        let is_hotfix = f.module_kind == ModuleKind::Hotfix;
+
+        let num_bb = bb_ranges.len();
+        let mut entry_stacks: Vec<Option<Vec<u16>>> = vec![None; num_bb];
+        entry_stacks[0] = Some(Vec::new());
+        let mut work = VecDeque::new();
+        work.push_back(0usize);
+
+        while let Some(bi) = work.pop_front() {
+            if !reachable[bi] {
+                continue;
+            }
+            let mut cur_stack = entry_stacks[bi].clone().unwrap_or_default();
+            let (start, end) = bb_ranges[bi];
+            let mut broke_balance = false;
+
+            for pc in start..end {
+                let ins = f.code[pc];
+                let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+                    continue;
+                };
+                match op {
+                    Opcode::PushHandler => {
+                        let (_, _, hid) = dec_call(ins);
+                        if cur_stack.len() >= jbc_limits::MAX_HANDLER_DEPTH {
+                            self.err_inst(
+                                "E_JBC_HANDLER_BALANCE",
+                                &fname,
+                                pc,
+                                format!("handler stack depth exceeds {}", jbc_limits::MAX_HANDLER_DEPTH),
+                            );
+                            broke_balance = true;
+                            break;
+                        }
+                        if let Some(h) = self.m.effect_handlers.get(hid as usize) {
+                            if is_hotfix
+                                && self
+                                    .m
+                                    .effects
+                                    .get(h.eff_id as usize)
+                                    .is_some_and(|e| e.is_forbidden_hotfix)
+                            {
+                                self.err_inst(
+                                    "E_JBC_HOTFIX_VIOLATION",
+                                    &fname,
+                                    pc,
+                                    format!("hotfix fn forbids PushHandler for forbidden effect E{}", h.eff_id),
+                                );
+                            }
+                            for &mfid in &h.method_fn_ids {
+                                if let Some(mf) = self.m.functions.get(mfid as usize) {
+                                    // 权限上界：仅允许调用方自身 required_effects 与压入前外层活跃处理器栈（严禁包含新压入的 h.eff_id）
+                                    for &req_eff in &mf.required_effects {
+                                        if !caller_effs.contains(&req_eff) && !cur_stack.contains(&req_eff) {
+                                            self.err_inst(
+                                                "E_JBC_HANDLER_BALANCE",
+                                                &fname,
+                                                pc,
+                                                format!(
+                                                    "PushHandler method '{}' requires unauthorized effect E{req_eff}",
+                                                    mf.name
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    for &req_st in &mf.reads_states {
+                                        if !caller_reads.contains(&req_st) {
+                                            self.err_inst(
+                                                "E_JBC_HANDLER_BALANCE",
+                                                &fname,
+                                                pc,
+                                                format!(
+                                                    "PushHandler method '{}' requires undeclared reads L{req_st}",
+                                                    mf.name
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    if is_hotfix {
+                                        let returns_state = mf.has_sret
+                                            && self
+                                                .m
+                                                .layouts
+                                                .get(mf.sret_layout_id as usize)
+                                                .is_some_and(|l| l.contains_state_or_sm());
+                                        if (mf.fn_flags & fn_flags::IS_SM_STEP) != 0
+                                            || returns_state
+                                            || !Self::is_valid_return_reg_ty(mf.ret_reg_ty)
+                                        {
+                                            self.err_inst(
+                                                "E_JBC_HOTFIX_VIOLATION",
+                                                &fname,
+                                                pc,
+                                                format!(
+                                                    "hotfix PushHandler forbids stateful/step handler method '{}'",
+                                                    mf.name
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            cur_stack.push(h.eff_id);
+                        }
+                    }
+                    Opcode::PopHandler => {
+                        if cur_stack.pop().is_none() {
+                            self.err_inst(
+                                "E_JBC_HANDLER_BALANCE",
+                                &fname,
+                                pc,
+                                "PopHandler on empty handler stack",
+                            );
+                            broke_balance = true;
+                            break;
+                        }
+                    }
+                    Opcode::Call | Opcode::AwaitCall => {
+                        let (_, _, fn_id) = dec_call(ins);
+                        if let Some(callee) = self.m.functions.get(fn_id as usize) {
+                            for &req_eff in &callee.required_effects {
+                                if !caller_effs.contains(&req_eff) && !cur_stack.contains(&req_eff) {
+                                    self.err_inst(
+                                        "E_JBC_EFFECT_VIOLATION",
+                                        &fname,
+                                        pc,
+                                        format!("call to '{}' requires undeclared effect E{req_eff}", callee.name),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Opcode::EffectCall | Opcode::AwaitEffect => {
+                        let (_, _, site_id) = dec_call(ins);
+                        if let Some(cs) = self.m.effect_call_sites.get(site_id as usize) {
+                            if !caller_effs.contains(&cs.eff_id) && !cur_stack.contains(&cs.eff_id) {
+                                self.err_inst(
+                                    "E_JBC_EFFECT_VIOLATION",
+                                    &fname,
+                                    pc,
+                                    format!("fn missing required effect E{}", cs.eff_id),
+                                );
+                            }
+                        }
+                    }
+                    Opcode::Ret | Opcode::RetI128 | Opcode::RetVoid if !cur_stack.is_empty() => {
+                        self.err_inst(
+                            "E_JBC_HANDLER_BALANCE",
+                            &fname,
+                            pc,
+                            format!("return with non-empty handler stack depth {}", cur_stack.len()),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            if broke_balance {
+                continue;
+            }
+            for &sb in &bb_succs[bi] {
+                if !reachable[sb] {
+                    continue;
+                }
+                match &entry_stacks[sb] {
+                    None => {
+                        entry_stacks[sb] = Some(cur_stack.clone());
+                        work.push_back(sb);
+                    }
+                    Some(existing) => {
+                        if existing != &cur_stack {
+                            let target_pc = bb_ranges[sb].0;
+                            self.err_inst(
+                                "E_JBC_HANDLER_BALANCE",
+                                &fname,
+                                target_pc,
+                                format!("handler stack mismatch at merge: {existing:?} vs {cur_stack:?}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// P5B：`IS_ASYNC` 函数反向指针活性分析，确保除 `has_sret` 的 `r0` 外零指针/视图/切片寄存器跨 `Await*` 存活。
+    fn phase5_async_suspension_liveness(
+        &mut self,
+        fi: usize,
+        flows: &[InstFlow],
+        bb_ranges: &[(usize, usize)],
+        bb_succs: &[Vec<usize>],
+        bb_preds: &[Vec<usize>],
+        reachable: &[bool],
+    ) {
+        let f = &self.m.functions[fi];
+        let mut reg_to_bit: HashMap<u16, usize> = HashMap::new();
+        let mut bit_to_reg: Vec<u16> = Vec::new();
+        for (ri, &rt) in f.reg_types.iter().enumerate() {
+            if rt.is_non_suspendable_ptr() && !(f.has_sret && ri == 0) {
+                let b = bit_to_reg.len();
+                reg_to_bit.insert(ri as u16, b);
+                bit_to_reg.push(ri as u16);
+            }
+        }
+        let ptr_cnt = bit_to_reg.len();
+        if ptr_cnt == 0 {
+            return;
+        }
+        let words = ptr_cnt.div_ceil(64);
+        let num_bb = bb_ranges.len();
+        let mut bb_in = vec![BitSet::zeros(words); num_bb];
+        let mut bb_out = vec![BitSet::zeros(words); num_bb];
+
+        let mut work = VecDeque::new();
+        for (bi, &r) in reachable.iter().enumerate() {
+            if r {
+                work.push_back(bi);
+            }
+        }
+
+        while let Some(bi) = work.pop_front() {
+            let mut out = BitSet::zeros(words);
+            for &sb in &bb_succs[bi] {
+                if reachable[sb] {
+                    out.union_assign(&bb_in[sb]);
+                }
+            }
+            let (start, end) = bb_ranges[bi];
+            let mut live = out.clone();
+            for fl in flows[start..end].iter().rev() {
+                for &r in &fl.def_handles {
+                    if let Some(&b) = reg_to_bit.get(&r) {
+                        live.clear(b);
+                    }
+                }
+                for &r in &fl.read_handles {
+                    if let Some(&b) = reg_to_bit.get(&r) {
+                        live.set(b);
+                    }
+                }
+            }
+            if out != bb_out[bi] || live != bb_in[bi] {
+                bb_out[bi] = out;
+                bb_in[bi] = live;
+                for &pb in &bb_preds[bi] {
+                    if reachable[pb] {
+                        work.push_back(pb);
+                    }
+                }
+            }
+        }
+
+        // 复扫所有可达基本块，在每条 AwaitEffect / AwaitCall 出口处检验 live_out 为空
+        for (bi, &(start, end)) in bb_ranges.iter().enumerate() {
+            if !reachable[bi] {
+                continue;
+            }
+            let mut live = bb_out[bi].clone();
+            for offset in (0..(end - start)).rev() {
+                let pc = start + offset;
+                let op = Opcode::from_u8(dec_op_raw(f.code[pc])).unwrap();
+                if matches!(op, Opcode::AwaitEffect | Opcode::AwaitCall) {
+                    for (b, &reg) in bit_to_reg.iter().enumerate() {
+                        if live.get(b) {
+                            self.err_inst(
+                                "E_JBC_ASYNC_VIOLATION",
+                                &f.name,
+                                pc,
+                                format!("non-suspendable ptr/view r{reg} ({:?}) live across {:?}", f.reg_types[reg as usize], op),
+                            );
+                        }
+                    }
+                }
+                let fl = &flows[pc];
+                for &r in &fl.def_handles {
+                    if let Some(&b) = reg_to_bit.get(&r) {
+                        live.clear(b);
+                    }
+                }
+                for &r in &fl.read_handles {
+                    if let Some(&b) = reg_to_bit.get(&r) {
+                        live.set(b);
                     }
                 }
             }
@@ -3070,6 +3656,16 @@ impl BitSet {
 
     fn set(&mut self, idx: usize) {
         self.words[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    fn clear(&mut self, idx: usize) {
+        self.words[idx / 64] &= !(1u64 << (idx % 64));
+    }
+
+    fn union_assign(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a |= b;
+        }
     }
 
     fn intersect_assign(&mut self, other: &Self) {

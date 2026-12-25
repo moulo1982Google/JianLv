@@ -96,6 +96,10 @@ pub fn compile_to_rust(file: &str, src: &str) -> Result<(String, Vec<Diagnostic>
     }
     let prog = out.program.expect("program must exist when no errors");
     let info = info.expect("type info must exist when no errors");
+    let unsupported = codegen::check_rust_backend_supported(file, &prog, &info);
+    if !unsupported.is_empty() {
+        return Err(unsupported);
+    }
     let rust_code = codegen::generate_rust(&prog, &info);
     Ok((rust_code, out.diagnostics))
 }
@@ -110,6 +114,10 @@ pub fn compile_to_rust_bin(
     }
     let prog = out.program.expect("program must exist when no errors");
     let info = info.expect("type info must exist when no errors");
+    let unsupported = codegen::check_rust_backend_supported(file, &prog, &info);
+    if !unsupported.is_empty() {
+        return Err(unsupported);
+    }
     let main_fn = prog.items.iter().find_map(|item| match item {
         ast::Item::Fn(f) if f.name == "main" => Some(f),
         _ => None,
@@ -222,6 +230,10 @@ pub fn compile_project_to_rust(
         None
     };
 
+    let unsupported = codegen::check_project_rust_backend_supported(&out.modules, &out.info);
+    if !unsupported.is_empty() {
+        return Err(unsupported);
+    }
     let rust_code = codegen::generate_project_rust(&out.modules, &out.info, entry_main_key.as_deref());
     Ok((rust_code, out.diagnostics))
 }
@@ -234,6 +246,10 @@ pub fn compile_project_to_rust_bin(
     let out = check_project(input, opts)?;
     if out.has_errors() {
         return Err(out.diagnostics);
+    }
+    let unsupported = codegen::check_project_rust_backend_supported(&out.modules, &out.info);
+    if !unsupported.is_empty() {
+        return Err(unsupported);
     }
     let app_id = pkg::select_target_app(&out.graph, opts.target_package.as_deref())?;
     let entry_mod = out

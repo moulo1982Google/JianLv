@@ -586,6 +586,7 @@ fn t1_08_and_t1_09_vm_cold_schema_gate_and_hotfix_pack_flag() {
         cold_schemas: hotfix_schemas,
         effects: Vec::new(),
         effect_call_sites: Vec::new(),
+        effect_handlers: Vec::new(),
         functions: vec![JbcFunc {
             name: "read_book".to_string(),
             file: "hf.jian".to_string(),

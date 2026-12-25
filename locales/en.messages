@@ -255,7 +255,7 @@ E_ENSURES_MOVED_PARAM.msg = postcondition `ensures` references parameter '{name}
 
 # .jbc Bytecode Verifier diagnostics
 E_JBC_BAD_MAGIC.msg = invalid `.jbc` magic header (expected `JBC\0`)
-E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1)
+E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1 / 0.2)
 E_JBC_TRUNCATED.msg = truncated `.jbc` container, malformed section boundary, or trailing garbage: {detail}
 E_JBC_BAD_CHECKSUM.msg = `.jbc` payload SHA-256 checksum mismatch (bytecode corrupted or tampered)
 E_JBC_LIMIT_EXCEEDED.msg = `.jbc` exceeds security resource quota: {detail}
@@ -289,3 +289,28 @@ E_VM_OUT_OF_FUEL.msg = VM execution fuel exhausted (limit {limit})
 E_VM_STACK_OVERFLOW.msg = VM call stack depth or frame arena overflow (`{detail}`)
 E_VM_HOST_ERROR.msg = host effect execution failed: {detail}
 E_VM_UNREACHABLE.msg = reached unreachable path or violated runtime invariant (`{detail}`)
+
+# Step 2B coroutines, with effect handlers, WAL, single-file exe & backend compatibility
+E_ASYNC_IN_STATE_MODULE.msg = `async fn` and `await` are forbidden in cold state modules or state machines ('{context}')
+E_AWAIT_IN_SYNC_FN.msg = `await` is forbidden inside synchronous function or pure contract/guard '{context}'
+E_ASYNC_CALL_MUST_AWAIT.msg = call to async function or async effect method '{target}' must be immediately awaited
+E_AWAIT_NON_ASYNC.msg = `await` requires an async function or async effect method, but '{target}' is synchronous
+E_ASYNC_FORBIDDEN_SLEEP.msg = `await sleep` and `async fn sleep` are statically forbidden ('{target}'; use `std::host::Timer` scheduling instead)
+E_AWAIT_HOLDING_VIEW_OR_SLICE.msg = non-escaping view or slice '{name}' cannot be an `async fn` parameter or remain live across an `await` point
+E_ASYNC_FORBIDDEN_STATE_OR_SM.msg = async function '{context}' cannot declare, construct, or hold state/state-machine type '{ty}'
+E_WITH_MISSING_METHOD.msg = `with {effect}` handler is missing required method '{method}'
+E_WITH_UNKNOWN_METHOD.msg = `with {effect}` handler defines unknown method '{method}' not declared on effect
+E_WITH_SIG_MISMATCH.msg = `with {effect}` handler method '{method}' signature or `async` qualifier mismatches declaration: {detail}
+E_WITH_CAPTURE_FORBIDDEN.msg = `with` handler methods may only capture immutable scalar primitives or `Str`; cannot capture '{name}' ({detail})
+E_RUST_BACKEND_UNSUPPORTED.msg = legacy Rust backend does not support Step 2B feature '{feature}' (use default `jian-vm` backend)
+E_JBC_ASYNC_VIOLATION.msg = `.jbc` async coroutine safety violation in '{func}' at PC={pc}: {detail}
+E_JBC_HANDLER_BALANCE.msg = `.jbc` `with` effect handler stack balance or privilege violation in '{func}' at PC={pc}: {detail}
+E_VM_CORO_POOL_EXHAUSTED.msg = VM bounded stackless coroutine pool quota exhausted (`{detail}`)
+E_VM_INVALID_CORO_HANDLE.msg = invalid, completed, cancelled, or stale-generation coroutine handle (`{detail}`)
+E_WAL_BAD_FORMAT.msg = invalid or corrupted `JWAL_V1` recording: {detail}
+E_WAL_MISMATCH.msg = deterministic WAL replay divergence: {detail}
+E_WAL_TRUNCATED.msg = deterministic WAL ended prematurely or has trailing unconsumed entries: {detail}
+E_EXE_PACK_INVALID.msg = standalone `JIAN_EXE_V1` packaging or launch verification failed: {detail}
+ui.err_wal_conflict = conflicting flags: `--wal-record` and `--wal-replay` cannot be used together
+ui.err_build_missing_exe_flag = `jian build` currently requires `--exe` and `-o <output>`
+ui.err_jit_feature_disabled = this binary was compiled without the `jit` feature (rebuild with `--features jit`)

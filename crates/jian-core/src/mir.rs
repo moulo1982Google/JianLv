@@ -16,7 +16,7 @@ use crate::ast::{
 use crate::jbc::{
     dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, enc_br, enc_call,
     enc_ptr_off, enc_ptr_var, enc_ri, enc_rrr, fn_flags, int_width_to_code, jbc_flags, ArithOp,
-    CmpCond, EffectCallSite, EffectDesc, EffectMethodDesc, FrameSlotDesc, IntMethodOp, JbcFunc,
+    CmpCond, EffectCallSite, EffectDesc, EffectHandlerDesc, EffectMethodDesc, FrameSlotDesc, IntMethodOp, JbcFunc,
     JbcModule, Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{align_up_u32, LayoutBuilder, LayoutId, LayoutKind};
@@ -197,6 +197,7 @@ struct MirModuleBuilder<'a> {
     effect_method_idx: HashMap<(u16, String), u16>,
     effect_call_sites: Vec<EffectCallSite>,
     effect_call_site_map: HashMap<(u16, u16), u32>,
+    effect_handlers: Vec<EffectHandlerDesc>,
     fn_sigs: HashMap<String, LoweredFnSig>,
     sm_step_fn_ids: HashMap<String, u32>,
 }
@@ -220,6 +221,7 @@ impl<'a> MirModuleBuilder<'a> {
             effect_method_idx: HashMap::new(),
             effect_call_sites: Vec::new(),
             effect_call_site_map: HashMap::new(),
+            effect_handlers: Vec::new(),
             fn_sigs: HashMap::new(),
             sm_step_fn_ids: HashMap::new(),
         }
@@ -358,8 +360,13 @@ impl<'a> MirModuleBuilder<'a> {
                 for pt in &ptys {
                     self.push_param_reg_tys(&mut param_reg_tys, pt)?;
                 }
+                let is_async = self
+                    .info
+                    .effect_async_methods
+                    .contains(&(key.clone(), mname.clone()));
                 mdescs.push(EffectMethodDesc {
                     name: mname,
+                    is_async,
                     has_sret,
                     sret_layout_id,
                     param_reg_tys,
@@ -490,6 +497,9 @@ impl<'a> MirModuleBuilder<'a> {
                     if !decl.ensures.is_empty() {
                         fflags |= fn_flags::HAS_ENSURES;
                     }
+                    if decl.is_async {
+                        fflags |= fn_flags::IS_ASYNC;
+                    }
                     self.fn_sigs.insert(
                         key.clone(),
                         LoweredFnSig {
@@ -605,6 +615,7 @@ impl<'a> MirModuleBuilder<'a> {
             cold_schemas,
             effects: std::mem::take(&mut self.effects),
             effect_call_sites: std::mem::take(&mut self.effect_call_sites),
+            effect_handlers: std::mem::take(&mut self.effect_handlers),
             functions,
         })
     }
@@ -644,7 +655,18 @@ impl<'a> MirModuleBuilder<'a> {
                 ValKind::Agg(lid) => {
                     let r = slot_cursor as u16;
                     slot_cursor += 1;
-                    LocalVar::ConstPtr { reg: r, lid }
+                    if decl.is_async {
+                        // IS_ASYNC 入口序言：立即将 ConstPtr 聚合形参拷入独立本地帧槽，
+                        // 使入口指针寄存器在任何 await 之前永久失活（闭环 Critical-03）。
+                        let sidx = fb.alloc_frame_slot(lid);
+                        let dp = fb.alloc_reg(RegTy::MutPtr(lid));
+                        fb.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, decl.span.line as u32);
+                        let sz = fb.mb.lb.layouts[lid as usize].size;
+                        fb.emit_ptr_off(Opcode::CopyBytes, dp, r, sz, decl.span.line as u32);
+                        LocalVar::Slot { slot_idx: sidx, lid }
+                    } else {
+                        LocalVar::ConstPtr { reg: r, lid }
+                    }
                 }
             };
             fb.define_var(&p.name, lv.clone());
@@ -995,15 +1017,59 @@ enum LocalVar {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum SlotTarget {
+    /// 局部帧槽索引（写入前即时通过 FrameSlotPtr 物化短命 MutPtr，绝不跨 await 存活）。
+    Local { slot_idx: u32, lid: LayoutId },
+    /// 当前函数 sret 隐式参数 r0。
+    Sret { lid: LayoutId },
+}
+
+impl SlotTarget {
+    fn as_mir_val(self) -> MirVal {
+        match self {
+            SlotTarget::Local { slot_idx, lid } => MirVal::Slot { slot_idx, lid },
+            SlotTarget::Sret { lid } => MirVal::Ptr {
+                reg: 0,
+                lid,
+                is_mut: true,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum MirVal {
     Unit,
     Reg(u16),
     I128(u16),
+    /// 纯帧槽索引承载聚合值（零预物化指针，消除跨 await 指针存活）。
+    Slot {
+        slot_idx: u32,
+        lid: LayoutId,
+    },
     Ptr {
         reg: u16,
         lid: LayoutId,
         is_mut: bool,
     },
+}
+
+enum DeferredStep {
+    Field { offset: u32, field_lid: LayoutId },
+    Index { idx_reg: u16, elem_lid: LayoutId },
+}
+
+enum DeferredBase {
+    Slot { slot_idx: u32, lid: LayoutId },
+    RegPtr { ptr: u16, lid: LayoutId, is_mut: bool },
+    SliceReg { slice_reg: u16, elem_lid: LayoutId },
+}
+
+struct DeferredPlace {
+    base: DeferredBase,
+    steps: Vec<DeferredStep>,
+    final_lid: LayoutId,
+    can_mut: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1054,8 +1120,6 @@ struct FnBuilder<'a, 'b> {
     sm_state_vars: HashMap<String, LocalVar>,
     sm_event_vars: HashMap<String, LocalVar>,
     loop_stack: Vec<LoopCtx>,
-    /// 记录由 `FrameSlotPtr` 直接产出的寄存器到帧槽下标的映射，供安全非别名 `sret` 直写复用。
-    slot_ptr_reg: HashMap<u16, u32>,
     /// 记录降级期寄存器/分支偏移超限错误，杜绝 `as u16` 或 24 位相对跳转静默回绕（闭环 M-03）。
     overflow_error: Option<String>,
     terminated: bool,
@@ -1133,7 +1197,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             sm_state_vars: HashMap::new(),
             sm_event_vars: HashMap::new(),
             loop_stack: Vec::new(),
-            slot_ptr_reg: HashMap::new(),
             overflow_error: None,
             terminated: false,
         })
@@ -1207,11 +1270,41 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         idx
     }
 
-    fn alloc_slot_ptr(&mut self, lid: LayoutId, line: u32) -> u16 {
-        let sidx = self.alloc_frame_slot(lid);
-        let r = self.alloc_reg(RegTy::MutPtr(lid));
-        self.emit_ri(Opcode::FrameSlotPtr, 0, r, sidx, line);
-        r
+    fn is_async(&self) -> bool {
+        (self.fn_flags & fn_flags::IS_ASYNC) != 0
+    }
+
+    /// 物化写入目标槽位（若无则分配新本地帧槽），返回 `(短命 MutPtr 寄存器, 对应的无指针结果载体 MirVal)`。
+    fn resolve_target_ptr(
+        &mut self,
+        dst_slot: Option<SlotTarget>,
+        lid: LayoutId,
+        line: u32,
+    ) -> (u16, MirVal) {
+        match dst_slot {
+            Some(SlotTarget::Local {
+                slot_idx,
+                lid: dlid,
+            }) => {
+                let r = self.alloc_reg(RegTy::MutPtr(dlid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, r, slot_idx, line);
+                (r, MirVal::Slot { slot_idx, lid: dlid })
+            }
+            Some(SlotTarget::Sret { lid: dlid }) => (
+                0,
+                MirVal::Ptr {
+                    reg: 0,
+                    lid: dlid,
+                    is_mut: true,
+                },
+            ),
+            None => {
+                let slot_idx = self.alloc_frame_slot(lid);
+                let r = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, r, slot_idx, line);
+                (r, MirVal::Slot { slot_idx, lid })
+            }
+        }
     }
 
     fn push_scope(&mut self) {
@@ -1255,9 +1348,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn emit_ri(&mut self, op: Opcode, aux: u8, dst: u16, imm32: u32, line: u32) {
-        if op == Opcode::FrameSlotPtr {
-            self.slot_ptr_reg.insert(dst, imm32);
-        }
         self.push_ins(enc_ri(op, aux, dst, imm32), line);
     }
 
@@ -1315,8 +1405,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn expect_ptr(&self, v: MirVal) -> Result<(u16, LayoutId, bool), String> {
+    fn expect_ptr(&mut self, v: MirVal, line: u32) -> Result<(u16, LayoutId, bool), String> {
         match v {
+            MirVal::Slot { slot_idx, lid } => {
+                let r = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, r, slot_idx, line);
+                Ok((r, lid, true))
+            }
             MirVal::Ptr { reg, lid, is_mut } => Ok((reg, lid, is_mut)),
             other => Err(format!("expected agg ptr, got {other:?}")),
         }
@@ -1430,7 +1525,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
         match ty {
             Ty::Option(inner) if Self::scalar_refinement_bounds(inner).is_some() => {
-                let (ptr, _, _) = self.expect_ptr(val)?;
+                let (ptr, _, _) = self.expect_ptr(val, line)?;
                 let tag = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::ReadTag, 0, tag, ptr, 0, line);
                 let one = self.alloc_reg(RegTy::U64);
@@ -1458,7 +1553,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if Self::scalar_refinement_bounds(ok_ty).is_some()
                     || Self::scalar_refinement_bounds(err_ty).is_some() =>
             {
-                let (ptr, _, _) = self.expect_ptr(val)?;
+                let (ptr, _, _) = self.expect_ptr(val, line)?;
                 let tag = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::ReadTag, 0, tag, ptr, 0, line);
                 if Self::scalar_refinement_bounds(ok_ty).is_some() {
@@ -1567,9 +1662,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 MirVal::Ptr { reg, .. } => {
                     self.emit_ptr_off(Opcode::CopyBytes, dst_ptr, reg, sz, line);
                 }
+                MirVal::Slot { slot_idx, lid: slid } => {
+                    let sr = self.alloc_reg(RegTy::MutPtr(slid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, sr, slot_idx, line);
+                    self.emit_ptr_off(Opcode::CopyBytes, dst_ptr, sr, sz, line);
+                }
             }
         } else {
-            let (src_reg, _, _) = self.expect_ptr(val)?;
+            let (src_reg, _, _) = self.expect_ptr(val, line)?;
             if src_reg != dst_ptr {
                 self.emit_ptr_off(Opcode::CopyBytes, dst_ptr, src_reg, sz, line);
             }
@@ -1595,10 +1695,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     // 从叶指针读入寄存器
                     self.load_leaf_from_ptr(reg, fld_lid, line)?
                 }
+                MirVal::Slot { slot_idx, lid: slid } => {
+                    let sr = self.alloc_reg(RegTy::MutPtr(slid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, sr, slot_idx, line);
+                    self.load_leaf_from_ptr(sr, fld_lid, line)?
+                }
             };
             self.emit_ptr_var(Opcode::VariantStoreField, r, sum_ptr, var_idx, fld_idx, line);
         } else {
-            let (src_ptr, _, _) = self.expect_ptr(val)?;
+            let (src_ptr, _, _) = self.expect_ptr(val, line)?;
             self.emit_ptr_var(
                 Opcode::VariantStoreField,
                 src_ptr,
@@ -1787,9 +1892,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     ValKind::Agg(lid) => {
                         if let Some(n) = name {
                             let sidx = self.alloc_frame_slot(lid);
-                            let dst = self.alloc_reg(RegTy::MutPtr(lid));
-                            self.emit_ri(Opcode::FrameSlotPtr, 0, dst, sidx, line);
-                            let _ = self.lower_expr_into(value, Some((dst, lid)))?;
+                            let _ = self.lower_expr_into(
+                                value,
+                                Some(SlotTarget::Local { slot_idx: sidx, lid }),
+                            )?;
                             if !self.terminated {
                                 self.define_var(n, LocalVar::Slot { slot_idx: sidx, lid });
                             }
@@ -1806,7 +1912,50 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 span,
             } => {
                 let line = span.line as u32;
-                // 先定位左值地址（包括数组下标），再独立求值右值到临时载体，最后安全写入（满足 DPS 非别名与重叠复制）
+                if self.is_async() {
+                    // 异步函数延迟左值指针物化：先求值路径中的数组下标与右值，待全部 await 完成后再物化目标地址写入（闭环 Critical-02）。
+                    if let ExprKind::Ident(ref n) = target.kind {
+                        let lv = self
+                            .lookup_var(n)
+                            .ok_or_else(|| format!("unbound local var '{n}'"))?;
+                        let rhs = self.lower_expr_val(value)?;
+                        if self.terminated {
+                            return Ok(());
+                        }
+                        match lv {
+                            LocalVar::Unit => {}
+                            LocalVar::Reg(reg) => {
+                                let sr = self.expect_reg(rhs)?;
+                                self.emit_rrr(Opcode::Mov, 0, reg, sr, 0, line);
+                            }
+                            LocalVar::I128(reg) => {
+                                let sr = self.expect_i128(rhs)?;
+                                self.emit_rrr(Opcode::MovI128, 0, reg, sr, 0, line);
+                            }
+                            LocalVar::Slot { slot_idx, lid } => {
+                                let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                                self.emit_ri(Opcode::FrameSlotPtr, 0, dp, slot_idx, line);
+                                self.copy_val_to_mem(dp, lid, rhs, line)?;
+                            }
+                            LocalVar::ConstPtr { .. } => {
+                                return Err("cannot assign to immutable ConstPtr".to_string());
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let dplace = self.lower_deferred_place(target)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    let rhs = self.lower_expr_val(value)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    let (ptr, lid, _) = self.materialize_deferred_place(&dplace, true, line)?;
+                    self.copy_val_to_mem(ptr, lid, rhs, line)?;
+                    return Ok(());
+                }
+                // 同步函数路径：先定位左值地址（包括数组下标），再独立求值右值到临时载体，最后安全写入
                 let loc = self.lower_place(target, true)?;
                 if self.terminated {
                     return Ok(());
@@ -2144,15 +2293,40 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .unwrap_or(Ty::Unit)
             .strip_refinement();
 
-        let (container_reg, len_reg, elem_ty, is_ringbuf) = match &ity {
+        enum IterSource {
+            PtrReg(u16),
+            FrameSlot { slot_idx: u32, lid: LayoutId },
+        }
+
+        let (iter_src, len_reg, elem_ty, is_ringbuf) = match &ity {
             Ty::Array(elem, cap) => {
-                let ptr = self.lower_expr_as_const_ptr(iter)?;
-                if self.terminated {
-                    return Ok(());
-                }
+                let src = if self.is_async() {
+                    let v = self.lower_expr_val(iter)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    match v {
+                        MirVal::Slot { slot_idx, lid } => IterSource::FrameSlot { slot_idx, lid },
+                        other => {
+                            let (p, lid, _) = self.expect_ptr(other, line)?;
+                            let sidx = self.alloc_frame_slot(lid);
+                            let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                            self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
+                            let sz = self.mb.lb.layouts[lid as usize].size;
+                            self.emit_ptr_off(Opcode::CopyBytes, dp, p, sz, line);
+                            IterSource::FrameSlot { slot_idx: sidx, lid }
+                        }
+                    }
+                } else {
+                    let ptr = self.lower_expr_as_const_ptr(iter)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    IterSource::PtrReg(ptr)
+                };
                 let lr = self.alloc_reg(RegTy::U64);
                 self.emit_ri(Opcode::ConstU32Zero, 0, lr, *cap as u32, line);
-                (ptr, lr, (**elem).clone(), false)
+                (src, lr, (**elem).clone(), false)
             }
             Ty::Slice(elem) => {
                 let sv = self.lower_expr_val(iter)?;
@@ -2162,16 +2336,46 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let sr = self.expect_reg(sv)?;
                 let lr = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::SliceLen, 0, lr, sr, 0, line);
-                (sr, lr, (**elem).clone(), false)
+                (IterSource::PtrReg(sr), lr, (**elem).clone(), false)
             }
             Ty::RingBuf(elem, _) => {
-                let ptr = self.lower_expr_as_const_ptr(iter)?;
-                if self.terminated {
-                    return Ok(());
+                if self.is_async() {
+                    let v = self.lower_expr_val(iter)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    let (slot_idx, lid) = match v {
+                        MirVal::Slot { slot_idx, lid } => (slot_idx, lid),
+                        other => {
+                            let (p, lid, _) = self.expect_ptr(other, line)?;
+                            let sidx = self.alloc_frame_slot(lid);
+                            let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                            self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
+                            let sz = self.mb.lb.layouts[lid as usize].size;
+                            self.emit_ptr_off(Opcode::CopyBytes, dp, p, sz, line);
+                            (sidx, lid)
+                        }
+                    };
+                    let tmp_p = self.alloc_reg(RegTy::MutPtr(lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, tmp_p, slot_idx, line);
+                    let cp = self.ensure_const_ptr(tmp_p, lid, true, line);
+                    let lr = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::RingBufLen, 0, lr, cp, 0, line);
+                    (
+                        IterSource::FrameSlot { slot_idx, lid },
+                        lr,
+                        (**elem).clone(),
+                        true,
+                    )
+                } else {
+                    let ptr = self.lower_expr_as_const_ptr(iter)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
+                    let lr = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::RingBufLen, 0, lr, ptr, 0, line);
+                    (IterSource::PtrReg(ptr), lr, (**elem).clone(), true)
                 }
-                let lr = self.alloc_reg(RegTy::U64);
-                self.emit_rrr(Opcode::RingBufLen, 0, lr, ptr, 0, line);
-                (ptr, lr, (**elem).clone(), true)
             }
             other => return Err(format!("unsupported ForIter iterable type {other}")),
         };
@@ -2188,6 +2392,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         });
         self.push_scope();
         if let Some(vn) = var {
+            let container_reg = match iter_src {
+                IterSource::PtrReg(r) => r,
+                IterSource::FrameSlot { slot_idx, lid } => {
+                    let mp = self.alloc_reg(RegTy::MutPtr(lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, mp, slot_idx, line);
+                    self.ensure_const_ptr(mp, lid, true, line)
+                }
+            };
             let elid = self.mb.lb.intern_ty(&elem_ty)?;
             let ep = self.alloc_reg(RegTy::ConstPtr(elid));
             if is_ringbuf {
@@ -2347,6 +2559,37 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .cloned()
                     .unwrap_or(Ty::Unit)
                     .strip_refinement();
+                if self.is_async() {
+                    if let Ty::Array(elem, _) = &base_ty {
+                        let dbase = self.lower_deferred_place(base)?;
+                        if self.terminated {
+                            return Ok(PlaceLoc::VarUnit);
+                        }
+                        let iv = self.lower_expr_val(index)?;
+                        if self.terminated {
+                            return Ok(PlaceLoc::VarUnit);
+                        }
+                        let ir = self.expect_reg(iv)?;
+                        let (base_reg, _, can_mut) =
+                            self.materialize_deferred_place(&dbase, require_mut, line)?;
+                        let elid = self.mb.lb.intern_ty(elem)?;
+                        let want_mut = require_mut && can_mut;
+                        let ep = if want_mut {
+                            let r = self.alloc_reg(RegTy::MutPtr(elid));
+                            self.emit_rrr(Opcode::ElemMutPtr, 0, r, base_reg, ir, line);
+                            r
+                        } else {
+                            let r = self.alloc_reg(RegTy::ConstPtr(elid));
+                            self.emit_rrr(Opcode::ElemConstPtr, 0, r, base_reg, ir, line);
+                            r
+                        };
+                        return Ok(PlaceLoc::MemPtr {
+                            ptr: ep,
+                            lid: elid,
+                            is_mut: want_mut,
+                        });
+                    }
+                }
                 let (base_reg, elem_lid, can_mut) = match &base_ty {
                     Ty::Slice(elem) => {
                         let sv = self.lower_expr_val(base)?;
@@ -2393,10 +2636,264 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(PlaceLoc::VarUnit);
                 }
-                let (ptr, lid, is_mut) = self.expect_ptr(v)?;
+                let (ptr, lid, is_mut) = self.expect_ptr(v, line)?;
                 Ok(PlaceLoc::MemPtr { ptr, lid, is_mut })
             }
         }
+    }
+
+    /// 延迟左值/接收者地址降级：仅预先求值路径上的数组下标（允许含 `await`）或右值到纯 `Slot`，绝不发射任何指针寄存器。
+    fn lower_deferred_place(&mut self, expr: &Expr) -> Result<DeferredPlace, String> {
+        let line = expr.span.line as u32;
+        let ety = self
+            .mb
+            .info
+            .expr_tys
+            .get(&expr.id)
+            .cloned()
+            .unwrap_or(Ty::Unit)
+            .strip_refinement();
+        if let Ty::StateView(skey) = &ety {
+            let v = self.lower_expr_val(expr)?;
+            if self.terminated {
+                return Ok(DeferredPlace {
+                    base: DeferredBase::Slot { slot_idx: 0, lid: 0 },
+                    steps: Vec::new(),
+                    final_lid: 0,
+                    can_mut: false,
+                });
+            }
+            let r = self.expect_reg(v)?;
+            let lid = self.mb.lb.intern_ty(&Ty::StateBlock(skey.clone()))?;
+            return Ok(DeferredPlace {
+                base: DeferredBase::RegPtr {
+                    ptr: r,
+                    lid,
+                    is_mut: false,
+                },
+                steps: Vec::new(),
+                final_lid: lid,
+                can_mut: false,
+            });
+        }
+        match &expr.kind {
+            ExprKind::Ident(n) => {
+                let lv = self
+                    .lookup_var(n)
+                    .ok_or_else(|| format!("unbound local var '{n}'"))?;
+                match lv {
+                    LocalVar::Slot { slot_idx, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::Slot { slot_idx, lid },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: true,
+                    }),
+                    LocalVar::ConstPtr { reg, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::RegPtr {
+                            ptr: reg,
+                            lid,
+                            is_mut: false,
+                        },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: false,
+                    }),
+                    LocalVar::Reg(r) => {
+                        if let Ty::Slice(elem) = ety {
+                            let elid = self.mb.lb.intern_ty(&elem)?;
+                            Ok(DeferredPlace {
+                                base: DeferredBase::SliceReg {
+                                    slice_reg: r,
+                                    elem_lid: elid,
+                                },
+                                steps: Vec::new(),
+                                final_lid: elid,
+                                can_mut: false,
+                            })
+                        } else {
+                            Err("target is not an aggregate memory location".to_string())
+                        }
+                    }
+                    _ => Err("target is not an aggregate memory location".to_string()),
+                }
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let mut dp = self.lower_deferred_place(base)?;
+                if self.terminated {
+                    return Ok(dp);
+                }
+                let (foff, flid) = self.mb.lb.layouts[dp.final_lid as usize]
+                    .product_fields()
+                    .and_then(|fs| fs.iter().find(|f| f.name == *field))
+                    .map(|f| (f.offset, f.layout_id))
+                    .ok_or_else(|| format!("layout L{} missing field '{field}'", dp.final_lid))?;
+                dp.steps.push(DeferredStep::Field {
+                    offset: foff,
+                    field_lid: flid,
+                });
+                dp.final_lid = flid;
+                Ok(dp)
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self
+                    .mb
+                    .info
+                    .expr_tys
+                    .get(&base.id)
+                    .cloned()
+                    .unwrap_or(Ty::Unit)
+                    .strip_refinement();
+                match &base_ty {
+                    Ty::Array(elem, _) => {
+                        let mut dp = self.lower_deferred_place(base)?;
+                        if self.terminated {
+                            return Ok(dp);
+                        }
+                        let iv = self.lower_expr_val(index)?;
+                        if self.terminated {
+                            return Ok(dp);
+                        }
+                        let ir = self.expect_reg(iv)?;
+                        let elid = self.mb.lb.intern_ty(elem)?;
+                        dp.steps.push(DeferredStep::Index {
+                            idx_reg: ir,
+                            elem_lid: elid,
+                        });
+                        dp.final_lid = elid;
+                        Ok(dp)
+                    }
+                    Ty::Slice(elem) => {
+                        let sv = self.lower_expr_val(base)?;
+                        if self.terminated {
+                            return Ok(DeferredPlace {
+                                base: DeferredBase::Slot { slot_idx: 0, lid: 0 },
+                                steps: Vec::new(),
+                                final_lid: 0,
+                                can_mut: false,
+                            });
+                        }
+                        let sr = self.expect_reg(sv)?;
+                        let iv = self.lower_expr_val(index)?;
+                        if self.terminated {
+                            return Ok(DeferredPlace {
+                                base: DeferredBase::Slot { slot_idx: 0, lid: 0 },
+                                steps: Vec::new(),
+                                final_lid: 0,
+                                can_mut: false,
+                            });
+                        }
+                        let ir = self.expect_reg(iv)?;
+                        let elid = self.mb.lb.intern_ty(elem)?;
+                        Ok(DeferredPlace {
+                            base: DeferredBase::SliceReg {
+                                slice_reg: sr,
+                                elem_lid: elid,
+                            },
+                            steps: vec![DeferredStep::Index {
+                                idx_reg: ir,
+                                elem_lid: elid,
+                            }],
+                            final_lid: elid,
+                            can_mut: false,
+                        })
+                    }
+                    other => Err(format!("non-indexable type {other}")),
+                }
+            }
+            _ => {
+                let v = self.lower_expr_val(expr)?;
+                if self.terminated {
+                    return Ok(DeferredPlace {
+                        base: DeferredBase::Slot { slot_idx: 0, lid: 0 },
+                        steps: Vec::new(),
+                        final_lid: 0,
+                        can_mut: false,
+                    });
+                }
+                match v {
+                    MirVal::Slot { slot_idx, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::Slot { slot_idx, lid },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: true,
+                    }),
+                    MirVal::Ptr { reg, lid, is_mut } => Ok(DeferredPlace {
+                        base: DeferredBase::RegPtr {
+                            ptr: reg,
+                            lid,
+                            is_mut,
+                        },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: is_mut,
+                    }),
+                    other => {
+                        let (ptr, lid, is_mut) = self.expect_ptr(other, line)?;
+                        Ok(DeferredPlace {
+                            base: DeferredBase::RegPtr { ptr, lid, is_mut },
+                            steps: Vec::new(),
+                            final_lid: lid,
+                            can_mut: is_mut,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// 紧邻读/写指令前原子物化 `DeferredPlace` 为短命指针寄存器（中间零 `await`）。
+    fn materialize_deferred_place(
+        &mut self,
+        dp: &DeferredPlace,
+        require_mut: bool,
+        line: u32,
+    ) -> Result<(u16, LayoutId, bool), String> {
+        let want_mut = require_mut && dp.can_mut;
+        let (mut cur_ptr, mut cur_lid, mut cur_mut) = match dp.base {
+            DeferredBase::Slot { slot_idx, lid } => {
+                let r = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, r, slot_idx, line);
+                (r, lid, true)
+            }
+            DeferredBase::RegPtr { ptr, lid, is_mut } => (ptr, lid, is_mut),
+            DeferredBase::SliceReg {
+                slice_reg,
+                elem_lid,
+            } => (slice_reg, elem_lid, false),
+        };
+        for step in &dp.steps {
+            match *step {
+                DeferredStep::Field { offset, field_lid } => {
+                    if want_mut && cur_mut {
+                        let r = self.alloc_reg(RegTy::MutPtr(field_lid));
+                        self.emit_ptr_off(Opcode::FieldMutPtr, r, cur_ptr, offset, line);
+                        cur_ptr = r;
+                        cur_lid = field_lid;
+                    } else {
+                        let r = self.alloc_reg(RegTy::ConstPtr(field_lid));
+                        self.emit_ptr_off(Opcode::FieldConstPtr, r, cur_ptr, offset, line);
+                        cur_ptr = r;
+                        cur_lid = field_lid;
+                        cur_mut = false;
+                    }
+                }
+                DeferredStep::Index { idx_reg, elem_lid } => {
+                    if want_mut && cur_mut {
+                        let r = self.alloc_reg(RegTy::MutPtr(elem_lid));
+                        self.emit_rrr(Opcode::ElemMutPtr, 0, r, cur_ptr, idx_reg, line);
+                        cur_ptr = r;
+                        cur_lid = elem_lid;
+                    } else {
+                        let r = self.alloc_reg(RegTy::ConstPtr(elem_lid));
+                        self.emit_rrr(Opcode::ElemConstPtr, 0, r, cur_ptr, idx_reg, line);
+                        cur_ptr = r;
+                        cur_lid = elem_lid;
+                        cur_mut = false;
+                    }
+                }
+            }
+        }
+        Ok((cur_ptr, cur_lid, cur_mut))
     }
 
     fn lower_base_ptr(
@@ -2477,7 +2974,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         base_ptr: u16,
         off: u32,
         field_lid: LayoutId,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let kind = self.mb.lb.layouts[field_lid as usize].kind.clone();
@@ -2495,18 +2992,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if matches!(kind, LayoutKind::Unit) {
             return Ok(MirVal::Unit);
         }
-        // 聚合字段：若无指定目标槽则先派生只读 FieldConstPtr（零拷贝支撑只读观测与 Hotfix 嵌套状态机！）
+        // 聚合字段：若无指定目标槽且在同步函数，派生只读 FieldConstPtr（支撑 Hotfix 零拷贝嵌套状态机）；
+        // 在异步函数中统一落入独立局部帧槽返回 MirVal::Slot，杜绝 ConstPtr 跨 await 存活！
         let fp = self.alloc_reg(RegTy::ConstPtr(field_lid));
         self.emit_ptr_off(Opcode::FieldConstPtr, fp, base_ptr, off, line);
-        if let Some((dp, dlid)) = dst_slot {
-            debug_assert_eq!(dlid, field_lid);
+        if dst_slot.is_some() || self.is_async() {
+            let (dp, out_val) = self.resolve_target_ptr(dst_slot, field_lid, line);
             let sz = self.mb.lb.layouts[field_lid as usize].size;
             self.emit_ptr_off(Opcode::CopyBytes, dp, fp, sz, line);
-            Ok(MirVal::Ptr {
-                reg: dp,
-                lid: field_lid,
-                is_mut: true,
-            })
+            Ok(out_val)
         } else {
             Ok(MirVal::Ptr {
                 reg: fp,
@@ -2547,11 +3041,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.lower_expr_into(expr, None)
     }
 
-    /// 降级表达式；当目标为聚合类型且调用方提供无别名 `dst_slot` 时直写目标槽，避免冗余拷贝。
+    /// 降级表达式；当目标为聚合类型且调用方提供无别名 `dst_slot` 时直写目标槽，避免冗余拷贝与预物化指针。
     fn lower_expr_into(
         &mut self,
         expr: &Expr,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
     ) -> Result<MirVal, String> {
         let line = expr.span.line as u32;
 
@@ -2642,16 +3136,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 } else {
                     callee.clone()
                 };
-                self.lower_fn_call_by_key(&resolved_key, args, dst_slot, line)
+                self.lower_fn_call_by_key(&resolved_key, args, false, dst_slot, line)
             }
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
-            } => self.lower_method_call(expr.id, receiver, method, args, &expr_ty, dst_slot, line),
+            } => self.lower_method_call(expr.id, receiver, method, args, &expr_ty, false, dst_slot, line),
             ExprKind::PathValue { path, .. } => self.lower_path_value(expr.id, path, &expr_ty, dst_slot, line),
             ExprKind::PathCall { path, args, .. } => {
-                self.lower_path_call(expr.id, path, args, &expr_ty, dst_slot, line)
+                self.lower_path_call(expr.id, path, args, &expr_ty, false, dst_slot, line)
             }
             ExprKind::PathStruct { path, fields, .. } => {
                 self.lower_path_struct(expr.id, path, fields, &expr_ty, dst_slot, line)
@@ -2668,13 +3162,47 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.lower_match(expr.id, scrutinee, arms, Some(&expr_ty), dst_slot)
             }
             ExprKind::Block(blk) => self.lower_block(blk, dst_slot),
+            ExprKind::Await { call } => self.lower_await(call, &expr_ty, dst_slot, line),
+            ExprKind::With(w) => self.lower_block(&w.body, dst_slot),
+        }
+    }
+
+    fn lower_await(
+        &mut self,
+        call: &Expr,
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        match &call.kind {
+            ExprKind::FnCall { callee, args } => {
+                let fn_key = match self.mb.info.resolved_paths.get(&call.id) {
+                    Some(ResolvedPathTarget::FnCall(k)) => k.clone(),
+                    _ => format!("{}{callee}", self.key_prefix),
+                };
+                let resolved_key = if self.mb.fn_sigs.contains_key(&fn_key) {
+                    fn_key
+                } else {
+                    callee.clone()
+                };
+                self.lower_fn_call_by_key(&resolved_key, args, true, dst_slot, line)
+            }
+            ExprKind::PathCall { path, args, .. } => {
+                self.lower_path_call(call.id, path, args, expr_ty, true, dst_slot, line)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.lower_method_call(call.id, receiver, method, args, expr_ty, true, dst_slot, line),
+            _ => Err("await target must be a direct async fn or async effect call".to_string()),
         }
     }
 
     fn load_from_place(
         &mut self,
         loc: PlaceLoc,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         match loc {
@@ -2687,22 +3215,28 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             PlaceLoc::VarSlot { slot_idx, lid } => {
-                let p = self.alloc_reg(RegTy::MutPtr(lid));
-                self.emit_ri(Opcode::FrameSlotPtr, 0, p, slot_idx, line);
-                if let Some((dp, _)) = dst_slot {
+                if let Some(target) = dst_slot {
+                    if let SlotTarget::Local {
+                        slot_idx: ds,
+                        lid: dlid,
+                    } = target
+                    {
+                        if ds == slot_idx {
+                            return Ok(MirVal::Slot {
+                                slot_idx: ds,
+                                lid: dlid,
+                            });
+                        }
+                    }
+                    let (dp, out_val) = self.resolve_target_ptr(Some(target), lid, line);
+                    let p = self.alloc_reg(RegTy::MutPtr(lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, p, slot_idx, line);
                     let sz = self.mb.lb.layouts[lid as usize].size;
                     self.emit_ptr_off(Opcode::CopyBytes, dp, p, sz, line);
-                    Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid,
-                        is_mut: true,
-                    })
+                    Ok(out_val)
                 } else {
-                    Ok(MirVal::Ptr {
-                        reg: p,
-                        lid,
-                        is_mut: true,
-                    })
+                    // 纯帧槽携带，绝不提前发射 FrameSlotPtr
+                    Ok(MirVal::Slot { slot_idx, lid })
                 }
             }
             PlaceLoc::MemPtr { ptr, lid, is_mut } => {
@@ -2715,14 +3249,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     } else {
                         Ok(MirVal::Reg(self.load_leaf_from_ptr(ptr, lid, line)?))
                     }
-                } else if let Some((dp, _)) = dst_slot {
+                } else if dst_slot.is_some() || self.is_async() {
                     let sz = lay.size;
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
                     self.emit_ptr_off(Opcode::CopyBytes, dp, ptr, sz, line);
-                    Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid,
-                        is_mut: true,
-                    })
+                    Ok(out_val)
                 } else {
                     Ok(MirVal::Ptr {
                         reg: ptr,
@@ -2743,7 +3274,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn lower_block(
         &mut self,
         blk: &Block,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
     ) -> Result<MirVal, String> {
         self.push_scope();
         for s in &blk.stmts {
@@ -2932,8 +3463,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return Ok(MirVal::Reg(cr));
                 }
                 ValKind::Agg(_) => {
-                    let (pa, _, _) = self.expect_ptr(lv)?;
-                    let (pb, _, _) = self.expect_ptr(rv)?;
+                    let (pa, _, _) = self.expect_ptr(lv, line)?;
+                    let (pb, _, _) = self.expect_ptr(rv, line)?;
                     self.emit_rrr(Opcode::AggEq, ne_aux, dst, pa, pb, line);
                 }
             }
@@ -3056,7 +3587,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         &mut self,
         fn_key: &str,
         args: &[Expr],
-        dst_slot: Option<(u16, LayoutId)>,
+        is_await: bool,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let sig = self
@@ -3077,8 +3609,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
 
         // 聚合返值严格遵守 DPS 非别名铁律：emit_call_with_window 始终分配独立临时槽作 sret
+        let op = if is_await {
+            Opcode::AwaitCall
+        } else {
+            Opcode::Call
+        };
         let out = self.emit_call_with_window(
-            Opcode::Call,
+            op,
             sig.fn_id,
             &sig.param_reg_tys,
             sig.has_sret,
@@ -3089,13 +3626,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             line,
         )?;
         if sig.has_sret {
-            if let Some((dp, dlid)) = dst_slot {
-                self.copy_val_to_mem(dp, dlid, out, line)?;
-                return Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: dlid,
-                    is_mut: true,
-                });
+            if let Some(target) = dst_slot {
+                let (dp, out_val) = self.resolve_target_ptr(Some(target), sig.sret_layout_id, line);
+                self.copy_val_to_mem(dp, sig.sret_layout_id, out, line)?;
+                return Ok(out_val);
             }
         }
         Ok(out)
@@ -3162,7 +3696,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     slot += 2;
                 }
                 RegTy::ConstPtr(_) => {
-                    let (sr, _, _) = self.expect_ptr(*av)?;
+                    let (sr, _, _) = self.expect_ptr(*av, line)?;
                     self.emit_rrr(Opcode::AsConstPtr, 0, dst_r, sr, 0, line);
                     slot += 1;
                 }
@@ -3187,12 +3721,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.emit_call(op, ret_dst, arg_base, id24, line);
 
         if let Some(sidx) = sret_slot_idx {
-            let out_p = self.alloc_reg(RegTy::MutPtr(sret_layout_id));
-            self.emit_ri(Opcode::FrameSlotPtr, 0, out_p, sidx, line);
-            Ok(MirVal::Ptr {
-                reg: out_p,
+            Ok(MirVal::Slot {
+                slot_idx: sidx,
                 lid: sret_layout_id,
-                is_mut: true,
             })
         } else {
             match ret_reg_ty {
@@ -3211,7 +3742,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         method: &str,
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        is_await: bool,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         // 1. Effect.method(...) 宿主效应调用 + 精化返值守卫（闭环 M-01.4 / T2-27）
@@ -3248,8 +3780,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 arg_vals.push(v);
             }
+            let op = if is_await {
+                Opcode::AwaitEffect
+            } else {
+                Opcode::EffectCall
+            };
             let out = self.emit_call_with_window(
-                Opcode::EffectCall,
+                op,
                 site_id,
                 &mdesc.param_reg_tys,
                 mdesc.has_sret,
@@ -3272,13 +3809,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             self.emit_refinement_guard(&eff_ret_ty, out, line)?;
 
             if mdesc.has_sret {
-                if let Some((dp, dlid)) = dst_slot {
-                    self.copy_val_to_mem(dp, dlid, out, line)?;
-                    return Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid: dlid,
-                        is_mut: true,
-                    });
+                if let Some(target) = dst_slot {
+                    let (dp, out_val) =
+                        self.resolve_target_ptr(Some(target), mdesc.sret_layout_id, line);
+                    self.copy_val_to_mem(dp, mdesc.sret_layout_id, out, line)?;
+                    return Ok(out_val);
                 }
             }
             return Ok(out);
@@ -3301,18 +3836,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 return Ok(MirVal::Unit);
             }
             return match v {
-                MirVal::Ptr { reg, lid, .. } => {
-                    let dp = match dst_slot {
-                        Some((d, _)) => d,
-                        None => self.alloc_slot_ptr(lid, line),
-                    };
+                MirVal::Ptr { .. } | MirVal::Slot { .. } => {
+                    let (src_reg, lid, _) = self.expect_ptr(v, line)?;
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
                     let sz = self.mb.lb.layouts[lid as usize].size;
-                    self.emit_ptr_off(Opcode::CopyBytes, dp, reg, sz, line);
-                    Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid,
-                        is_mut: true,
-                    })
+                    self.emit_ptr_off(Opcode::CopyBytes, dp, src_reg, sz, line);
+                    Ok(out_val)
                 }
                 other => Ok(other),
             };
@@ -3381,14 +3910,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let step_key = format!("__sm_step::{sm_key}");
                     let sig = self.mb.fn_sigs[&step_key].clone();
                     // 状态机与事件布局与 Result<SM, SM::Error> 类型不交，目标槽若为独立本地帧槽可直接作为 sret 零拷贝写入
-                    let direct_sidx = dst_slot
-                        .and_then(|(dp, dlid)| {
-                            if dlid == sig.sret_layout_id {
-                                self.slot_ptr_reg.get(&dp).copied()
-                            } else {
-                                None
-                            }
-                        });
+                    let direct_sidx = match dst_slot {
+                        Some(SlotTarget::Local { slot_idx, lid })
+                            if lid == sig.sret_layout_id =>
+                        {
+                            Some(slot_idx)
+                        }
+                        _ => None,
+                    };
                     let out = self.emit_call_with_window(
                         Opcode::Call,
                         sig.fn_id,
@@ -3400,15 +3929,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         &[sm_val, ev_val],
                         line,
                     )?;
-                    if let Some((dp, dlid)) = dst_slot {
+                    if let Some(target) = dst_slot {
                         if direct_sidx.is_none() {
-                            self.copy_val_to_mem(dp, dlid, out, line)?;
+                            let (dp, out_val) =
+                                self.resolve_target_ptr(Some(target), sig.sret_layout_id, line);
+                            self.copy_val_to_mem(dp, sig.sret_layout_id, out, line)?;
+                            Ok(out_val)
+                        } else {
+                            Ok(target.as_mir_val())
                         }
-                        Ok(MirVal::Ptr {
-                            reg: dp,
-                            lid: dlid,
-                            is_mut: true,
-                        })
                     } else {
                         Ok(out)
                     }
@@ -3459,7 +3988,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         receiver: &Expr,
         method: &str,
         args: &[Expr],
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let rv = self.lower_expr_val(receiver)?;
@@ -3490,10 +4019,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     _ => unreachable!(),
                 };
                 let olid = self.mb.lb.intern_ty(&opt_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 if w == IntWidth::I128 {
                     let a = self.expect_i128(rv)?;
                     let b = self.expect_i128(av.unwrap())?;
@@ -3504,18 +4030,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let aux = ((aop as u8) << 4) | int_width_to_code(w);
                     self.emit_rrr(Opcode::IntCheckedBin, aux, dp, a, b, line);
                 }
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "abs" => {
                 let olid = self.mb.lb.intern_ty(&opt_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 if w == IntWidth::I128 {
                     let a = self.expect_i128(rv)?;
                     self.emit_rrr(Opcode::I128CheckedAbs, 0, dp, a, 0, line);
@@ -3523,11 +4042,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let a = self.expect_reg(rv)?;
                     self.emit_rrr(Opcode::IntCheckedAbs, int_width_to_code(w), dp, a, 0, line);
                 }
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "saturating_add" | "saturating_sub" | "saturating_mul" | "min" | "max"
             | "rem_euclid" | "saturating_abs" => {
@@ -3574,7 +4089,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         method: &str,
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let rv = self.lower_expr_val(receiver)?;
@@ -3602,25 +4117,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     ArithOp::Sub
                 };
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 let b = self.expect_reg(av.unwrap())?;
                 let aux = ((aop as u8) << 4) | int_width_to_code(IntWidth::I64);
                 self.emit_rrr(Opcode::IntCheckedBin, aux, dp, a, b, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "abs" => {
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 self.emit_rrr(
                     Opcode::IntCheckedAbs,
                     int_width_to_code(IntWidth::I64),
@@ -3629,11 +4134,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     0,
                     line,
                 );
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "saturating_add" | "saturating_sub" | "saturating_abs" => {
                 let mop = match method {
@@ -3661,7 +4162,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         receiver: &Expr,
         method: &str,
         args: &[Expr],
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let is_opt_slice = matches!(inner.strip_refinement(), Ty::Slice(_));
@@ -3733,11 +4234,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
-                let (bp, _, _) = self.expect_ptr(rv)?;
                 let dv = self.lower_expr_val(&args[0])?;
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.expect_ptr(rv, line)?;
                 let tag = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
                 let one = self.alloc_reg(RegTy::U64);
@@ -3768,21 +4269,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         Ok(MirVal::I128(out))
                     }
                     ValKind::Agg(lid) => {
-                        let dp = match dst_slot {
-                            Some((d, _)) => d,
-                            None => self.alloc_slot_ptr(lid, line),
-                        };
+                        let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
                         self.copy_val_to_mem(dp, lid, dv, line)?;
                         let skip = self.cur_pc();
                         self.emit_br(Opcode::JmpIfNeU64, 0, tag, one, line);
                         self.emit_ptr_var(Opcode::VariantLoadField, dp, bp, 1, 0, line);
                         let end = self.cur_pc();
                         self.patch_br(skip, end);
-                        Ok(MirVal::Ptr {
-                            reg: dp,
-                            lid,
-                            is_mut: true,
-                        })
+                        Ok(out_val)
                     }
                 }
             }
@@ -3799,7 +4293,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         method: &str,
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         match method {
@@ -3824,7 +4318,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(MirVal::Reg(dst))
             }
             "slice" => {
-                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                let drecv = self.lower_deferred_place(receiver)?;
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
@@ -3836,6 +4330,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let elid = self.mb.lb.intern_ty(elem)?;
                 let sl = self.alloc_reg(RegTy::Slice(elid));
                 self.emit_ptr_off(Opcode::ArrayAsSlice, sl, bp, cap as u32, line);
@@ -3850,7 +4345,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(MirVal::Reg(dst))
             }
             "get" => {
-                let (bp, _, _) = self.lower_base_ptr(receiver, false)?;
+                let drecv = self.lower_deferred_place(receiver)?;
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
@@ -3858,13 +4353,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let ir = self.expect_reg(iv)?;
                 let cap_r = self.alloc_reg(RegTy::U64);
                 self.emit_ri(Opcode::ConstU32Zero, 0, cap_r, cap as u32, line);
                 self.emit_checked_elem_get(bp, cap_r, ir, elem, expr_ty, dst_slot, line)
             }
             "set" => {
-                let (bp, _, _) = self.lower_base_ptr(receiver, true)?;
+                let drecv = self.lower_deferred_place(receiver)?;
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
@@ -3876,6 +4372,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, true, line)?;
                 let ir = self.expect_reg(iv)?;
                 let cap_r = self.alloc_reg(RegTy::U64);
                 self.emit_ri(Opcode::ConstU32Zero, 0, cap_r, cap as u32, line);
@@ -3904,7 +4401,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         method: &str,
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let rv = self.lower_expr_val(receiver)?;
@@ -3969,14 +4466,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         idx_reg: u16,
         elem: &Ty,
         opt_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let olid = self.mb.lb.intern_ty(opt_ty)?;
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(olid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
         self.emit_ri(Opcode::InitVariant, 0, dp, 0, line); // 默认 None
         let oob_p = self.cur_pc();
         self.emit_br(Opcode::JmpIfGeU64, 0, idx_reg, len_reg, line);
@@ -3992,11 +4486,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
         let end_pc = self.cur_pc();
         self.patch_br(oob_p, end_pc);
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: olid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4007,15 +4497,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         method: &str,
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
-        let (bp, lid, _) = self.lower_base_ptr(receiver, false)?;
+        let drecv = self.lower_deferred_place(receiver)?;
         if self.terminated {
             return Ok(MirVal::Unit);
         }
         match method {
             "len" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let dst = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::FixedStrLen, 0, dst, bp, 0, line);
                 Ok(MirVal::Reg(dst))
@@ -4026,6 +4517,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(MirVal::Reg(dst))
             }
             "is_empty" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let len = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::FixedStrLen, 0, len, bp, 0, line);
                 let z = self.alloc_reg(RegTy::U64);
@@ -4039,36 +4531,25 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let ir = self.expect_reg(iv)?;
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 self.emit_rrr(Opcode::FixedStrByteAt, 0, dp, bp, ir, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "to_ascii_uppercase" => {
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(lid, line),
-                };
+                let (bp, lid, _) = self.materialize_deferred_place(&drecv, false, line)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
                 self.emit_rrr(Opcode::FixedStrToUpper, 0, dp, bp, 0, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "eq_str" => {
                 let sv = self.lower_expr_val(&args[0])?;
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let sr = self.expect_reg(sv)?;
                 let dst = self.alloc_reg(RegTy::Bool);
                 self.emit_rrr(Opcode::FixedStrEqStr, 0, dst, bp, sr, line);
@@ -4087,19 +4568,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         method: &str,
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
-        let is_mut = matches!(
-            method,
-            "push_overwrite" | "try_push" | "pop_front" | "clear"
-        );
-        let (bp, _, _) = self.lower_base_ptr(receiver, is_mut)?;
+        let drecv = self.lower_deferred_place(receiver)?;
         if self.terminated {
             return Ok(MirVal::Unit);
         }
         match method {
             "len" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let dst = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::RingBufLen, 0, dst, bp, 0, line);
                 Ok(MirVal::Reg(dst))
@@ -4110,6 +4588,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(MirVal::Reg(dst))
             }
             "is_empty" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let len = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::RingBufLen, 0, len, bp, 0, line);
                 let z = self.alloc_reg(RegTy::U64);
@@ -4119,6 +4598,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(MirVal::Reg(dst))
             }
             "is_full" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let len = self.alloc_reg(RegTy::U64);
                 self.emit_rrr(Opcode::RingBufLen, 0, len, bp, 0, line);
                 let c = self.alloc_reg(RegTy::U64);
@@ -4132,46 +4612,29 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let ir = self.expect_reg(iv)?;
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 self.emit_rrr(Opcode::RingBufGet, 0, dp, bp, ir, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "last" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, false, line)?;
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 self.emit_rrr(Opcode::RingBufLast, 0, dp, bp, 0, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "pop_front" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, true, line)?;
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 self.emit_rrr(Opcode::RingBufPopFront, 0, dp, bp, 0, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
             "clear" => {
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, true, line)?;
                 self.emit_rrr(Opcode::RingBufClear, 0, 0, bp, 0, line);
                 Ok(MirVal::Unit)
             }
@@ -4180,20 +4643,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.terminated {
                     return Ok(MirVal::Unit);
                 }
+                let (bp, _, _) = self.materialize_deferred_place(&drecv, true, line)?;
                 let elid = self.mb.lb.intern_ty(elem)?;
-                let vr = self.val_as_ringbuf_arg(vv, elid)?;
+                let vr = self.val_as_ringbuf_arg(vv, elid, line)?;
                 if method == "push_overwrite" {
                     let olid = self.mb.lb.intern_ty(expr_ty)?;
-                    let dp = match dst_slot {
-                        Some((d, _)) => d,
-                        None => self.alloc_slot_ptr(olid, line),
-                    };
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                     self.emit_rrr(Opcode::RingBufPushOverwrite, 0, dp, bp, vr, line);
-                    Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid: olid,
-                        is_mut: true,
-                    })
+                    Ok(out_val)
                 } else {
                     let dst = self.alloc_reg(RegTy::Bool);
                     self.emit_rrr(Opcode::RingBufTryPush, 0, dst, bp, vr, line);
@@ -4204,7 +4661,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn val_as_ringbuf_arg(&mut self, v: MirVal, elid: LayoutId) -> Result<u16, String> {
+    fn val_as_ringbuf_arg(&mut self, v: MirVal, elid: LayoutId, line: u32) -> Result<u16, String> {
         if self.mb.lb.layouts[elid as usize].is_leaf() {
             match v {
                 MirVal::Unit => Ok(self.alloc_reg(RegTy::Void)),
@@ -4212,7 +4669,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 _ => Err("RingBuf leaf element arg is not scalar".to_string()),
             }
         } else {
-            Ok(self.expect_ptr(v)?.0)
+            Ok(self.expect_ptr(v, line)?.0)
         }
     }
 
@@ -4223,7 +4680,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         expr_id: usize,
         path: &[String],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
@@ -4233,16 +4690,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 return Ok(MirVal::Reg(dst));
             }
             let olid = self.mb.lb.intern_ty(expr_ty)?;
-            let dp = match dst_slot {
-                Some((d, _)) => d,
-                None => self.alloc_slot_ptr(olid, line),
-            };
+            let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
             self.emit_ri(Opcode::InitVariant, 0, dp, 0, line);
-            return Ok(MirVal::Ptr {
-                reg: dp,
-                lid: olid,
-                is_mut: true,
-            });
+            return Ok(out_val);
         }
 
         let (ekey, vname) = match self.mb.info.resolved_paths.get(&expr_id) {
@@ -4260,31 +4710,26 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 .ok_or_else(|| format!("enum missing variant '{vname}'"))?,
             _ => return Err("not an Enum layout".to_string()),
         };
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(elid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, elid, line);
         self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: elid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_path_call(
         &mut self,
         expr_id: usize,
         path: &[String],
         args: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        is_await: bool,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         if let Some(target) = self.mb.info.resolved_paths.get(&expr_id).cloned() {
             match target {
                 ResolvedPathTarget::FnCall(fn_key) => {
-                    return self.lower_fn_call_by_key(&fn_key, args, dst_slot, line);
+                    return self.lower_fn_call_by_key(&fn_key, args, is_await, dst_slot, line);
                 }
                 ResolvedPathTarget::BuiltinAssoc(ukey, mem) => {
                     let av = self.lower_expr_val(&args[0])?;
@@ -4297,17 +4742,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     if mem == "from_int" {
                         let scale = self.mb.info.units.get(&ukey).map_or(8, |u| u.scale);
                         let olid = self.mb.lb.intern_ty(expr_ty)?;
-                        let dp = match dst_slot {
-                            Some((d, _)) => d,
-                            None => self.alloc_slot_ptr(olid, line),
-                        };
+                        let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                         let r = self.expect_reg(av)?;
                         self.emit_rrr(Opcode::FixedFromInt, scale, dp, r, 0, line);
-                        return Ok(MirVal::Ptr {
-                            reg: dp,
-                            lid: olid,
-                            is_mut: true,
-                        });
+                        return Ok(out_val);
                     }
                 }
                 ResolvedPathTarget::EnumVariant(ekey, vname) => {
@@ -4330,10 +4768,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }
                         vals.push(v);
                     }
-                    let dp = match dst_slot {
-                        Some((d, _)) => d,
-                        None => self.alloc_slot_ptr(elid, line),
-                    };
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, elid, line);
                     self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
                     for (fi, (fd, v)) in vfields.iter().zip(vals).enumerate() {
                         self.store_val_into_variant_field(
@@ -4345,11 +4780,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             line,
                         )?;
                     }
-                    return Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid: elid,
-                        is_mut: true,
-                    });
+                    return Ok(out_val);
                 }
                 _ => {}
             }
@@ -4375,17 +4806,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 LayoutKind::Option { some_layout, .. } => some_layout,
                 _ => return Err("invalid Option layout".to_string()),
             };
-            let dp = match dst_slot {
-                Some((d, _)) => d,
-                None => self.alloc_slot_ptr(olid, line),
-            };
+            let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
             self.emit_ri(Opcode::InitVariant, 0, dp, 1, line);
             self.store_val_into_variant_field(dp, 1, 0, some_lid, v, line)?;
-            return Ok(MirVal::Ptr {
-                reg: dp,
-                lid: olid,
-                is_mut: true,
-            });
+            return Ok(out_val);
         }
 
         // Result::Ok(v) / Result::Err(e)
@@ -4408,17 +4832,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             } else {
                 (1u16, err_lid)
             };
-            let dp = match dst_slot {
-                Some((d, _)) => d,
-                None => self.alloc_slot_ptr(rlid, line),
-            };
+            let (dp, out_val) = self.resolve_target_ptr(dst_slot, rlid, line);
             self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
             self.store_val_into_variant_field(dp, vidx, 0, flid, v, line)?;
-            return Ok(MirVal::Ptr {
-                reg: dp,
-                lid: rlid,
-                is_mut: true,
-            });
+            return Ok(out_val);
         }
 
         // 整数无损扩宽 / 安全收窄：T::from / T::try_from
@@ -4457,16 +4874,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             if member == "try_from" {
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 self.emit_rrr(Opcode::IntTryNarrow, aux, dp, sr, 0, line);
-                return Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                });
+                return Ok(out_val);
             }
         }
 
@@ -4476,16 +4886,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 "empty" => {
                     let lid = self.mb.lb.intern_ty(expr_ty)?;
                     let sz = self.mb.lb.layouts[lid as usize].size;
-                    let dp = match dst_slot {
-                        Some((d, _)) => d,
-                        None => self.alloc_slot_ptr(lid, line),
-                    };
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
                     self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
-                    return Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid,
-                        is_mut: true,
-                    });
+                    return Ok(out_val);
                 }
                 "from_str" => {
                     let sv = self.lower_expr_val(&args[0])?;
@@ -4494,16 +4897,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                     let sr = self.expect_reg(sv)?;
                     let olid = self.mb.lb.intern_ty(expr_ty)?;
-                    let dp = match dst_slot {
-                        Some((d, _)) => d,
-                        None => self.alloc_slot_ptr(olid, line),
-                    };
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                     self.emit_rrr(Opcode::FixedStrFromStr, 0, dp, sr, 0, line);
-                    return Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid: olid,
-                        is_mut: true,
-                    });
+                    return Ok(out_val);
                 }
                 "from_ascii" => {
                     let sv = self.lower_expr_val(&args[0])?;
@@ -4512,16 +4908,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                     let sr = self.expect_reg(sv)?;
                     let olid = self.mb.lb.intern_ty(expr_ty)?;
-                    let dp = match dst_slot {
-                        Some((d, _)) => d,
-                        None => self.alloc_slot_ptr(olid, line),
-                    };
+                    let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                     self.emit_rrr(Opcode::FixedStrFromAscii, 0, dp, sr, 0, line);
-                    return Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid: olid,
-                        is_mut: true,
-                    });
+                    return Ok(out_val);
                 }
                 _ => {}
             }
@@ -4531,16 +4920,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if head == "RingBuf" && member == "new" {
             let lid = self.mb.lb.intern_ty(expr_ty)?;
             let sz = self.mb.lb.layouts[lid as usize].size;
-            let dp = match dst_slot {
-                Some((d, _)) => d,
-                None => self.alloc_slot_ptr(lid, line),
-            };
+            let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
             self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
-            return Ok(MirVal::Ptr {
-                reg: dp,
-                lid,
-                is_mut: true,
-            });
+            return Ok(out_val);
         }
 
         // 内置定点 Price/Qty/Notional::from_raw / from_int（未写入 resolved_paths 时的回退）
@@ -4554,17 +4936,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             if member == "from_int" {
                 let olid = self.mb.lb.intern_ty(expr_ty)?;
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(olid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
                 let r = self.expect_reg(av)?;
                 self.emit_rrr(Opcode::FixedFromInt, 8, dp, r, 0, line);
-                return Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid: olid,
-                    is_mut: true,
-                });
+                return Ok(out_val);
             }
         }
 
@@ -4577,7 +4952,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         _name: &str,
         fields: &[(String, Expr, crate::diag::Span)],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let lid = match self.mb.info.resolved_paths.get(&expr_id).cloned() {
@@ -4587,7 +4962,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             _ => self.mb.lb.intern_ty(expr_ty)?,
         };
-        // 按源码声明顺序先求值所有字段表达式，再写入目标槽（满足左到右求值语义且无别名冲突）
+        // 按源码声明顺序先求值所有字段表达式，再物化目标槽写入（满足左到右求值且零指针跨 await）
         let mut evaluated = Vec::with_capacity(fields.len());
         for (fnm, fexpr, _) in fields {
             let v = self.lower_expr_val(fexpr)?;
@@ -4596,10 +4971,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             evaluated.push((fnm.as_str(), v));
         }
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(lid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
         let sz = self.mb.lb.layouts[lid as usize].size;
         self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
         let pfields = self.mb.lb.layouts[lid as usize]
@@ -4611,11 +4983,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.store_product_field(dp, fd.offset, fd.layout_id, v, line)?;
             }
         }
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     fn lower_path_struct(
@@ -4624,7 +4992,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         path: &[String],
         fields: &[(String, Expr, crate::diag::Span)],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         if let Some(target) = self.mb.info.resolved_paths.get(&expr_id).cloned() {
@@ -4669,7 +5037,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         sum_lid: LayoutId,
         var_name: &str,
         fields: &[(String, Expr, crate::diag::Span)],
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let (vidx, vfields) = match &self.mb.lb.layouts[sum_lid as usize].kind {
@@ -4692,10 +5060,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             evaluated.push((fnm.as_str(), v));
         }
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(sum_lid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, sum_lid, line);
         self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
         for (fnm, v) in evaluated {
             if let Some((fi, fd)) = vfields.iter().enumerate().find(|(_, f)| f.name == fnm) {
@@ -4709,11 +5074,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 )?;
             }
         }
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: sum_lid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     fn lower_sm_error_ctor(
@@ -4721,7 +5082,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         err_lid: LayoutId,
         var_name: &str,
         fields: &[(String, Expr, crate::diag::Span)],
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let vidx: u16 = match var_name {
@@ -4742,10 +5103,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             evaluated.push((fnm.as_str(), v));
         }
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(err_lid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, err_lid, line);
         self.emit_ri(Opcode::InitVariant, 0, dp, vidx as u32, line);
         for (fnm, v) in evaluated {
             let fi: u16 = match fnm {
@@ -4755,18 +5113,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             };
             self.store_val_into_variant_field(dp, vidx, fi, str_lid, v, line)?;
         }
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: err_lid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     fn lower_array_lit(
         &mut self,
         elems: &[Expr],
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let alid = self.mb.lb.intern_ty(expr_ty)?;
@@ -4782,10 +5136,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             vals.push(v);
         }
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(alid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, alid, line);
         let idx_r = self.alloc_reg(RegTy::U64);
         for (i, v) in vals.into_iter().enumerate() {
             self.emit_ri(Opcode::ConstU32Zero, 0, idx_r, i as u32, line);
@@ -4793,11 +5144,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             self.emit_rrr(Opcode::ElemMutPtr, 0, ep, dp, idx_r, line);
             self.copy_val_to_mem(ep, elid, v, line)?;
         }
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: alid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     fn lower_array_repeat(
@@ -4805,7 +5152,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         init: &Expr,
         count: u32,
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let alid = self.mb.lb.intern_ty(expr_ty)?;
@@ -4818,16 +5165,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if self.terminated {
             return Ok(MirVal::Unit);
         }
-        let dp = match dst_slot {
-            Some((d, _)) => d,
-            None => self.alloc_slot_ptr(alid, line),
-        };
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, alid, line);
         if count == 0 {
-            return Ok(MirVal::Ptr {
-                reg: dp,
-                lid: alid,
-                is_mut: true,
-            });
+            return Ok(out_val);
         }
         let idx_r = self.alloc_reg(RegTy::U64);
         let lim_r = self.alloc_reg(RegTy::U64);
@@ -4840,18 +5180,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         let lpc = self.cur_pc();
         self.emit_br(Opcode::LoopIncLtU64, 0, idx_r, lim_r, line);
         self.patch_br(lpc, body_pc);
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: alid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     fn lower_try(
         &mut self,
         inner: &Expr,
         expr_ty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         let ity = self
@@ -4892,7 +5228,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         // 2. 常规 `Option<T>?`
         if let Ty::Option(_) = ity {
-            let (bp, _, _) = self.expect_ptr(iv)?;
+            let (bp, _, _) = self.expect_ptr(iv, line)?;
             let tag = self.alloc_reg(RegTy::U64);
             self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
             let one = self.alloc_reg(RegTy::U64);
@@ -4909,7 +5245,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         // 3. `Result<T, E>?`
         if let Ty::Result(_, err_ty) = ity {
-            let (bp, _, _) = self.expect_ptr(iv)?;
+            let (bp, _, _) = self.expect_ptr(iv, line)?;
             let tag = self.alloc_reg(RegTy::U64);
             self.emit_rrr(Opcode::ReadTag, 0, tag, bp, 0, line);
             let zero = self.alloc_reg(RegTy::U64);
@@ -4923,17 +5259,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 LayoutKind::Result { err_layout, .. } => err_layout,
                 _ => return Err("fn using Result? has non-Result return type".to_string()),
             };
-            let ep = self.alloc_slot_ptr(ret_rlid, line);
+            let (ep, err_out) = self.resolve_target_ptr(None, ret_rlid, line);
             self.emit_ri(Opcode::InitVariant, 0, ep, 1, line);
             self.store_val_into_variant_field(ep, 1, 0, ret_err_lid, err_val, line)?;
-            self.emit_return_val(
-                MirVal::Ptr {
-                    reg: ep,
-                    lid: ret_rlid,
-                    is_mut: true,
-                },
-                line,
-            )?;
+            self.emit_return_val(err_out, line)?;
             let ok_pc = self.cur_pc();
             self.patch_br(ok_patch, ok_pc);
             self.terminated = false;
@@ -4951,13 +5280,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             return Ok(MirVal::Reg(dst));
         }
         let olid = self.mb.lb.intern_ty(&rt)?;
-        let dp = self.alloc_slot_ptr(olid, line);
+        let (dp, out_val) = self.resolve_target_ptr(None, olid, line);
         self.emit_ri(Opcode::InitVariant, 0, dp, 0, line);
-        Ok(MirVal::Ptr {
-            reg: dp,
-            lid: olid,
-            is_mut: true,
-        })
+        Ok(out_val)
     }
 
     fn load_variant_field_as_val(
@@ -4966,7 +5291,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         var_idx: u16,
         fld_idx: u16,
         fty: &Ty,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
         match self.mb.val_kind_of(fty)? {
@@ -4982,16 +5307,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(MirVal::I128(r))
             }
             ValKind::Agg(lid) => {
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(lid, line),
-                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
                 self.emit_ptr_var(Opcode::VariantLoadField, dp, sum_ptr, var_idx, fld_idx, line);
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid,
-                    is_mut: true,
-                })
+                Ok(out_val)
             }
         }
     }
@@ -5031,10 +5349,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         &mut self,
         node: &IfNode,
         expr_ty: Option<&Ty>,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
     ) -> Result<MirVal, String> {
         let line = node.span.line as u32;
-        let result_val = self.alloc_merge_carrier(expr_ty, dst_slot, line)?;
+        let result_val = self.alloc_merge_carrier(expr_ty, dst_slot)?;
 
         let mut else_patches = Vec::new();
         self.lower_branch_if_false(&node.cond, &mut else_patches, line)?;
@@ -5044,7 +5362,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         // then 分支
         let then_dst = match result_val {
-            MirVal::Ptr { reg, lid, .. } => Some((reg, lid)),
+            MirVal::Slot { slot_idx, lid } => Some(SlotTarget::Local { slot_idx, lid }),
+            MirVal::Ptr { reg: 0, lid, .. } => Some(SlotTarget::Sret { lid }),
             _ => None,
         };
         let tv = self.lower_block(&node.then_block, then_dst)?;
@@ -5092,8 +5411,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn alloc_merge_carrier(
         &mut self,
         expr_ty: Option<&Ty>,
-        dst_slot: Option<(u16, LayoutId)>,
-        line: u32,
+        dst_slot: Option<SlotTarget>,
     ) -> Result<MirVal, String> {
         let Some(ty) = expr_ty else {
             return Ok(MirVal::Unit);
@@ -5106,15 +5424,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ValKind::Scalar(rt) => Ok(MirVal::Reg(self.alloc_reg(rt))),
             ValKind::I128 => Ok(MirVal::I128(self.alloc_i128_pair())),
             ValKind::Agg(lid) => {
-                let dp = match dst_slot {
-                    Some((d, _)) => d,
-                    None => self.alloc_slot_ptr(lid, line),
+                let target = match dst_slot {
+                    Some(t) => t,
+                    None => SlotTarget::Local {
+                        slot_idx: self.alloc_frame_slot(lid),
+                        lid,
+                    },
                 };
-                Ok(MirVal::Ptr {
-                    reg: dp,
-                    lid,
-                    is_mut: true,
-                })
+                Ok(target.as_mir_val())
             }
         }
     }
@@ -5139,6 +5456,19 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 Ok(())
             }
+            (MirVal::Slot { slot_idx: dst_s, lid }, MirVal::Slot { slot_idx: src_s, .. }) => {
+                if dst_s != src_s {
+                    let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, dp, dst_s, line);
+                    self.copy_val_to_mem(dp, lid, val, line)?;
+                }
+                Ok(())
+            }
+            (MirVal::Slot { slot_idx: dst_s, lid }, v) => {
+                let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, dp, dst_s, line);
+                self.copy_val_to_mem(dp, lid, v, line)
+            }
             (MirVal::Ptr { reg: dp, lid, .. }, v) => self.copy_val_to_mem(dp, lid, v, line),
             _ => Ok(()),
         }
@@ -5152,7 +5482,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         scrutinee: &Expr,
         arms: &[MatchArm],
         expr_ty: Option<&Ty>,
-        dst_slot: Option<(u16, LayoutId)>,
+        dst_slot: Option<SlotTarget>,
     ) -> Result<MirVal, String> {
         let line = scrutinee.span.line as u32;
         let scrut_ty = self
@@ -5163,7 +5493,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .cloned()
             .unwrap_or(Ty::Unit)
             .strip_refinement();
-        let is_readonly = self.mb.info.readonly_matches.contains(&match_id);
+        // 异步函数中禁用 readonly_matches ConstPtr 原地借用，一律走 MirVal::Slot 杜绝 ConstPtr 跨 await 存活！
+        let is_readonly = !self.is_async() && self.mb.info.readonly_matches.contains(&match_id);
 
         // 只读 match 原地借用（绝不把冷态/状态机拷入 Hotfix 栈槽！）
         let scrut_val = if is_readonly && matches!(self.mb.val_kind_of(&scrut_ty)?, ValKind::Agg(_))
@@ -5186,9 +5517,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             v
         };
 
-        let result_val = self.alloc_merge_carrier(expr_ty, dst_slot, line)?;
+        let result_val = self.alloc_merge_carrier(expr_ty, dst_slot)?;
         let res_dst = match result_val {
-            MirVal::Ptr { reg, lid, .. } => Some((reg, lid)),
+            MirVal::Slot { slot_idx, lid } => Some(SlotTarget::Local { slot_idx, lid }),
+            MirVal::Ptr { reg: 0, lid, .. } => Some(SlotTarget::Sret { lid }),
             _ => None,
         };
 
@@ -5290,18 +5622,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         scrut_val: MirVal,
         arms: &[MatchArm],
         result_val: MirVal,
-        res_dst: Option<(u16, LayoutId)>,
+        res_dst: Option<SlotTarget>,
         line: u32,
         end_patches: &mut Vec<usize>,
         all_arms_terminated: &mut bool,
     ) -> Result<bool, String> {
-        let MirVal::Ptr {
-            reg: sum_ptr,
-            lid: sum_lid,
-            ..
-        } = scrut_val
-        else {
-            return Ok(false);
+        let sum_lid = match scrut_val {
+            MirVal::Ptr { lid, .. } | MirVal::Slot { lid, .. } => lid,
+            _ => return Ok(false),
         };
         let Some(vcount) = self.mb.lb.layouts[sum_lid as usize].sum_variant_count() else {
             return Ok(false);
@@ -5344,6 +5672,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
         let mut arm_entry_patches: Vec<Vec<usize>> = vec![Vec::new(); arms.len()];
 
+        let (sum_ptr, _, _) = self.expect_ptr(scrut_val, line)?;
         let tag_r = self.alloc_reg(RegTy::U64);
         self.emit_rrr(Opcode::ReadTag, 0, tag_r, sum_ptr, 0, line);
         let jt_idx = self.mb.jump_tables.len() as u32;
@@ -5734,7 +6063,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         return Ok(());
                     }
                 }
-                let (ptr, lid, _) = self.expect_ptr(val)?;
+                let (ptr, lid, _) = self.expect_ptr(val, line)?;
                 let vidx = self
                     .lookup_sum_variant_idx(lid, vname)
                     .ok_or_else(|| format!("sum L{lid} missing unit variant '{vname}'"))? as u16;
@@ -5778,7 +6107,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         return Ok(());
                     }
                 }
-                let (ptr, lid, _) = self.expect_ptr(val)?;
+                let (ptr, lid, _) = self.expect_ptr(val, line)?;
                 let vidx = self
                     .lookup_sum_variant_idx(lid, vname)
                     .ok_or_else(|| format!("sum L{lid} missing tuple variant '{vname}'"))? as u16;
@@ -5803,7 +6132,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             PatternKind::VariantStruct { path, fields, .. } => {
                 let vname = path.last().map_or("", String::as_str);
-                let (ptr, lid, _) = self.expect_ptr(val)?;
+                let (ptr, lid, _) = self.expect_ptr(val, line)?;
                 // 可能是限定路径的积类型 Struct / StateBlock 模式
                 if self.mb.lb.layouts[lid as usize].is_product() {
                     return self.emit_product_pattern_fields(
@@ -5860,7 +6189,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(())
             }
             PatternKind::Struct { fields, .. } => {
-                let (ptr, lid, _) = self.expect_ptr(val)?;
+                let (ptr, lid, _) = self.expect_ptr(val, line)?;
                 self.emit_product_pattern_fields(
                     ptr,
                     lid,
@@ -5939,13 +6268,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         is_mut: false,
                     })
                 } else {
-                    let dp = self.alloc_slot_ptr(fld_lid, line);
+                    let (dp, out_val) = self.resolve_target_ptr(None, fld_lid, line);
                     self.emit_ptr_var(Opcode::VariantLoadField, dp, sum_ptr, var_idx, fld_idx, line);
-                    Ok(MirVal::Ptr {
-                        reg: dp,
-                        lid: fld_lid,
-                        is_mut: true,
-                    })
+                    Ok(out_val)
                 }
             }
         }
@@ -5979,7 +6304,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.copy_val_to_mem(dp, *lid, val, line)
             }
             LocalVar::ConstPtr { reg: dst, .. } => {
-                let (sr, _, _) = self.expect_ptr(val)?;
+                let (sr, _, _) = self.expect_ptr(val, line)?;
                 self.emit_rrr(Opcode::AsConstPtr, 0, *dst, sr, 0, line);
                 Ok(())
             }
@@ -6326,7 +6651,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     _ => writes.push(dst),
                 }
             }
-            Opcode::Call => {
+            Opcode::Call | Opcode::AwaitCall => {
                 let (dst, arg_base, fn_id) = dec_call(ins);
                 let pslots = fn_pslots.get(fn_id as usize).copied().unwrap_or(0);
                 if pslots > 0 {
@@ -6351,7 +6676,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                 }
             }
-            Opcode::EffectCall => {
+            Opcode::EffectCall | Opcode::AwaitEffect => {
                 let (dst, arg_base, site_id) = dec_call(ins);
                 let pslots = eff_pslots.get(site_id as usize).copied().unwrap_or(0);
                 if pslots > 0 {
@@ -6389,6 +6714,22 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 reads.push(a + 1);
                 window = Some((a, 2));
             }
+            Opcode::PushHandler => {
+                let (_, arg_base, hid) = dec_call(ins);
+                let cslots = self
+                    .mb
+                    .effect_handlers
+                    .get(hid as usize)
+                    .map(|h| h.capture_reg_tys.len() as u16)
+                    .unwrap_or(0);
+                if cslots > 0 {
+                    for k in 0..cslots {
+                        reads.push(arg_base + k);
+                    }
+                    window = Some((arg_base, cslots));
+                }
+            }
+            Opcode::PopHandler => {}
         }
         (writes, reads, window)
     }
@@ -6665,7 +7006,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 };
                 enc_ptr_var(op, nd, mr(base), v12, f12)
             }
-            Opcode::Call => {
+            Opcode::Call | Opcode::AwaitCall => {
                 let (dst, arg_base, fn_id) = dec_call(ins);
                 let callee_void = self
                     .mb
@@ -6677,7 +7018,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let nab = if rewrite_writes { mr(arg_base) } else { arg_base };
                 enc_call(op, nd, nab, fn_id)
             }
-            Opcode::EffectCall => {
+            Opcode::EffectCall | Opcode::AwaitEffect => {
                 let (dst, arg_base, site_id) = dec_call(ins);
                 let eff_void = self
                     .mb
@@ -6695,6 +7036,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let nab = if rewrite_writes { mr(arg_base) } else { arg_base };
                 enc_call(op, nd, nab, site_id)
             }
+            Opcode::PushHandler => {
+                let (dst, arg_base, hid) = dec_call(ins);
+                let nab = if rewrite_writes { mr(arg_base) } else { arg_base };
+                enc_call(op, dst, nab, hid)
+            }
+            Opcode::PopHandler => ins,
         }
     }
 
@@ -6864,6 +7211,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             let Some(op) = Opcode::from_u8(op_u8) else {
                 continue;
             };
+            if op == Opcode::FrameSlotPtr && self.is_async() {
+                continue;
+            }
             if !matches!(
                 op,
                 Opcode::ConstBool

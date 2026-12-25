@@ -17,26 +17,45 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[derive(Clone, Debug)]
 pub struct ExportedFnAbi {
     pub canonical_name: String,
+    pub is_async: bool,
     pub params: Vec<Ty>,
     pub ret: Ty,
     pub reads: Vec<String>,
     pub effects: Vec<String>,
 }
 
-/// 依据规范排序的公开函数与公开类型布局计算 `export_abi_hash`。
+/// 公开接口摘要用的效应方法签名描述。
+#[derive(Clone, Debug)]
+pub struct ExportedEffectMethodAbi {
+    pub name: String,
+    pub is_async: bool,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+/// 公开接口摘要用的公开效应描述。
+#[derive(Clone, Debug)]
+pub struct ExportedEffectAbi {
+    pub canonical_name: String,
+    pub methods: Vec<ExportedEffectMethodAbi>,
+}
+
+/// 依据规范排序的公开函数、公开效应与公开类型布局计算 `export_abi_hash`。
 pub fn compute_export_abi_hash(
     pub_fns: &[ExportedFnAbi],
+    pub_effects: &[ExportedEffectAbi],
     pub_type_layouts: &[(String, LayoutId)],
     layouts: &[TypeLayout],
 ) -> Result<[u8; 32], String> {
     let mut h = Sha256::new();
-    h.update(b"JIAN_EXPORT_ABI_V1\0");
+    h.update(b"JIAN_EXPORT_ABI_V2\0");
 
     let mut fns_sorted: Vec<&ExportedFnAbi> = pub_fns.iter().collect();
     fns_sorted.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
     h.update(&(fns_sorted.len() as u32).to_le_bytes());
     for f in fns_sorted {
         hash_str(&mut h, &f.canonical_name);
+        h.update(&[u8::from(f.is_async)]);
         h.update(&(f.params.len() as u32).to_le_bytes());
         for p in &f.params {
             hash_ty_signature(&mut h, p);
@@ -49,6 +68,25 @@ pub fn compute_export_abi_hash(
         h.update(&(f.effects.len() as u32).to_le_bytes());
         for e in &f.effects {
             hash_str(&mut h, e);
+        }
+    }
+
+    let mut effs_sorted: Vec<&ExportedEffectAbi> = pub_effects.iter().collect();
+    effs_sorted.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+    h.update(&(effs_sorted.len() as u32).to_le_bytes());
+    for e in effs_sorted {
+        hash_str(&mut h, &e.canonical_name);
+        let mut ms: Vec<&ExportedEffectMethodAbi> = e.methods.iter().collect();
+        ms.sort_by(|a, b| a.name.cmp(&b.name));
+        h.update(&(ms.len() as u32).to_le_bytes());
+        for m in ms {
+            hash_str(&mut h, &m.name);
+            h.update(&[u8::from(m.is_async)]);
+            h.update(&(m.params.len() as u32).to_le_bytes());
+            for p in &m.params {
+                hash_ty_signature(&mut h, p);
+            }
+            hash_ty_signature(&mut h, &m.ret);
         }
     }
 
@@ -506,6 +544,7 @@ impl<'a> LayoutBuilder<'a> {
         let mut defined_states = BTreeSet::new();
         let mut required_states = BTreeSet::new();
         let mut pub_fns = Vec::new();
+        let mut pub_effects = Vec::new();
         let mut pub_types = Vec::new();
 
         for item in &prog.items {
@@ -559,6 +598,7 @@ impl<'a> LayoutBuilder<'a> {
                         if f.vis == Visibility::Pub {
                             pub_fns.push(ExportedFnAbi {
                                 canonical_name: f.name.clone(),
+                                is_async: f.is_async,
                                 params: params.clone(),
                                 ret: ret.clone(),
                                 reads,
@@ -567,7 +607,28 @@ impl<'a> LayoutBuilder<'a> {
                         }
                     }
                 }
-                Item::Effect(_) => {}
+                Item::Effect(e) => {
+                    if e.vis == Visibility::Pub {
+                        if let Some(methods) = self.info.effect_sigs.get(&e.name) {
+                            let mut ms = Vec::with_capacity(methods.len());
+                            for (mname, (ptys, rty)) in methods {
+                                ms.push(ExportedEffectMethodAbi {
+                                    name: mname.clone(),
+                                    is_async: self
+                                        .info
+                                        .effect_async_methods
+                                        .contains(&(e.name.clone(), mname.clone())),
+                                    params: ptys.clone(),
+                                    ret: rty.clone(),
+                                });
+                            }
+                            pub_effects.push(ExportedEffectAbi {
+                                canonical_name: e.name.clone(),
+                                methods: ms,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -577,7 +638,8 @@ impl<'a> LayoutBuilder<'a> {
             ColdSchemaRole::DefinedColdState,
         )?;
         let cold_hash = compute_cold_table_hash(&cold_entries);
-        let export_hash = compute_export_abi_hash(&pub_fns, &pub_types, &self.layouts)?;
+        let export_hash =
+            compute_export_abi_hash(&pub_fns, &pub_effects, &pub_types, &self.layouts)?;
         Ok((cold_entries, cold_hash, export_hash))
     }
 
@@ -592,6 +654,7 @@ impl<'a> LayoutBuilder<'a> {
         let mut defined_states = BTreeSet::new();
         let mut required_states = BTreeSet::new();
         let mut pub_fns = Vec::new();
+        let mut pub_effects = Vec::new();
         let mut pub_types = Vec::new();
 
         // 按规范 `(pkg_name, bucket, mod_path)` 排序遍历模块保证与加载顺序及路径无关
@@ -671,12 +734,36 @@ impl<'a> LayoutBuilder<'a> {
                                 let canon_ret = self.canonicalize_ty(ret);
                                 pub_fns.push(ExportedFnAbi {
                                     canonical_name: cname,
+                                    is_async: f.is_async,
                                     params: canon_params,
                                     ret: canon_ret,
                                     reads: canon_reads,
                                     effects: canon_effs,
                                 });
                             }
+                        }
+                    }
+                    Item::Effect(e) if in_hotfix_pack_scope && e.vis == Visibility::Pub => {
+                        if let Some(methods) = self.info.effect_sigs.get(&key) {
+                            let mut ms = Vec::with_capacity(methods.len());
+                            for (mname, (ptys, rty)) in methods {
+                                ms.push(ExportedEffectMethodAbi {
+                                    name: mname.clone(),
+                                    is_async: self
+                                        .info
+                                        .effect_async_methods
+                                        .contains(&(key.clone(), mname.clone())),
+                                    params: ptys
+                                        .iter()
+                                        .map(|t| self.canonicalize_ty(t))
+                                        .collect(),
+                                    ret: self.canonicalize_ty(rty),
+                                });
+                            }
+                            pub_effects.push(ExportedEffectAbi {
+                                canonical_name: cname,
+                                methods: ms,
+                            });
                         }
                     }
                     _ => {}
@@ -692,7 +779,8 @@ impl<'a> LayoutBuilder<'a> {
         let cold_entries =
             self.build_cold_entries(&defined_states, &required_states, fallback_role)?;
         let cold_hash = compute_cold_table_hash(&cold_entries);
-        let export_hash = compute_export_abi_hash(&pub_fns, &pub_types, &self.layouts)?;
+        let export_hash =
+            compute_export_abi_hash(&pub_fns, &pub_effects, &pub_types, &self.layouts)?;
         Ok((cold_entries, cold_hash, export_hash))
     }
 

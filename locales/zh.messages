@@ -255,7 +255,7 @@ E_ENSURES_MOVED_PARAM.msg = 后置契约 `ensures` 引用了在函数体执行�
 
 # .jbc 字节码校验器诊断
 E_JBC_BAD_MAGIC.msg = 无效的 `.jbc` 文件魔数（期望 `JBC\0`）
-E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1）
+E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1 / 0.2）
 E_JBC_TRUNCATED.msg = `.jbc` 字节码容器截断、段边界不合法或存在尾部冗余字节：{detail}
 E_JBC_BAD_CHECKSUM.msg = `.jbc` 负载 SHA-256 校验和不匹配，字节码可能已损坏或被篡改
 E_JBC_LIMIT_EXCEEDED.msg = `.jbc` 超出安全资源配额上限：{detail}
@@ -289,3 +289,28 @@ E_VM_OUT_OF_FUEL.msg = 虚拟机执行步数耗尽（超出 `--fuel` 配额上�
 E_VM_STACK_OVERFLOW.msg = 虚拟机调用栈深度或帧内存溢出（`{detail}`）
 E_VM_HOST_ERROR.msg = 宿主效应执行失败：{detail}
 E_VM_UNREACHABLE.msg = 触发不可达分支或运行期不变量违背（`{detail}`）
+
+# Step 2B 协程、with 效应处理器、WAL、单文件打包与后端兼容诊断
+E_ASYNC_IN_STATE_MODULE.msg = 冷状态模块或状态机内禁止声明 `async fn` 或使用 `await`（位于 '{context}'）
+E_AWAIT_IN_SYNC_FN.msg = 同步函数或纯契约/守卫 '{context}' 内禁止使用 `await`
+E_ASYNC_CALL_MUST_AWAIT.msg = 调用异步函数或异步效应方法 '{target}' 必须紧邻使用 `await`
+E_AWAIT_NON_ASYNC.msg = `await` 只能作用于异步函数或异步效应方法，目标 '{target}' 为同步调用
+E_ASYNC_FORBIDDEN_SLEEP.msg = 简律静态封杀业务 `await sleep` 或声明异步 `sleep`（目标 '{target}'，请改用 `std::host::Timer` 事件调度）
+E_AWAIT_HOLDING_VIEW_OR_SLICE.msg = 非逃逸视图或切片 '{name}' 禁止作为 `async fn` 形参或跨 `await` 挂起点保持活跃
+E_ASYNC_FORBIDDEN_STATE_OR_SM.msg = 异步函数 '{context}' 禁止声明、构造或持有含冷状态块/状态机的类型 '{ty}'
+E_WITH_MISSING_METHOD.msg = `with {effect}` 处理器缺少必选方法 '{method}'
+E_WITH_UNKNOWN_METHOD.msg = `with {effect}` 处理器包含效应未声明的方法 '{method}'
+E_WITH_SIG_MISMATCH.msg = `with {effect}` 处理器方法 '{method}' 的签名或 `async` 修饰与效应声明不匹配：{detail}
+E_WITH_CAPTURE_FORBIDDEN.msg = `with` 处理器方法仅允许捕获不可变标量原语或 `Str`，禁止捕获 '{name}'（{detail}）
+E_RUST_BACKEND_UNSUPPORTED.msg = 旧 Rust 转译后端不支持 Step 2B 特性 '{feature}'（请使用默认 `jian-vm` 后端）
+E_JBC_ASYNC_VIOLATION.msg = `.jbc` 函数 '{func}' PC={pc} 违反无栈协程安全约束：{detail}
+E_JBC_HANDLER_BALANCE.msg = `.jbc` 函数 '{func}' PC={pc} 违反 `with` 效应处理器栈平衡或权限上界约束：{detail}
+E_VM_CORO_POOL_EXHAUSTED.msg = 虚拟机有界无栈协程池配额耗尽（`{detail}`）
+E_VM_INVALID_CORO_HANDLE.msg = 无效、已完结、已取消或代际过期的协程句柄（`{detail}`）
+E_WAL_BAD_FORMAT.msg = 无效或损坏的 `JWAL_V1` 录制文件：{detail}
+E_WAL_MISMATCH.msg = 确定性 WAL 回放与录制序列失配：{detail}
+E_WAL_TRUNCATED.msg = 确定性 WAL 回放条目提前耗尽或末尾存在未消费残余条目：{detail}
+E_EXE_PACK_INVALID.msg = 单文件可执行体 `JIAN_EXE_V1` 打包或启动校验失败：{detail}
+ui.err_wal_conflict = 参数冲突：`--wal-record` 与 `--wal-replay` 不能同时指定
+ui.err_build_missing_exe_flag = `jian build` 当前需要显式指定 `--exe` 与 `-o <输出路径>`
+ui.err_jit_feature_disabled = 当前二进制未启用 `jit` 特性编译（请使用 `cargo run --features jit`）

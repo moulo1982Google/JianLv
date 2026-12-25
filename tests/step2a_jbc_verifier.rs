@@ -50,6 +50,7 @@ fn minimal_valid_module() -> JbcModule {
             is_forbidden_hotfix: false,
             methods: vec![EffectMethodDesc {
                 name: "println".to_string(),
+                is_async: false,
                 has_sret: false,
                 sret_layout_id: 0,
                 param_reg_tys: vec![RegTy::Str],
@@ -60,6 +61,7 @@ fn minimal_valid_module() -> JbcModule {
             eff_id: 0,
             method_idx: 0,
         }],
+        effect_handlers: Vec::new(),
         functions: vec![JbcFunc {
             name: "main".to_string(),
             file: "test.jian".to_string(),
@@ -1036,7 +1038,7 @@ fn t2_26_and_t2_27_verifier_roundtrip_disasm_and_int_ops() {
     let verified = verify_jbc_bytes("valid.jbc", &bytes).unwrap();
     assert_eq!(verified.module().functions.len(), 1);
     let txt = disasm_module(verified.module());
-    assert!(txt.contains("JBC v0.1"));
+    assert!(txt.contains("JBC v0.2"));
     assert!(txt.contains("cold_schema_hash:"));
     assert!(txt.contains("ConstI32Sign"));
 }
@@ -1470,6 +1472,7 @@ fn t2_28_c01_return_reg_ty_rejects_pointers_views_slices_and_i128hi() {
             is_forbidden_hotfix: false,
             methods: vec![EffectMethodDesc {
                 name: "leak".to_string(),
+                is_async: false,
                 param_reg_tys: Vec::new(),
                 has_sret: false,
                 sret_layout_id: 0,

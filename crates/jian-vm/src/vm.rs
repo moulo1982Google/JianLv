@@ -19,6 +19,8 @@ use crate::layout::{
     verify_cold_schema_entries, ColdSchemaEntry, LayoutId, LayoutKind, TypeLayout,
 };
 use crate::abi::{decode_ptr_raw, encode_ptr, IntWidth, REGION_COLD, REGION_STACK};
+pub use crate::vm_coro::{AsyncEffectOutcome, AsyncHost, CoroHandle, CoroStep};
+use crate::vm_coro::{CoroSlot, PendingAwaitTarget};
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -37,6 +39,16 @@ pub struct VmConfig {
     pub fuel_limit: Option<u64>,
     pub enable_hot_counters: bool,
     pub track_stats: bool,
+    /// 单线程有界无栈协程池最大并发槽位数（默认 1024，硬上限 65_536）。
+    pub max_coroutines: usize,
+    /// 单个协程私有栈上限字节数（默认 64 KiB）。
+    pub max_coro_stack_bytes: usize,
+    /// 单个协程私有寄存器槽上限（默认 4096）。
+    pub max_coro_regs: usize,
+    /// 单个协程最大嵌套调用深度（默认 64）。
+    pub max_coro_call_depth: u32,
+    /// 协程帧池总内存上限（默认 16 MiB）。
+    pub max_coro_pool_bytes: usize,
 }
 
 impl Default for VmConfig {
@@ -49,6 +61,11 @@ impl Default for VmConfig {
             fuel_limit: None,
             enable_hot_counters: false,
             track_stats: false,
+            max_coroutines: 1024,
+            max_coro_stack_bytes: 64 * 1024,
+            max_coro_regs: 4096,
+            max_coro_call_depth: 64,
+            max_coro_pool_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -86,6 +103,16 @@ pub enum HostVal {
         len: usize,
         data: Vec<u8>,
     },
+    /// 结构化积类型（`Struct` / `StateBlock` 按字段声明序排列，支持嵌套动态 `Str`）。
+    Record(Vec<HostVal>),
+    /// 结构化和类型（`Option`/`Result`/`Enum`/`StateMachine`/`StateMachineError`）。
+    Sum { tag: u16, fields: Vec<HostVal> },
+    /// 结构化定长数组或含 `Str` 切片。
+    Array(Vec<HostVal>),
+    /// 定长栈字符串 UTF-8 值。
+    FixedStr(String),
+    /// 逻辑 FIFO 顺序环形缓存元素列表。
+    RingBuf(Vec<HostVal>),
 }
 
 /// 宿主效应回调接口。
@@ -219,6 +246,8 @@ pub enum VmTrap {
     EnsuresViolation,
     OutOfFuel,
     StackOverflow,
+    CoroPoolExhausted,
+    InvalidCoroHandle,
     ColdSchemaMismatch(String),
     HostError(String),
     Unreachable,
@@ -252,6 +281,8 @@ impl VmTrap {
             Self::EnsuresViolation => "E_VM_ENSURES_VIOLATION",
             Self::OutOfFuel => "E_VM_OUT_OF_FUEL",
             Self::StackOverflow => "E_VM_STACK_OVERFLOW",
+            Self::CoroPoolExhausted => "E_VM_CORO_POOL_EXHAUSTED",
+            Self::InvalidCoroHandle => "E_VM_INVALID_CORO_HANDLE",
             Self::ColdSchemaMismatch(_) => "E_VM_COLD_SCHEMA_MISMATCH",
             Self::HostError(_) => "E_VM_HOST_ERROR",
             Self::Unreachable => "E_VM_UNREACHABLE",
@@ -269,6 +300,8 @@ impl VmTrap {
             Self::EnsuresViolation => "E_VM_ENSURES_VIOLATION.msg",
             Self::OutOfFuel => "E_VM_OUT_OF_FUEL.msg",
             Self::StackOverflow => "E_VM_STACK_OVERFLOW.msg",
+            Self::CoroPoolExhausted => "E_VM_CORO_POOL_EXHAUSTED.msg",
+            Self::InvalidCoroHandle => "E_VM_INVALID_CORO_HANDLE.msg",
             Self::ColdSchemaMismatch(_) => "E_VM_COLD_SCHEMA_MISMATCH.msg",
             Self::HostError(_) => "E_VM_HOST_ERROR.msg",
             Self::Unreachable => "E_VM_UNREACHABLE.msg",
@@ -297,7 +330,7 @@ pub struct VmTrapError {
 }
 
 impl VmTrapError {
-    fn new(trap: VmTrap, backtrace: Vec<TrapFrame>) -> Self {
+    pub(crate) fn new(trap: VmTrap, backtrace: Vec<TrapFrame>) -> Self {
         Self {
             trap,
             backtrace,
@@ -395,10 +428,19 @@ pub fn verify_cold_schema_compatibility(
 
 /// 帧返回值内部表示（覆盖标量、`I128` 寄存器对与 `Void`）。
 #[derive(Clone, Copy, Debug)]
-enum RawRet {
+pub(crate) enum RawRet {
     Void,
     Val(u64),
     I128(u64, u64),
+}
+
+/// 词法 `with` 处理器链式节点（父指针树栈，支持非重入透传与异步处理器内再次嵌套 `with`）。
+#[derive(Clone, Debug)]
+pub(crate) struct HandlerNode {
+    pub(crate) handler_id: u32,
+    pub(crate) eff_id: u16,
+    pub(crate) captures: Vec<u64>,
+    pub(crate) parent: Option<usize>,
 }
 
 // ==================== 预解码每函数快速元数据（一次性由 VerifiedModule 派生） ====================
@@ -618,27 +660,34 @@ pub fn fast_mul_fixed_bps(va: i64, vb: i64) -> Option<i64> {
 
 /// `jian-vm` Tier-0 寄存器虚拟机实例。
 pub struct Vm {
-    module: VerifiedModule,
+    pub(crate) module: VerifiedModule,
     /// 每函数预解码静态元数据（零运行时查表热路径支撑）。
     fast_fns: Vec<FastFuncMeta>,
-    config: VmConfig,
+    pub(crate) config: VmConfig,
     /// 固定不重迁冷态内存区（宿主通过 `alloc_cold_state` 分配）。
     cold_mem: Vec<u8>,
     cold_top: usize,
     /// 固定不重迁本地调用栈内存区（每次入帧清零本帧范围，永不重分配）。
-    stack_mem: Vec<u8>,
-    stack_top: usize,
+    pub(crate) stack_mem: Vec<u8>,
+    pub(crate) stack_top: usize,
     /// 固定不重迁虚拟寄存器栈（尾部多留 256 护垫槽支撑快速窗口切片）。
-    reg_stack: Vec<u64>,
-    reg_top: usize,
+    pub(crate) reg_stack: Vec<u64>,
+    pub(crate) reg_top: usize,
     /// 字符串池（前段为只读常量池，后段为动态串）。
-    strings: Vec<String>,
+    pub(crate) strings: Vec<String>,
     /// 剩余步数配额（仅 `config.fuel_limit.is_some()` 时启用）。
-    fuel_remaining: u64,
+    pub(crate) fuel_remaining: u64,
     /// 当前调用深度。
-    call_depth: u32,
+    pub(crate) call_depth: u32,
     /// 预建 `LayoutId -> ColdSchemaEntry` 哈希速查表（用于 `StateView` 句柄运行期校验）。
     cold_schema_by_layout: HashMap<LayoutId, (String, [u8; 32])>,
+    /// 词法 `with` 活跃效应处理器链节点池与当前链头。
+    pub(crate) handler_nodes: Vec<HandlerNode>,
+    pub(crate) active_handler: Option<usize>,
+    /// 单线程有界无栈协程槽位池与配额计数器。
+    pub(crate) coro_pool: Vec<CoroSlot>,
+    pub(crate) coro_pool_bytes_used: usize,
+    pub(crate) in_flight_coros: usize,
     /// 函数热点执行计数（Step 2B/3 懒 JIT 预留）。
     pub hot_counters: Vec<u64>,
     /// 可选执行统计。
@@ -698,6 +747,11 @@ impl Vm {
             fuel_remaining,
             call_depth: 0,
             cold_schema_by_layout,
+            handler_nodes: Vec::new(),
+            active_handler: None,
+            coro_pool: Vec::new(),
+            coro_pool_bytes_used: 0,
+            in_flight_coros: 0,
             hot_counters: if fn_cnt > 0 {
                 vec![0u64; fn_cnt]
             } else {
@@ -734,7 +788,7 @@ impl Vm {
     }
 
     /// 递归校核外部传入字节切片的布局不变量与内嵌字段精化区间（闭环 M-05）。
-    fn validate_external_bytes(&self, lid: LayoutId, bytes: &[u8]) -> Result<(), VmTrap> {
+    pub(crate) fn validate_external_bytes(&self, lid: LayoutId, bytes: &[u8]) -> Result<(), VmTrap> {
         let layouts = &self.module.module().layouts;
         let lay = layouts
             .get(lid as usize)
@@ -749,7 +803,7 @@ impl Vm {
         self.validate_external_bytes_at(lid, bytes, 0)
     }
 
-    fn read_scalar_i128_from_slice(kind: &LayoutKind, slice: &[u8]) -> Option<i128> {
+    pub(crate) fn read_scalar_i128_from_slice(kind: &LayoutKind, slice: &[u8]) -> Option<i128> {
         match kind {
             LayoutKind::Int(IntWidth::I8) => Some((slice[0] as i8) as i128),
             LayoutKind::Int(IntWidth::I16) => {
@@ -1286,16 +1340,19 @@ impl Vm {
                     marshaled.push(encode_ptr(REGION_COLD, ch.offset));
                     slot_i += 1;
                 }
-                (RegTy::StateView(lid), VmArg::Val(HostVal::Bytes(b))) => {
-                    if let Err(t) = self.validate_external_bytes(lid, b) {
-                        self.stack_top = saved_stack_top;
-                        return Err(VmTrapError::new(t, Vec::new()));
-                    }
+                (RegTy::StateView(lid), VmArg::Val(hv)) => {
+                    let b = match self.marshal_host_val_to_layout(lid, hv) {
+                        Ok(b) => b,
+                        Err(t) => {
+                            self.stack_top = saved_stack_top;
+                            return Err(VmTrapError::new(t, Vec::new()));
+                        }
+                    };
                     let align = (self.module.module().layouts[lid as usize].align as usize).max(1);
                     let off = self
                         .alloc_temp_stack(b.len(), align)
                         .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-                    self.stack_mem[off..off + b.len()].copy_from_slice(b);
+                    self.stack_mem[off..off + b.len()].copy_from_slice(&b);
                     marshaled.push(encode_ptr(REGION_STACK, off));
                     slot_i += 1;
                 }
@@ -1305,16 +1362,19 @@ impl Vm {
                     marshaled.push((bits >> 64) as u64);
                     slot_i += 2;
                 }
-                (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(HostVal::Bytes(b))) => {
-                    if let Err(t) = self.validate_external_bytes(lid, b) {
-                        self.stack_top = saved_stack_top;
-                        return Err(VmTrapError::new(t, Vec::new()));
-                    }
+                (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(hv)) => {
+                    let b = match self.marshal_host_val_to_layout(lid, hv) {
+                        Ok(b) => b,
+                        Err(t) => {
+                            self.stack_top = saved_stack_top;
+                            return Err(VmTrapError::new(t, Vec::new()));
+                        }
+                    };
                     let align = (self.module.module().layouts[lid as usize].align as usize).max(1);
                     let off = self
                         .alloc_temp_stack(b.len(), align)
                         .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-                    self.stack_mem[off..off + b.len()].copy_from_slice(b);
+                    self.stack_mem[off..off + b.len()].copy_from_slice(&b);
                     marshaled.push(encode_ptr(REGION_STACK, off));
                     slot_i += 1;
                 }
@@ -1397,7 +1457,8 @@ impl Vm {
             Ok(raw_ret) => {
                 if let Some((off, sz)) = sret_stack_info {
                     let bytes = self.stack_mem[off..off + sz].to_vec();
-                    Ok(HostVal::Bytes(bytes))
+                    self.unmarshal_layout_to_host_val(sret_lid, &bytes)
+                        .map_err(|t| VmTrapError::new(t, Vec::new()))
                 } else {
                     self.unmarshal_scalar_ret(ret_rt, raw_ret)
                         .map_err(|t| VmTrapError {
@@ -1414,7 +1475,7 @@ impl Vm {
         out
     }
 
-    fn alloc_temp_stack(&mut self, size: usize, align: usize) -> Result<usize, VmTrap> {
+    pub(crate) fn alloc_temp_stack(&mut self, size: usize, align: usize) -> Result<usize, VmTrap> {
         let aligned = align_up_usize(self.stack_top, align.max(1)).ok_or(VmTrap::StackOverflow)?;
         let end = aligned.checked_add(size).ok_or(VmTrap::StackOverflow)?;
         if end > self.stack_mem.len() {
@@ -1427,7 +1488,7 @@ impl Vm {
         Ok(aligned)
     }
 
-    fn marshal_scalar_host_val(&mut self, rt: RegTy, hv: &HostVal) -> Result<u64, String> {
+    pub(crate) fn marshal_scalar_host_val(&mut self, rt: RegTy, hv: &HostVal) -> Result<u64, String> {
         match (rt, hv) {
             (RegTy::Void, HostVal::Unit) => Ok(0),
             (RegTy::Bool, HostVal::Bool(b)) => Ok(u64::from(*b)),
@@ -1444,7 +1505,7 @@ impl Vm {
         }
     }
 
-    fn unmarshal_scalar_ret(&self, rt: RegTy, raw: RawRet) -> Result<HostVal, VmTrap> {
+    pub(crate) fn unmarshal_scalar_ret(&self, rt: RegTy, raw: RawRet) -> Result<HostVal, VmTrap> {
         match (rt, raw) {
             (RegTy::Void, RawRet::Void) => Ok(HostVal::Unit),
             (RegTy::Bool, RawRet::Val(v)) => Ok(HostVal::Bool(v != 0)),
@@ -1470,7 +1531,7 @@ impl Vm {
     }
 
     #[inline]
-    fn intern_dynamic_str(&mut self, s: &str) -> u64 {
+    pub(crate) fn intern_dynamic_str(&mut self, s: &str) -> u64 {
         if s.is_empty() {
             return 0;
         }
@@ -1595,10 +1656,16 @@ impl Vm {
         if self.call_depth > self.stats.peak_call_depth {
             self.stats.peak_call_depth = self.call_depth;
         }
+        let saved_handler_len = self.handler_nodes.len();
+        let saved_active_handler = self.active_handler;
         let res = self.exec_frame_wide(f_idx, saved_reg_top, num_regs, frame_base, check_fuel, true, host);
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
+        self.active_handler = saved_active_handler;
+        if self.handler_nodes.len() > saved_handler_len {
+            self.handler_nodes.truncate(saved_handler_len);
+        }
         res
     }
 
@@ -1675,6 +1742,8 @@ impl Vm {
             }
         }
 
+        let saved_handler_len = self.handler_nodes.len();
+        let saved_active_handler = self.active_handler;
         let res = if num_regs <= 256 {
             self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host)
         } else {
@@ -1693,6 +1762,10 @@ impl Vm {
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
+        self.active_handler = saved_active_handler;
+        if self.handler_nodes.len() > saved_handler_len {
+            self.handler_nodes.truncate(saved_handler_len);
+        }
         res
     }
 
@@ -2910,8 +2983,8 @@ impl Vm {
         ctx.run_loop_wide(num_regs, check_fuel, track_stats)
     }
 
-    /// 供宽路径 / 统计模式通用的子帧启动（零泛型副本膨胀）。
-    fn exec_subcall_wide(
+    /// 供宽路径 / 统计模式 / 协程同步子调用通用的子帧启动（零泛型副本膨胀）。
+    pub(crate) fn exec_subcall_wide(
         &mut self,
         callee_id: u32,
         caller_arg_abs_start: usize,
@@ -3027,6 +3100,8 @@ impl Vm {
                 self.stats.peak_call_depth = self.call_depth;
             }
         }
+        let saved_handler_len = self.handler_nodes.len();
+        let saved_active_handler = self.active_handler;
         let res = if !track_stats && num_regs <= 256 {
             if check_fuel {
                 self.exec_frame_fast::<true>(f_idx, saved_reg_top, frame_base, host)
@@ -3049,6 +3124,10 @@ impl Vm {
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
+        self.active_handler = saved_active_handler;
+        if self.handler_nodes.len() > saved_handler_len {
+            self.handler_nodes.truncate(saved_handler_len);
+        }
         res
     }
 
@@ -3122,6 +3201,8 @@ impl Vm {
             }
         }
 
+        let saved_handler_len = self.handler_nodes.len();
+        let saved_active_handler = self.active_handler;
         let res = if num_regs <= 256 {
             self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host)
         } else {
@@ -3140,6 +3221,10 @@ impl Vm {
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
+        self.active_handler = saved_active_handler;
+        if self.handler_nodes.len() > saved_handler_len {
+            self.handler_nodes.truncate(saved_handler_len);
+        }
         res
     }
 
@@ -3165,9 +3250,197 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn mem_write_copy(&mut self, region: u8, off: usize, src: &[u8]) -> Result<(), VmTrap> {
+    pub(crate) fn mem_write_copy(&mut self, region: u8, off: usize, src: &[u8]) -> Result<(), VmTrap> {
         self.mem_write(region, off, src.len())?.copy_from_slice(src);
         Ok(())
+    }
+
+    /// 压入新的词法 `with` 处理器链节点（支持捕获不可变标量/`Str` 窗口）。
+    pub(crate) fn push_handler_node(
+        &mut self,
+        hid: u32,
+        reg_base: usize,
+        arg_base: u16,
+        parent: Option<usize>,
+    ) -> Result<usize, VmTrap> {
+        let (eff_id, cslots) = {
+            let h = self
+                .module
+                .module()
+                .effect_handlers
+                .get(hid as usize)
+                .ok_or(VmTrap::Unreachable)?;
+            (h.eff_id, h.capture_reg_tys.len())
+        };
+        let start = reg_base + arg_base as usize;
+        let end = start.checked_add(cslots).ok_or(VmTrap::Unreachable)?;
+        let captures = self
+            .reg_stack
+            .get(start..end)
+            .ok_or(VmTrap::Unreachable)?
+            .to_vec();
+        let idx = self.handler_nodes.len();
+        self.handler_nodes.push(HandlerNode {
+            handler_id: hid,
+            eff_id,
+            captures,
+            parent,
+        });
+        Ok(idx)
+    }
+
+    /// 沿链式 `HandlerNode` 父指针向上查找最近匹配的效应处理器（返回 `(method_fn_id, captures, parent)`）。
+    pub(crate) fn lookup_handler_fn(
+        &self,
+        mut cur: Option<usize>,
+        eff_id: u16,
+        method_idx: u16,
+    ) -> Option<(u32, Vec<u64>, Option<usize>)> {
+        while let Some(idx) = cur {
+            let node = self.handler_nodes.get(idx)?;
+            if node.eff_id == eff_id {
+                let h = self.module.module().effect_handlers.get(node.handler_id as usize)?;
+                let fid = *h.method_fn_ids.get(method_idx as usize)?;
+                return Some((fid, node.captures.clone(), node.parent));
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// 供同步 `EffectCall` 与异步 `AwaitEffect` 共用的外部宿主实参解封辅助。
+    pub(crate) fn prepare_effect_call_args(
+        &self,
+        cs: crate::jbc::EffectCallSite,
+        dst: u16,
+        arg_base: u16,
+        reg_base: usize,
+        num_regs: usize,
+    ) -> Result<(String, String, Vec<HostVal>, PendingAwaitTarget), VmTrap> {
+        let (eff_id_str, method_name, has_sret, sret_lid, param_tys, ret_rt) = {
+            let m = self.module.module();
+            let eff = m.effects.get(cs.eff_id as usize).ok_or(VmTrap::Unreachable)?;
+            let meth = eff.methods.get(cs.method_idx as usize).ok_or(VmTrap::Unreachable)?;
+            (
+                eff.canonical_id.clone(),
+                meth.name.clone(),
+                meth.has_sret,
+                meth.sret_layout_id,
+                meth.param_reg_tys.clone(),
+                meth.ret_reg_ty,
+            )
+        };
+        let get_r = |r: u16| -> Result<u64, VmTrap> {
+            let ri = r as usize;
+            if ri >= num_regs {
+                return Err(VmTrap::Unreachable);
+            }
+            self.reg_stack.get(reg_base + ri).copied().ok_or(VmTrap::Unreachable)
+        };
+
+        let mut sret_ptr_val: Option<u64> = None;
+        let mut k = 0usize;
+        if has_sret {
+            sret_ptr_val = Some(get_r(arg_base)?);
+            k = 1;
+        }
+        let mut host_args = Vec::with_capacity(param_tys.len());
+        while k < param_tys.len() {
+            let r = arg_base + k as u16;
+            match param_tys[k] {
+                RegTy::Void => {
+                    host_args.push(HostVal::Unit);
+                    k += 1;
+                }
+                RegTy::Bool => {
+                    host_args.push(HostVal::Bool(get_r(r)? != 0));
+                    k += 1;
+                }
+                RegTy::I8 => {
+                    host_args.push(HostVal::I8(get_r(r)? as i8));
+                    k += 1;
+                }
+                RegTy::I16 => {
+                    host_args.push(HostVal::I16(get_r(r)? as i16));
+                    k += 1;
+                }
+                RegTy::I32 => {
+                    host_args.push(HostVal::I32(get_r(r)? as i32));
+                    k += 1;
+                }
+                RegTy::I64 => {
+                    host_args.push(HostVal::I64(get_r(r)? as i64));
+                    k += 1;
+                }
+                RegTy::U8 => {
+                    host_args.push(HostVal::U8(get_r(r)? as u8));
+                    k += 1;
+                }
+                RegTy::U16 => {
+                    host_args.push(HostVal::U16(get_r(r)? as u16));
+                    k += 1;
+                }
+                RegTy::U32 => {
+                    host_args.push(HostVal::U32(get_r(r)? as u32));
+                    k += 1;
+                }
+                RegTy::U64 => {
+                    host_args.push(HostVal::U64(get_r(r)?));
+                    k += 1;
+                }
+                RegTy::I128Lo => {
+                    let lo = get_r(r)?;
+                    let hi = get_r(r + 1)?;
+                    host_args.push(HostVal::I128(combine_i128(lo, hi)));
+                    k += 2;
+                }
+                RegTy::Str => {
+                    let h = get_r(r)? as usize;
+                    let s = self.strings.get(h).ok_or(VmTrap::Unreachable)?.clone();
+                    host_args.push(HostVal::Str(s));
+                    k += 1;
+                }
+                RegTy::MutPtr(lid) | RegTy::ConstPtr(lid) | RegTy::StateView(lid) => {
+                    let (reg, off) = decode_ptr(get_r(r)?)?;
+                    let sz = self.module.module().layouts[lid as usize].size as usize;
+                    let data = self.mem_read(reg, off, sz)?;
+                    host_args.push(self.unmarshal_layout_to_host_val(lid, data)?);
+                    k += 1;
+                }
+                RegTy::Slice(elid) => {
+                    let (reg, len, off) = decode_slice(get_r(r)?)?;
+                    let el = &self.module.module().layouts[elid as usize];
+                    let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
+                        .ok_or(VmTrap::Unreachable)?;
+                    let total = len.checked_mul(stride).ok_or(VmTrap::Unreachable)?;
+                    let data = self.mem_read(reg, off, total)?;
+                    if el.contains_str() {
+                        let esz = el.size as usize;
+                        let mut items = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let es = &data[i * stride..i * stride + esz];
+                            items.push(self.unmarshal_layout_structured(elid, es)?);
+                        }
+                        host_args.push(HostVal::Array(items));
+                    } else {
+                        host_args.push(HostVal::SliceBytes {
+                            elem_stride: stride,
+                            len,
+                            data: data.to_vec(),
+                        });
+                    }
+                    k += 1;
+                }
+                RegTy::OptSlice(_) | RegTy::I128Hi => return Err(VmTrap::Unreachable),
+            }
+        }
+        let pending = PendingAwaitTarget {
+            dst,
+            ret_rt,
+            sret_ptr_val,
+            sret_lid,
+        };
+        Ok((eff_id_str, method_name, host_args, pending))
     }
 
     #[inline(always)]
@@ -3695,12 +3968,12 @@ struct RingBufMeta {
     leaf_kind: Option<LayoutKind>,
 }
 
-struct FrameCtx<'a> {
-    vm: &'a mut Vm,
-    f_idx: usize,
-    reg_base: usize,
-    frame_base: usize,
-    host: &'a mut dyn HostHandler,
+pub(crate) struct FrameCtx<'a> {
+    pub(crate) vm: &'a mut Vm,
+    pub(crate) f_idx: usize,
+    pub(crate) reg_base: usize,
+    pub(crate) frame_base: usize,
+    pub(crate) host: &'a mut dyn HostHandler,
 }
 
 impl FrameCtx<'_> {
@@ -4042,7 +4315,7 @@ impl FrameCtx<'_> {
     }
 
     /// 全部非分支通用指令执行（复用于快速路径的冷分支与宽路径全量指令）。
-    fn exec_non_branch_op(
+    pub(crate) fn exec_non_branch_op(
         &mut self,
         op: u8,
         ins: u64,
@@ -5041,8 +5314,26 @@ impl FrameCtx<'_> {
                 self.set_reg_wide(dst, encode_ptr(region, elem_off), num_regs, pc)
             }
 
-            // ---- 效应调用与陷阱 ----
+            // ---- 效应调用、词法处理器与陷阱 ----
             Opcode::EffectCall => self.exec_effect_call(ins, pc, num_regs),
+            Opcode::PushHandler => {
+                let (_, arg_base, hid) = dec_call(ins);
+                let new_h = self
+                    .vm
+                    .push_handler_node(hid, self.reg_base, arg_base, self.vm.active_handler)
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.vm.active_handler = Some(new_h);
+                Ok(())
+            }
+            Opcode::PopHandler => {
+                let cur = self
+                    .vm
+                    .active_handler
+                    .and_then(|idx| self.vm.handler_nodes.get(idx))
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                self.vm.active_handler = cur.parent;
+                Ok(())
+            }
             Opcode::Trap => {
                 let (_, _, kind_raw) = dec_ri(ins);
                 let trap = TrapKind::from_u32(kind_raw)
@@ -5626,146 +5917,67 @@ impl FrameCtx<'_> {
         num_regs: usize,
     ) -> Result<(), VmTrapError> {
         let (dst, arg_base, site_id) = dec_call(ins);
-        let (eff_id_str, method_name, has_sret, sret_lid, param_tys, ret_rt) = {
-            let m = self.vm.module.module();
-            let cs = m
-                .effect_call_sites
-                .get(site_id as usize)
-                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-            let eff = &m.effects[cs.eff_id as usize];
-            let meth = &eff.methods[cs.method_idx as usize];
-            (
-                eff.canonical_id.clone(),
-                meth.name.clone(),
-                meth.has_sret,
-                meth.sret_layout_id,
-                meth.param_reg_tys.clone(),
-                meth.ret_reg_ty,
-            )
-        };
+        let cs = *self
+            .vm
+            .module
+            .module()
+            .effect_call_sites
+            .get(site_id as usize)
+            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
 
-        let mut sret_ptr_val: Option<u64> = None;
-        let mut k = 0usize;
-        if has_sret {
-            sret_ptr_val = Some(self.get_reg_wide(arg_base, num_regs, pc)?);
-            k = 1;
-        }
-        let mut host_args = Vec::with_capacity(param_tys.len());
-        while k < param_tys.len() {
-            let r = arg_base + k as u16;
-            match param_tys[k] {
-                RegTy::Void => {
-                    host_args.push(HostVal::Unit);
-                    k += 1;
-                }
-                RegTy::Bool => {
-                    host_args.push(HostVal::Bool(self.get_reg_wide(r, num_regs, pc)? != 0));
-                    k += 1;
-                }
-                RegTy::I8 => {
-                    host_args.push(HostVal::I8(self.get_reg_wide(r, num_regs, pc)? as i8));
-                    k += 1;
-                }
-                RegTy::I16 => {
-                    host_args.push(HostVal::I16(self.get_reg_wide(r, num_regs, pc)? as i16));
-                    k += 1;
-                }
-                RegTy::I32 => {
-                    host_args.push(HostVal::I32(self.get_reg_wide(r, num_regs, pc)? as i32));
-                    k += 1;
-                }
-                RegTy::I64 => {
-                    host_args.push(HostVal::I64(self.get_reg_wide(r, num_regs, pc)? as i64));
-                    k += 1;
-                }
-                RegTy::U8 => {
-                    host_args.push(HostVal::U8(self.get_reg_wide(r, num_regs, pc)? as u8));
-                    k += 1;
-                }
-                RegTy::U16 => {
-                    host_args.push(HostVal::U16(self.get_reg_wide(r, num_regs, pc)? as u16));
-                    k += 1;
-                }
-                RegTy::U32 => {
-                    host_args.push(HostVal::U32(self.get_reg_wide(r, num_regs, pc)? as u32));
-                    k += 1;
-                }
-                RegTy::U64 => {
-                    host_args.push(HostVal::U64(self.get_reg_wide(r, num_regs, pc)?));
-                    k += 1;
-                }
-                RegTy::I128Lo => {
-                    let lo = self.get_reg_wide(r, num_regs, pc)?;
-                    let hi = self.get_reg_wide(r + 1, num_regs, pc)?;
-                    host_args.push(HostVal::I128(combine_i128(lo, hi)));
-                    k += 2;
-                }
-                RegTy::Str => {
-                    let h = self.get_reg_wide(r, num_regs, pc)? as usize;
-                    let s = self
-                        .vm
-                        .strings
-                        .get(h)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
-                        .clone();
-                    host_args.push(HostVal::Str(s));
-                    k += 1;
-                }
-                RegTy::MutPtr(lid) | RegTy::ConstPtr(lid) | RegTy::StateView(lid) => {
-                    let (reg, off) = decode_ptr(self.get_reg_wide(r, num_regs, pc)?)
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    let sz = self.vm.module.module().layouts[lid as usize].size as usize;
-                    let data = self
-                        .vm
-                        .mem_read(reg, off, sz)
-                        .map_err(|t| self.wrap_trap(t, pc))?
-                        .to_vec();
-                    host_args.push(HostVal::Bytes(data));
-                    k += 1;
-                }
-                RegTy::Slice(elid) => {
-                    let (reg, len, off) = decode_slice(self.get_reg_wide(r, num_regs, pc)?)
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    let el = &self.vm.module.module().layouts[elid as usize];
-                    let stride = align_up_usize(el.size as usize, (el.align as usize).max(1))
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    let total = len
-                        .checked_mul(stride)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    let data = self
-                        .vm
-                        .mem_read(reg, off, total)
-                        .map_err(|t| self.wrap_trap(t, pc))?
-                        .to_vec();
-                    host_args.push(HostVal::SliceBytes {
-                        elem_stride: stride,
-                        len,
-                        data,
-                    });
-                    k += 1;
-                }
-                RegTy::OptSlice(_) | RegTy::I128Hi => {
-                    return Err(self.wrap_trap(VmTrap::Unreachable, pc));
-                }
+        // 1. 优先命中当前链式活跃 with 处理器（非重入，以 parent 启动子帧）
+        if let Some((h_fn_id, captures, parent_h)) =
+            self.vm
+                .lookup_handler_fn(self.vm.active_handler, cs.eff_id, cs.method_idx)
+        {
+            let (has_sret, pslots_eff, ret_rt) = {
+                let m = &self.vm.module.module().effects[cs.eff_id as usize].methods
+                    [cs.method_idx as usize];
+                (m.has_sret, m.param_reg_tys.len(), m.ret_reg_ty)
+            };
+            let arg_start = self.reg_base + arg_base as usize;
+            let mut full_args = Vec::with_capacity(captures.len() + pslots_eff);
+            if has_sret {
+                full_args.push(self.vm.reg_stack[arg_start]);
+                full_args.extend_from_slice(&captures);
+                full_args.extend_from_slice(
+                    &self.vm.reg_stack[arg_start + 1..arg_start + pslots_eff],
+                );
+            } else {
+                full_args.extend_from_slice(&captures);
+                full_args.extend_from_slice(&self.vm.reg_stack[arg_start..arg_start + pslots_eff]);
             }
+            let prev_active = self.vm.active_handler;
+            self.vm.active_handler = parent_h;
+            let call_res = self.vm.invoke_entry(h_fn_id, &full_args, self.host);
+            self.vm.active_handler = prev_active;
+            let ret = call_res.map_err(|e| self.append_frame(e, pc))?;
+            return match (ret_rt, ret) {
+                (RegTy::Void, RawRet::Void) => Ok(()),
+                (RegTy::I128Lo, RawRet::I128(lo, hi)) => {
+                    self.set_reg_wide(dst, lo, num_regs, pc)?;
+                    self.set_reg_wide(dst + 1, hi, num_regs, pc)
+                }
+                (_, RawRet::Val(v)) => self.set_reg_wide(dst, v, num_regs, pc),
+                _ => Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+            };
         }
+
+        // 2. 未命中处理器则派发至外部 HostHandler（自动结构化封送含 Str 聚合）
+        let (eff_id_str, method_name, host_args, pending) = self
+            .vm
+            .prepare_effect_call_args(cs, dst, arg_base, self.reg_base, num_regs)
+            .map_err(|t| self.wrap_trap(t, pc))?;
 
         let host_res = self
             .host
             .call_effect(&eff_id_str, &method_name, &host_args)
             .map_err(|msg| self.wrap_trap(VmTrap::HostError(msg), pc))?;
 
-        if let Some(sret_ptr) = sret_ptr_val {
-            let HostVal::Bytes(buf) = host_res else {
-                return Err(self.wrap_trap(
-                    VmTrap::HostError(format!(
-                        "{eff_id_str}.{method_name}: expected HostVal::Bytes"
-                    )),
-                    pc,
-                ));
-            };
-            self.vm
-                .validate_external_bytes(sret_lid, &buf)
+        if let Some(sret_ptr) = pending.sret_ptr_val {
+            let buf = self
+                .vm
+                .marshal_host_val_to_layout(pending.sret_lid, &host_res)
                 .map_err(|t| self.wrap_trap(t, pc))?;
             let (dr, doff) = decode_ptr(sret_ptr).map_err(|t| self.wrap_trap(t, pc))?;
             self.vm
@@ -5774,7 +5986,7 @@ impl FrameCtx<'_> {
             return Ok(());
         }
 
-        match (ret_rt, host_res) {
+        match (pending.ret_rt, host_res) {
             (RegTy::Void, HostVal::Unit) => Ok(()),
             (RegTy::I128Lo, HostVal::I128(v)) => {
                 let (lo, hi) = split_i128(v);
@@ -5804,7 +6016,7 @@ const fn i64_ovf_trap(aux: u8) -> VmTrap {
 }
 
 #[inline(always)]
-const fn align_up_usize(val: usize, align: usize) -> Option<usize> {
+pub(crate) const fn align_up_usize(val: usize, align: usize) -> Option<usize> {
     let rem = val % align;
     if rem == 0 {
         Some(val)
@@ -5840,7 +6052,7 @@ const fn decode_slice(bits: u64) -> Result<(u8, usize, usize), VmTrap> {
 }
 
 #[inline(always)]
-const fn rel_target(pc: usize, rel: i32) -> Option<usize> {
+pub(crate) const fn rel_target(pc: usize, rel: i32) -> Option<usize> {
     let base = (pc as i64) + 1 + (rel as i64);
     if base < 0 {
         None
@@ -5850,23 +6062,23 @@ const fn rel_target(pc: usize, rel: i32) -> Option<usize> {
 }
 
 #[inline(always)]
-const fn combine_i128(lo: u64, hi: u64) -> i128 {
+pub(crate) const fn combine_i128(lo: u64, hi: u64) -> i128 {
     ((lo as u128) | ((hi as u128) << 64)) as i128
 }
 
 #[inline(always)]
-const fn split_i128(v: i128) -> (u64, u64) {
+pub(crate) const fn split_i128(v: i128) -> (u64, u64) {
     let bits = v as u128;
     (bits as u64, (bits >> 64) as u64)
 }
 
 #[inline(always)]
-fn read_u64_le(b: &[u8]) -> u64 {
+pub(crate) fn read_u64_le(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[inline(always)]
-const fn eval_cmp_i64(cond: u8, a: i64, b: i64) -> bool {
+pub(crate) const fn eval_cmp_i64(cond: u8, a: i64, b: i64) -> bool {
     match cond {
         0 => a == b,
         1 => a != b,
@@ -5879,7 +6091,7 @@ const fn eval_cmp_i64(cond: u8, a: i64, b: i64) -> bool {
 }
 
 #[inline(always)]
-const fn eval_cmp_u64(cond: u8, a: u64, b: u64) -> bool {
+pub(crate) const fn eval_cmp_u64(cond: u8, a: u64, b: u64) -> bool {
     match cond {
         0 => a == b,
         1 => a != b,

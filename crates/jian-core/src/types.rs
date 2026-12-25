@@ -1242,7 +1242,15 @@ pub struct TypeInfo {
     pub state_machines: HashMap<String, StateMachineDef>,
     pub fn_sigs: HashMap<String, (Vec<Ty>, Ty, Vec<String>)>,
     pub fn_reads: HashMap<String, Vec<String>>,
+    /// 标记哪几个规范函数键为 `async fn`。
+    pub fn_async: HashSet<String>,
     pub effect_sigs: HashMap<String, HashMap<String, (Vec<Ty>, Ty)>>,
+    /// 标记哪几个 `(canonical_effect_key, method_name)` 为 `async` 效应方法。
+    pub effect_async_methods: HashSet<(String, String)>,
+    /// 记录每个 `ExprKind::With`（按 `expr.id`）解析后的规范 `Effect` 键。
+    pub resolved_with_effects: HashMap<usize, String>,
+    /// 记录每个 `ExprKind::With`（按 `expr.id`）确定性排序后的只读标量/`Str` 捕获变量列表。
+    pub with_captures: HashMap<usize, Vec<(String, Ty)>>,
     pub expr_tys: HashMap<usize, Ty>,
     pub folded_consts: HashMap<usize, FoldedConst>,
     /// 标记哪几个 `ExprKind::MethodCall` 的 `expr.id` 实际为 `Effect.method(...)` 调用，并记录规范 `EffectId`。

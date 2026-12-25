@@ -138,6 +138,11 @@ impl TypeLayout {
         )
     }
 
+    /// 是否直接或传递包含不可变字符串句柄 `Str`。
+    pub const fn contains_str(&self) -> bool {
+        (self.flags & layout_flags::CONTAINS_STR) != 0
+    }
+
     /// 是否属于积类型（仅 `Struct` / `StateBlock` 允许 `Field*Ptr` 与 `Load*Off`/`Store*Off`）。
     pub const fn is_product(&self) -> bool {
         matches!(

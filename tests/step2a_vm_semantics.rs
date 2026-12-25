@@ -1234,6 +1234,7 @@ fn t3_30_m02_strict_console_effect_identity_and_signature() {
                 eff_id: 0,
                 method_idx: 0,
             }],
+            effect_handlers: Vec::new(),
             functions: vec![JbcFunc {
                 name: "main".to_string(),
                 file: "m.jian".to_string(),
@@ -1259,6 +1260,7 @@ fn t3_30_m02_strict_console_effect_identity_and_signature() {
         "dep@0.1::Console",
         EffectMethodDesc {
             name: "println".to_string(),
+            is_async: false,
             param_reg_tys: vec![RegTy::Str],
             has_sret: false,
             sret_layout_id: 0,
@@ -1278,6 +1280,7 @@ fn t3_30_m02_strict_console_effect_identity_and_signature() {
         "Console",
         EffectMethodDesc {
             name: "exec".to_string(),
+            is_async: false,
             param_reg_tys: vec![RegTy::I64],
             has_sret: false,
             sret_layout_id: 0,

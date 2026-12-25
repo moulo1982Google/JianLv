@@ -281,6 +281,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Import
                 | TokenKind::Hotfix
                 | TokenKind::Effect
+                | TokenKind::Async
                 | TokenKind::Fn
                 | TokenKind::State
                 | TokenKind::Struct
@@ -487,7 +488,14 @@ impl<'a> Parser<'a> {
                     Ok(e) => items.push(Item::Effect(e)),
                     Err(()) => self.sync_top_level(),
                 },
-                TokenKind::Fn => match self.parse_fn(vis) {
+                TokenKind::Async => {
+                    let a_span = self.advance().span;
+                    match self.parse_fn(vis, Some(a_span)) {
+                        Ok(f) => items.push(Item::Fn(f)),
+                        Err(()) => self.sync_top_level(),
+                    }
+                }
+                TokenKind::Fn => match self.parse_fn(vis, None) {
                     Ok(f) => items.push(Item::Fn(f)),
                     Err(()) => self.sync_top_level(),
                 },
@@ -680,13 +688,20 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let m_span = self.expect(&TokenKind::Fn, "`fn` inside effect")?;
+            let async_span = if self.check(&TokenKind::Async) {
+                Some(self.advance().span)
+            } else {
+                None
+            };
+            let fn_span = self.expect(&TokenKind::Fn, "`fn` inside effect")?;
+            let m_span = async_span.unwrap_or(fn_span);
             let (m_name, _) = self.expect_ident("effect method name")?;
             let params = self.parse_params()?;
             self.expect(&TokenKind::Arrow, "`->`")?;
             let ret_ty = self.parse_type()?;
             self.expect(&TokenKind::Semi, "`;`")?;
             methods.push(EffectMethod {
+                is_async: async_span.is_some(),
                 name: m_name,
                 params,
                 ret_ty,
@@ -837,8 +852,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_fn(&mut self, vis: Visibility) -> Result<FnDecl, ()> {
-        let start = self.expect(&TokenKind::Fn, "`fn`")?;
+    fn parse_fn(&mut self, vis: Visibility, async_span: Option<Span>) -> Result<FnDecl, ()> {
+        let fn_span = self.expect(&TokenKind::Fn, "`fn`")?;
+        let start = async_span.unwrap_or(fn_span);
         let (name, _) = self.expect_ident("function name")?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::Arrow, "`->`")?;
@@ -915,6 +931,7 @@ impl<'a> Parser<'a> {
         let body = self.parse_fn_block()?;
         Ok(FnDecl {
             vis,
+            is_async: async_span.is_some(),
             name,
             params,
             ret_ty,
@@ -1010,6 +1027,24 @@ impl<'a> Parser<'a> {
                             id: expr.id,
                             scrutinee: *scrutinee,
                             arms,
+                            span: sp,
+                        });
+                    }
+                }
+                TokenKind::With => {
+                    let expr = self.parse_with_expr()?;
+                    let sp = expr.span;
+                    if self.eat(&TokenKind::Semi) {
+                        stmts.push(Stmt::Expr {
+                            value: expr,
+                            span: sp,
+                        });
+                    } else if self.check(&TokenKind::RBrace) {
+                        tail = Some(Box::new(expr));
+                        break;
+                    } else {
+                        stmts.push(Stmt::Expr {
+                            value: expr,
                             span: sp,
                         });
                     }
@@ -1200,6 +1235,12 @@ impl<'a> Parser<'a> {
                 } else {
                     unreachable!()
                 }
+            }
+            TokenKind::With => {
+                let expr = self.parse_with_expr()?;
+                let span = expr.span;
+                let _ = self.eat(&TokenKind::Semi);
+                Ok(Stmt::Expr { value: expr, span })
             }
             TokenKind::For => {
                 let span = self.advance().span;
@@ -1899,6 +1940,8 @@ impl<'a> Parser<'a> {
                 Ok(self.mk_expr(ExprKind::If(node), sp))
             }
             TokenKind::Match => self.parse_match_expr(),
+            TokenKind::With => self.parse_with_expr(),
+            TokenKind::Await => self.parse_await_expr(),
             TokenKind::State | TokenKind::Event => {
                 let is_state = tok.kind == TokenKind::State;
                 let span = self.advance().span;
@@ -2059,5 +2102,151 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+
+    /// 解析唯一规范 `await` 原子调用表达式（`parse_primary` 层，外层 `parse_postfix` 绑定 `?`/`.`/`[]`，`parse_unary` 绑定 `!`/`-`）：
+    /// `AwaitAtom ::= "await" CallCallee "(" ArgList? ")"`
+    /// `CallCallee ::= QualifiedPath | QualifiedPath "." Ident`
+    fn parse_await_expr(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(&TokenKind::Await, "`await`")?;
+        let (first, first_sp) = self.expect_ident("callee after `await`")?;
+        let mut path = vec![first];
+        let mut end_col = first_sp.end_col;
+        while self.eat(&TokenKind::ColonColon) {
+            let (seg, ssp) = self.expect_ident("qualified path segment after `::`")?;
+            end_col = ssp.end_col;
+            path.push(seg);
+        }
+        if path.len() > 4 {
+            let psp = Span::new(first_sp.line, first_sp.col, end_col);
+            self.errors.push(
+                Diagnostic::error_key("E_PARSE_EXPR", "E_PARSE_EXPR.msg", &self.file, psp)
+                    .with_expected_found("1..=4 segment path", path.join("::")),
+            );
+            return Err(());
+        }
+        let path_span = Span::new(first_sp.line, first_sp.col, end_col);
+        let call = if self.eat(&TokenKind::Dot) {
+            let (method, msp) = self.expect_field_ident("effect method name after `.`")?;
+            let args = self.parse_call_args()?;
+            let close_sp = self.tokens[self.pos.saturating_sub(1)].span;
+            let recv = if path.len() == 1 {
+                self.mk_expr(ExprKind::Ident(path.into_iter().next().unwrap()), path_span)
+            } else {
+                self.mk_expr(
+                    ExprKind::PathValue {
+                        path,
+                        type_args: Vec::new(),
+                    },
+                    path_span,
+                )
+            };
+            let call_span = Span::new(
+                first_sp.line,
+                first_sp.col,
+                if close_sp.line == first_sp.line {
+                    close_sp.end_col
+                } else {
+                    msp.end_col
+                },
+            );
+            self.mk_expr(
+                ExprKind::MethodCall {
+                    receiver: Box::new(recv),
+                    method,
+                    args,
+                },
+                call_span,
+            )
+        } else if self.check(&TokenKind::LParen) {
+            let args = self.parse_call_args()?;
+            let close_sp = self.tokens[self.pos.saturating_sub(1)].span;
+            let call_span = Span::new(
+                first_sp.line,
+                first_sp.col,
+                if close_sp.line == first_sp.line {
+                    close_sp.end_col
+                } else {
+                    end_col
+                },
+            );
+            if path.len() == 1 {
+                self.mk_expr(
+                    ExprKind::FnCall {
+                        callee: path.into_iter().next().unwrap(),
+                        args,
+                    },
+                    call_span,
+                )
+            } else {
+                self.mk_expr(
+                    ExprKind::PathCall {
+                        path,
+                        type_args: Vec::new(),
+                        args,
+                    },
+                    call_span,
+                )
+            }
+        } else {
+            let tok = self.peek();
+            self.errors.push(
+                Diagnostic::error_key("E_PARSE_EXPECTED", "E_PARSE_EXPECTED.msg", &self.file, tok.span)
+                    .with_arg("expected", "`(` or `.method(...)` after `await` callee"),
+            );
+            return Err(());
+        };
+        let full_span = Span::new(
+            start.line,
+            start.col,
+            if call.span.line == start.line {
+                call.span.end_col
+            } else {
+                start.end_col
+            },
+        );
+        Ok(self.mk_expr(ExprKind::Await { call: Box::new(call) }, full_span))
+    }
+
+    /// 解析词法效应处理器表达式：`with Path { WithMethod* } in Block`。
+    fn parse_with_expr(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(&TokenKind::With, "`with`")?;
+        let (effect_path, effect_span) = self.parse_ident_path("effect name after `with`")?;
+        self.expect(&TokenKind::LBrace, "`{` after `with <Effect>`")?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let async_span = if self.check(&TokenKind::Async) {
+                Some(self.advance().span)
+            } else {
+                None
+            };
+            let fn_span = self.expect(&TokenKind::Fn, "`fn` inside `with` handler")?;
+            let m_span = async_span.unwrap_or(fn_span);
+            let (m_name, _) = self.expect_ident("handler method name")?;
+            let params = self.parse_params()?;
+            self.expect(&TokenKind::Arrow, "`->`")?;
+            let ret_ty = self.parse_type()?;
+            let body = self.parse_fn_block()?;
+            methods.push(WithMethod {
+                is_async: async_span.is_some(),
+                name: m_name,
+                params,
+                ret_ty,
+                body,
+                span: m_span,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "`}` after `with` handler methods")?;
+        self.expect(&TokenKind::In, "`in` after `with { ... }`")?;
+        let body = self.parse_value_block()?;
+        Ok(self.mk_expr(
+            ExprKind::With(Box::new(WithExpr {
+                effect_path,
+                effect_span,
+                methods,
+                body,
+            })),
+            start,
+        ))
     }
 }
