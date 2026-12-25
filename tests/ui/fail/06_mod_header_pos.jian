@@ -1,0 +1,2 @@
+fn f() -> I64 uses [] { return 0; }
+state module;

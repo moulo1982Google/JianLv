@@ -1,0 +1,13 @@
+pub fn sum_buf() -> I64 uses [] {
+    let a: Array<I64, 3> = [10, 12, 20];
+    let sl: Slice<I64> = a.as_slice();
+    let mut rb: RingBuf<I64, 3> = RingBuf<I64, 3>::new();
+    for x in sl {
+        let _p: Bool = rb.try_push(x);
+    }
+    let sym: Option<FixedStr<8>> = FixedStr<8>::from_str("rb2705");
+    if sym.is_some() && rb.len() == 3_u64 {
+        return 42;
+    }
+    return 0;
+}

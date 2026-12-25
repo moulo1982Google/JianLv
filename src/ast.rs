@@ -1,11 +1,78 @@
-//! 简律 (Jian) Step 1A 抽象语法树 (AST) 定义。
+//! 简律 (Jian) Step 1B 抽象语法树 (AST) 定义。
 
 use crate::diag::Span;
 use std::fmt;
 
+/// 三档可见性：模块私有 < 包内可见 `pub(pkg)` < 对外契约 `pub`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Visibility {
+    #[default]
+    Private,
+    PubPkg,
+    Pub,
+}
+
+impl Visibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::PubPkg => "pub(pkg)",
+            Self::Pub => "pub",
+        }
+    }
+}
+
+/// 模块冷热层级声明（`state module;` / `hotfix module;` / 缺省 `Normal`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ModuleKind {
+    #[default]
+    Normal,
+    State,
+    Hotfix,
+}
+
+impl ModuleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::State => "state module",
+            Self::Hotfix => "hotfix module",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
+    pub module_kind: ModuleKind,
+    pub module_header_span: Option<Span>,
+    pub imports: Vec<ImportDecl>,
     pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportDecl {
+    /// 模块或符号路径段，例如 `["pkg", "math", "fixed"]` 或 `["dep", "Order"]`。
+    pub path: Vec<String>,
+    pub kind: ImportKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportKind {
+    /// `import a::b::c;` 或 `import a::b::c as alias;`
+    Single { alias: Option<(String, Span)> },
+    /// `import a::b::{ X, Y as Z };`
+    Group(Vec<ImportGroupItem>),
+    /// 禁止的通配符导入 `import a::b::*;`
+    Wildcard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportGroupItem {
+    pub name: String,
+    pub alias: Option<(String, Span)>,
+    pub span: Span,
+    pub is_wildcard: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,13 +80,53 @@ pub enum Item {
     Effect(EffectDecl),
     Fn(FnDecl),
     StateMachine(StateMachineDecl),
+    StateBlock(StateBlockDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     Unit(UnitDecl),
 }
 
+impl Item {
+    pub const fn vis(&self) -> Visibility {
+        match self {
+            Self::Effect(d) => d.vis,
+            Self::Fn(d) => d.vis,
+            Self::StateMachine(d) => d.vis,
+            Self::StateBlock(d) => d.vis,
+            Self::Struct(d) => d.vis,
+            Self::Enum(d) => d.vis,
+            Self::Unit(d) => d.vis,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Effect(d) => &d.name,
+            Self::Fn(d) => &d.name,
+            Self::StateMachine(d) => &d.name,
+            Self::StateBlock(d) => &d.name,
+            Self::Struct(d) => &d.name,
+            Self::Enum(d) => &d.name,
+            Self::Unit(d) => &d.name,
+        }
+    }
+
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Effect(d) => d.span,
+            Self::Fn(d) => d.span,
+            Self::StateMachine(d) => d.span,
+            Self::StateBlock(d) => d.span,
+            Self::Struct(d) => d.span,
+            Self::Enum(d) => d.span,
+            Self::Unit(d) => d.span,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectDecl {
+    pub vis: Visibility,
     pub name: String,
     pub span: Span,
     pub methods: Vec<EffectMethod>,
@@ -34,7 +141,16 @@ pub struct EffectMethod {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateBlockDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDecl {
+    pub vis: Visibility,
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -42,6 +158,7 @@ pub struct StructDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumDecl {
+    pub vis: Visibility,
     pub name: String,
     pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
@@ -63,6 +180,7 @@ pub enum EnumVariantKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitDecl {
+    pub vis: Visibility,
     pub name: String,
     pub scale: u128,
     pub scale_span: Span,
@@ -125,9 +243,15 @@ pub enum TypeRef {
     Unit,
     Bool,
     Str,
-    /// 通用命名类型（涵盖 `Int`/`I8..I128`/`U8..U64`/`Price`/`Qty`/`Notional`/`Bps`、用户 `unit`/`struct`/`enum`）。
+    /// 单段命名类型（涵盖内置标量、用户 `unit`/`struct`/`enum`/`state`/`state machine`）。
     Named {
         name: String,
+        range: Option<Box<(ScalarBound, ScalarBound)>>,
+        span: Span,
+    },
+    /// 多段限定类型路径（如 `alias::Tick<1.0_tk..=5.0_tk>`、`Order::Event`、`alias::Order::Error`）。
+    Qualified {
+        segments: Vec<String>,
         range: Option<Box<(ScalarBound, ScalarBound)>>,
         span: Span,
     },
@@ -137,15 +261,18 @@ pub enum TypeRef {
     Slice(Box<TypeRef>),
     FixedStr(u128, Span),
     RingBuf(Box<TypeRef>, u128, Span),
+    StateView(Box<TypeRef>, Span),
 }
 
 impl TypeRef {
     pub fn span_opt(&self) -> Option<Span> {
         match self {
             Self::Named { span, .. }
+            | Self::Qualified { span, .. }
             | Self::Array(_, _, span)
             | Self::FixedStr(_, span)
-            | Self::RingBuf(_, _, span) => Some(*span),
+            | Self::RingBuf(_, _, span)
+            | Self::StateView(_, span) => Some(*span),
             Self::Option(inner) | Self::Slice(inner) => inner.span_opt(),
             Self::Result(ok, _) => ok.span_opt(),
             Self::Unit | Self::Bool | Self::Str => None,
@@ -167,17 +294,28 @@ impl fmt::Display for TypeRef {
                 }
                 Ok(())
             }
+            Self::Qualified {
+                segments, range, ..
+            } => {
+                write!(f, "{}", segments.join("::"))?;
+                if let Some(bounds) = range {
+                    let (min, max) = bounds.as_ref();
+                    write!(f, "<{min}..={max}>")?;
+                }
+                Ok(())
+            }
             Self::Option(inner) => write!(f, "Option<{inner}>"),
             Self::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
             Self::Array(elem, cap, _) => write!(f, "Array<{elem}, {cap}>"),
             Self::Slice(elem) => write!(f, "Slice<{elem}>"),
             Self::FixedStr(cap, _) => write!(f, "FixedStr<{cap}>"),
             Self::RingBuf(elem, cap, _) => write!(f, "RingBuf<{elem}, {cap}>"),
+            Self::StateView(inner, _) => write!(f, "StateView<{inner}>"),
         }
     }
 }
 
-/// 路径泛型/常量参数，例如 `FixedStr<8>::from_str`、`RingBuf<I32, 3>::new`、`Option<I32>::None`。
+/// 路径泛型/常量参数，例如 `FixedStr<8>::from_str`、`RingBuf<I32, 3>::new`、`Option<alias::Order>::None`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathArg {
     Type(TypeRef),
@@ -186,10 +324,12 @@ pub enum PathArg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnDecl {
+    pub vis: Visibility,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeRef,
-    pub effects: Vec<(String, Span)>,
+    pub reads: Vec<(Vec<String>, Span)>,
+    pub effects: Vec<(Vec<String>, Span)>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
@@ -240,21 +380,22 @@ pub enum PatternKind {
         end: ScalarBound,
     },
     Binding(String),
+    /// 2~4 段单元变体路径（如 `Enum::Var`、`alias::Enum::Var`）。
     VariantUnit {
-        enum_name: String,
-        variant: String,
+        path: Vec<String>,
     },
+    /// 2~4 段元组变体路径（如 `Option::Some(x)`、`alias::Enum::Var(x)`）。
     VariantTuple {
-        enum_name: String,
-        variant: String,
+        path: Vec<String>,
         pats: Vec<Pattern>,
     },
+    /// 2~4 段结构体/状态机/事件/错误变体路径（如 `alias::Struct { .. }`、`Order::Pending { .. }`、`alias::Order::Error::Denied { .. }`）。
     VariantStruct {
-        enum_name: String,
-        variant: String,
+        path: Vec<String>,
         fields: Vec<(String, Pattern, Span)>,
         has_rest: bool,
     },
+    /// 单段本地结构体或冷态块模式（如 `Point { x, y }`）。
     Struct {
         struct_name: String,
         fields: Vec<(String, Pattern, Span)>,
@@ -361,21 +502,21 @@ pub enum ExprKind {
         callee: String,
         args: Vec<Expr>,
     },
+    /// 2~4 段限定值路径（含可选首段内置泛型参数），如 `Option<alias::Order>::None`、`alias::Enum::Var`。
     PathValue {
-        type_name: String,
+        path: Vec<String>,
         type_args: Vec<PathArg>,
-        member: String,
     },
+    /// 2~4 段限定调用路径，如 `FixedStr<8>::from_str(...)`、`alias::calc(...)`、`alias::Enum::Var(...)`。
     PathCall {
-        type_name: String,
+        path: Vec<String>,
         type_args: Vec<PathArg>,
-        member: String,
         args: Vec<Expr>,
     },
+    /// 2~4 段限定结构体/变体/状态机构造，如 `alias::Point { .. }`、`Order::Pending { .. }`、`alias::Order::Event::Fill { .. }`。
     PathStruct {
-        type_name: String,
+        path: Vec<String>,
         type_args: Vec<PathArg>,
-        member: String,
         fields: Vec<(String, Expr, Span)>,
     },
     StructLit {
@@ -452,6 +593,7 @@ impl BinaryOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateMachineDecl {
+    pub vis: Visibility,
     pub name: String,
     pub span: Span,
     pub states: Vec<StateDecl>,
@@ -477,6 +619,7 @@ pub struct EventDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDecl {
+    pub vis: Visibility,
     pub name: String,
     pub ty: TypeRef,
     pub span: Span,

@@ -1,0 +1,2 @@
+import a::Tok;
+pub fn use_t(t: Tok) -> I64 uses [] { return t.v; }

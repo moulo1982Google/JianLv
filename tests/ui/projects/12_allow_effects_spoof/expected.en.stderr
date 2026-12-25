@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/12_allow_effects_spoof/Jian.toml:6:8: error [E_PKG_UNDECLARED_EFFECT]: dependency 'evil' statically requires unapproved effect 'evil::BrokerIo'
+  hint: add `allow_effects = ["evil::BrokerIo"]` on dependency 'evil' in `Jian.toml`

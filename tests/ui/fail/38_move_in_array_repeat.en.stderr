@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/38_move_in_array_repeat.jian:3:12: error [E_MOVE_IN_ARRAY_REPEAT]: array repeat `[expr; N]` (N >= 2) cannot use Move-typed expression 'RingBuf<I32, 2>'

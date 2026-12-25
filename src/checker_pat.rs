@@ -6,7 +6,7 @@
 //! 2. 收集块/语句/循环体中的变量读取集合，支撑 `Slice<T>` 循环回边活跃期延伸冻结分析。
 
 use crate::ast::*;
-use crate::types::{EnumDef, EnumVariantDefKind, StructDef, Ty};
+use crate::types::{EnumVariantDefKind, Ty, TypeTables};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 用于完备性与不可达性分析的规范化抽象模式树（仅保留结构与离散区间信息）。
@@ -108,12 +108,8 @@ fn flatten_or(p: &NormPat) -> Vec<NormPat> {
     }
 }
 
-/// 构造某类型的全部有限构造器清单（名称 + 各位置子类型）。
-fn finite_ctors(
-    ty: &Ty,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
-) -> Option<Vec<(String, Vec<Ty>)>> {
+/// 构造某类型的全部有限构造器清单（名称 + 各位置子类型），涵盖 `Unit`/`Option`/`Result`/`Struct`/`Enum`/`StateBlock`/`StateMachine`/`Event`/`Error`。
+fn finite_ctors(ty: &Ty, tables: TypeTables<'_>) -> Option<Vec<(String, Vec<Ty>)>> {
     match ty {
         Ty::Unit => Some(vec![("()".to_string(), vec![])]),
         Ty::Option(inner) => Some(vec![
@@ -124,13 +120,19 @@ fn finite_ctors(
             ("Result::Ok".to_string(), vec![(**ok).clone()]),
             ("Result::Err".to_string(), vec![(**err).clone()]),
         ]),
-        Ty::Struct(name) => structs.get(name).map(|sd| {
+        Ty::Struct(name) => tables.structs.get(name).map(|sd| {
             vec![(
                 name.clone(),
                 sd.fields.iter().map(|(_, t)| t.clone()).collect(),
             )]
         }),
-        Ty::Enum(name) => enums.get(name).map(|ed| {
+        Ty::StateBlock(name) => tables.state_blocks.get(name).map(|sb| {
+            vec![(
+                name.clone(),
+                sb.fields.iter().map(|(_, t)| t.clone()).collect(),
+            )]
+        }),
+        Ty::Enum(name) => tables.enums.get(name).map(|ed| {
             ed.variants
                 .iter()
                 .map(|v| {
@@ -145,6 +147,42 @@ fn finite_ctors(
                 })
                 .collect()
         }),
+        Ty::StateMachine(name) => tables.state_machines.get(name).map(|sm| {
+            sm.states
+                .iter()
+                .map(|(sname, fs, _)| {
+                    (
+                        format!("{name}::{sname}"),
+                        fs.iter().map(|(_, t)| t.clone()).collect(),
+                    )
+                })
+                .collect()
+        }),
+        Ty::StateMachineEvent(name) => tables.state_machines.get(name).map(|sm| {
+            sm.events
+                .iter()
+                .map(|(ename, fs)| {
+                    (
+                        format!("{name}::Event::{ename}"),
+                        fs.iter().map(|(_, t)| t.clone()).collect(),
+                    )
+                })
+                .collect()
+        }),
+        Ty::StateMachineError(name) => Some(vec![
+            (
+                format!("{name}::Error::Denied"),
+                vec![Ty::Str, Ty::Str],
+            ),
+            (
+                format!("{name}::Error::TerminalState"),
+                vec![Ty::Str],
+            ),
+            (
+                format!("{name}::Error::NoMatchingGuard"),
+                vec![Ty::Str, Ty::Str],
+            ),
+        ]),
         _ => None,
     }
 }
@@ -165,8 +203,7 @@ pub fn is_useful(
     matrix: &[Vec<NormPat>],
     row: &[NormPat],
     types: &[Ty],
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    tables: TypeTables<'_>,
 ) -> bool {
     if types.is_empty() {
         return matrix.is_empty();
@@ -183,7 +220,7 @@ pub fn is_useful(
         for alt in alts {
             let mut sub_row = vec![alt.clone()];
             sub_row.extend_from_slice(rest_row);
-            if is_useful(&expanded_matrix, &sub_row, types, structs, enums) {
+            if is_useful(&expanded_matrix, &sub_row, types, tables) {
                 return true;
             }
             expanded_matrix.push(sub_row);
@@ -206,12 +243,12 @@ pub fn is_useful(
         return match first_pat {
             NormPat::Bool(b) => {
                 let spec = specialize_bool(&flat_matrix, *b);
-                is_useful(&spec, rest_row, rest_tys, structs, enums)
+                is_useful(&spec, rest_row, rest_tys, tables)
             }
             NormPat::Wild => {
                 for b in [false, true] {
                     let spec = specialize_bool(&flat_matrix, b);
-                    if is_useful(&spec, rest_row, rest_tys, structs, enums) {
+                    if is_useful(&spec, rest_row, rest_tys, tables) {
                         return true;
                     }
                 }
@@ -280,17 +317,16 @@ pub fn is_useful(
                     _ => None,
                 })
                 .collect();
-            if is_useful(&spec, rest_row, rest_tys, structs, enums) {
+            if is_useful(&spec, rest_row, rest_tys, tables) {
                 return true;
             }
         }
         return false;
     }
 
-    // 4. 有限代数构造器（Unit / Option / Result / Struct / Enum，含空枚举）
-    if let Some(ctors) = finite_ctors(first_ty, structs, enums) {
+    // 4. 有限代数构造器（Unit / Option / Result / Struct / Enum / StateBlock / StateMachine / Event / Error）
+    if let Some(ctors) = finite_ctors(first_ty, tables) {
         if ctors.is_empty() {
-            // 空枚举无任何运行期居民值，任何模式行均不匹配新值（0 分支即已完备）
             return false;
         }
         return match first_pat {
@@ -303,7 +339,7 @@ pub fn is_useful(
                 new_row.extend_from_slice(rest_row);
                 let mut new_tys = sub_tys.clone();
                 new_tys.extend_from_slice(rest_tys);
-                is_useful(&spec, &new_row, &new_tys, structs, enums)
+                is_useful(&spec, &new_row, &new_tys, tables)
             }
             NormPat::Wild => {
                 for (cname, sub_tys) in &ctors {
@@ -312,7 +348,7 @@ pub fn is_useful(
                     new_row.extend_from_slice(rest_row);
                     let mut new_tys = sub_tys.clone();
                     new_tys.extend_from_slice(rest_tys);
-                    if is_useful(&spec, &new_row, &new_tys, structs, enums) {
+                    if is_useful(&spec, &new_row, &new_tys, tables) {
                         return true;
                     }
                 }
@@ -322,7 +358,7 @@ pub fn is_useful(
         };
     }
 
-    // 5. 开放域类型（Str / Array / FixedStr / RingBuf / Slice）：仅 Wild 覆尽
+    // 5. 开放域类型（Str / Array / FixedStr / RingBuf / Slice / StateView）：仅 Wild 覆尽
     let default_mat: Vec<Vec<NormPat>> = flat_matrix
         .iter()
         .filter_map(|mrow| match mrow[0] {
@@ -330,7 +366,7 @@ pub fn is_useful(
             _ => None,
         })
         .collect();
-    is_useful(&default_mat, rest_row, rest_tys, structs, enums)
+    is_useful(&default_mat, rest_row, rest_tys, tables)
 }
 
 fn specialize_bool(matrix: &[Vec<NormPat>], val: bool) -> Vec<Vec<NormPat>> {
@@ -367,8 +403,7 @@ fn specialize_ctor(matrix: &[Vec<NormPat>], cname: &str, arity: usize) -> Vec<Ve
 pub fn witness_missing(
     matrix: &[Vec<NormPat>],
     ty: &Ty,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    tables: TypeTables<'_>,
 ) -> String {
     let mut flat: Vec<Vec<NormPat>> = Vec::new();
     for mrow in matrix {
@@ -399,16 +434,16 @@ pub fn witness_missing(
             }
         }
     }
-    if let Some(ctors) = finite_ctors(ty, structs, enums) {
+    if let Some(ctors) = finite_ctors(ty, tables) {
         for (cname, sub_tys) in &ctors {
             let spec = specialize_ctor(&flat, cname, sub_tys.len());
             let wild_row = vec![NormPat::Wild; sub_tys.len()];
-            if is_useful(&spec, &wild_row, sub_tys, structs, enums) {
+            if is_useful(&spec, &wild_row, sub_tys, tables) {
                 if sub_tys.is_empty() {
                     return cname.clone();
                 }
                 if sub_tys.len() == 1 {
-                    let sub_w = witness_missing(&spec, &sub_tys[0], structs, enums);
+                    let sub_w = witness_missing(&spec, &sub_tys[0], tables);
                     return format!("{cname}({sub_w})");
                 }
                 return format!("{cname}(...)");
@@ -954,8 +989,8 @@ fn scan_rebind_expr(
             method,
             args,
         } => match method.as_str() {
-            // 仅 `as_slice`/`slice` 从接收者派生切片借用；实参仅为下标偏移量，绝不向上污染借用源
-            "as_slice" | "slice" => {
+            // 仅 `as_slice`/`slice`/`as_view` 从接收者派生非逃逸借用；实参仅为下标偏移量，绝不向上污染借用源
+            "as_slice" | "slice" | "as_view" => {
                 scan_rebind_expr(
                     receiver,
                     visible,
@@ -1003,16 +1038,13 @@ fn scan_rebind_expr(
             let mut idx_sink = HashSet::new();
             scan_rebind_expr(index, visible, locals, outer_slice_vids, rebinds, &mut idx_sink);
         }
-        ExprKind::PathCall {
-            type_name,
-            member,
-            args,
-            ..
-        } => {
-            if matches!(
-                (type_name.as_str(), member.as_str()),
-                ("Option", "Some") | ("Result", "Ok")
-            ) {
+        ExprKind::PathCall { path, args, .. } => {
+            if path.len() == 2
+                && matches!(
+                    (path[0].as_str(), path[1].as_str()),
+                    ("Option", "Some") | ("Result", "Ok")
+                )
+            {
                 for a in args {
                     scan_rebind_expr(a, visible, locals, outer_slice_vids, rebinds, out_sources);
                 }

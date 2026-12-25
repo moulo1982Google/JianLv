@@ -1,0 +1,8 @@
+state Inner { pub lim: I64 }
+state Outer { pub sub: Inner, pub cash: I64 }
+fn read_inner(v: StateView<Inner>) -> I64 reads [Inner] uses [] {
+    return v.lim;
+}
+pub fn read_outer(v: StateView<Outer>) -> I64 reads [Outer, Inner] uses [] {
+    return v.cash + read_inner(v.sub.as_view());
+}

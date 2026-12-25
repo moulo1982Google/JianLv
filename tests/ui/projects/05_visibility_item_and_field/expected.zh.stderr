@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/05_visibility_item_and_field/src/lib.jian:1:22: 错误 [E_VISIBILITY_ITEM]: 符号 'pkg::inner::secret_fn' 可见性不足，无法从当前模块访问
+<UI_ROOT>/projects/05_visibility_item_and_field/src/lib.jian:4:12: 错误 [E_VISIBILITY_FIELD]: 类型 'Boxed' 的字段 'secret' 可见性不足，无法从当前模块访问

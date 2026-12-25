@@ -1,0 +1,4 @@
+state Book { pub x: I64 }
+fn f(v: StateView<Book>) -> I64 uses [] {
+    return v.x;
+}

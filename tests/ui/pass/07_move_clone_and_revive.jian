@@ -1,0 +1,12 @@
+state Book { pub x: I64 }
+fn bump(b: Book) -> Book uses [] { return Book { x: b.x + 1 }; }
+pub fn ok_flow(flag: Bool) -> I64 uses [] {
+    let mut b: Book = Book { x: 10 };
+    let copy: Book = b.clone();
+    b = bump(b);
+    if flag {
+        let _: Book = copy;
+        return b.x;
+    }
+    return b.x + copy.x;
+}

@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/13_frozen_hash_mismatch/Jian.lock:1:1: error [E_LOCK_HASH_MISMATCH]: content hash, Git commit, or required effects mismatch for 'app' against `Jian.lock` under `--frozen`
+<UI_ROOT>/projects/13_frozen_hash_mismatch/Jian.lock:1:1: error [E_LOCK_OUTDATED]: `Jian.lock` is missing or outdated under `--frozen`: source changed for app: lock 'path+.' vs actual 'workspace'

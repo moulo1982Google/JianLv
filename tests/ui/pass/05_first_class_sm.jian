@@ -1,0 +1,15 @@
+state machine Order {
+    initial state Pending { qty: I64 }
+    terminal state Filled { qty: I64 }
+    event Fill { qty: I64 }
+    on Pending + Fill -> Filled { qty: event.qty }
+}
+pub fn run_sm() -> Bool uses [] {
+    let o: Order = Order::Pending { qty: 3 };
+    return match o.step(Order::Event::Fill { qty: 3 }) {
+        Result::Ok(o2) => o2.is_terminal(),
+        Result::Err(Order::Error::Denied { state, event }) => state == event,
+        Result::Err(Order::Error::TerminalState { state }) => state == "",
+        Result::Err(Order::Error::NoMatchingGuard { state, event }) => state == event,
+    };
+}

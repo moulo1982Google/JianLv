@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/07_int_literal_range.jian:2:12: error [E_INT_LITERAL_RANGE]: integer literal '200' is out of range for 'I8'

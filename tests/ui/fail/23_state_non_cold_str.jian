@@ -1,0 +1,2 @@
+state module;
+state Bad { pub name: Str }

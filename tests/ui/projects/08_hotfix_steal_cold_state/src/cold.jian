@@ -1,0 +1,2 @@
+state module;
+pub state Book { pub cash: I64 }

@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/13_div_by_zero.jian:2:16: 错误 [E_DIV_BY_ZERO]: 编译期拦截除零错误
+  修复建议：除数必须为非零值

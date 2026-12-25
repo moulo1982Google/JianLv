@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/11_duplicate_state_major/Jian.toml:1:1: error [E_PKG_DUPLICATE_STATE_MAJOR]: cold state package 'ledger' cannot coexist across multiple compatible versions (1.0.0, 2.0.0)
+  hint: packages containing `state module` must resolve to a single major version; unify dependencies or apply root `[override]`

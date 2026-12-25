@@ -1,0 +1,7 @@
+state Book { pub x: I64 }
+fn sink(b: Book) -> I64 uses [] { return b.x; }
+fn f() -> I64 uses [] {
+    let b: Book = Book { x: 1 };
+    let _a: I64 = sink(b);
+    return b.x;
+}

@@ -1,0 +1,6 @@
+enum E { A, B }
+fn f(e: E) -> I64 uses [] {
+    return match e {
+        E::A => 1,
+    };
+}

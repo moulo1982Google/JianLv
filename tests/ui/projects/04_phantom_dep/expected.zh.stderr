@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/04_phantom_dep/src/main.jian:1:1: 错误 [E_IMPORT_UNDECLARED_DEP]: 禁止导入未在 `Jian.toml` `[dependencies]` 直接声明的包 'ghost'（幽灵依赖）
+<UI_ROOT>/projects/04_phantom_dep/src/main.jian:2:35: 错误 [E_UNKNOWN_FN]: 未定义的函数 'run'

@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/29_reads_violation.jian:2:6: 错误 [E_READS_VIOLATION]: 函数 'f' 接受 `StateView<Book>` 却未在签名声明 `reads [Book]`
+  修复建议：请在函数返回类型后、`uses [...]` 前补充 `reads [Book]`

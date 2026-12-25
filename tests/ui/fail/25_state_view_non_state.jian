@@ -1,0 +1,4 @@
+struct Plain { pub x: I64 }
+fn f(v: StateView<Plain>) -> I64 reads [Plain] uses [] {
+    return 0;
+}

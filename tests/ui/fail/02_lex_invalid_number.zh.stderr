@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/02_lex_invalid_number.jian:2:18: 错误 [E_LEX_INVALID_NUMBER]: 非法数字格式 '10_bad'
+  修复建议：数字分隔仅允许单下划线且后缀必须以 `_` 开头（如 `42_u32`、`3500.50_px`）

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/33_sm_in_container.jian:7:6: 错误 [E_SM_IN_CONTAINER_FORBIDDEN]: 禁止将线性类型 'M'（含 `state machine`）放入 `Array`/`Slice`/`RingBuf` 容器

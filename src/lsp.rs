@@ -8,8 +8,12 @@
 use crate::ast::{EffectDecl, FnDecl, Item, Program, StateMachineDecl};
 use crate::diag::{Diagnostic, Severity, Span};
 use crate::i18n::{Locale, MessageCatalog};
+use crate::pkg::{self, ResolveOptions};
+use crate::project_check::{self, ProjectCheckOutput};
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 
 /// 启动标准 stdio LSP 主循环，返回建议进程退出码（0 正常，1 异常退出）。
 pub fn run_stdio(catalog: &MessageCatalog, locale: Locale) -> io::Result<i32> {
@@ -177,14 +181,86 @@ impl<'a> LspServer<'a> {
         Ok(0)
     }
 
+    /// 若文档位于含 `Jian.toml` 的工程内，结合内存缓冲覆盖磁盘源码执行离线工程级语义检查（禁止 LSP 敲键同步联网拉取 Git）。
+    fn check_uri_in_project(&self, uri: &str) -> Option<(PathBuf, ProjectCheckOutput)> {
+        let fs_path = uri_to_fs_path(uri)?;
+        let manifest = pkg::find_nearest_manifest(&fs_path)?;
+        let opts = ResolveOptions {
+            offline: true,
+            ..ResolveOptions::default()
+        };
+        let mut graph = pkg::resolve_package_graph(&manifest, &opts).ok()?;
+        // 将当前打开但尚未存盘的缓冲区覆盖到包图对应模块
+        for (doc_uri, doc_src) in &self.docs {
+            if let Some(doc_path) = uri_to_fs_path(doc_uri) {
+                let norm_doc = norm_path_cmp(&doc_path);
+                for p in &mut graph.packages {
+                    for m in &mut p.modules {
+                        if norm_path_cmp(&m.abs_path) == norm_doc {
+                            m.source = doc_src.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let out = project_check::check_project_graph(graph, &opts);
+        Some((fs_path, out))
+    }
+
     fn publish_diagnostics<W: Write>(&self, writer: &mut W, uri: &str) -> io::Result<()> {
         let Some(src) = self.docs.get(uri) else {
             return Ok(());
         };
+        if let Some((fs_path, proj_out)) = self.check_uri_in_project(uri) {
+            let norm_cur = norm_path_cmp(&fs_path);
+            let emit_for = |writer: &mut W, target_uri: &str, target_src: &str, target_norm: &str| -> io::Result<()> {
+                let mut items = String::from("[");
+                let mut first = true;
+                for diag in &proj_out.diagnostics {
+                    if norm_path_cmp(Path::new(&diag.file)) != target_norm {
+                        continue;
+                    }
+                    if !first {
+                        items.push(',');
+                    }
+                    first = false;
+                    items.push_str(&format_lsp_diagnostic(diag, target_src, self.catalog));
+                }
+                items.push(']');
+                let notif = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":{}}}}}",
+                    json_quote(target_uri),
+                    items
+                );
+                write_lsp_message(writer, &notif)
+            };
+
+            emit_for(writer, uri, src, &norm_cur)?;
+            // 同步刷新同一工程下其他已打开文档的跨文件诊断
+            let proj_paths: std::collections::HashSet<String> = proj_out
+                .modules
+                .iter()
+                .map(|m| norm_path_cmp(&m.abs_path))
+                .collect();
+            let mut other_uris: Vec<&String> = self.docs.keys().filter(|u| u.as_str() != uri).collect();
+            other_uris.sort();
+            for other_uri in other_uris {
+                if let (Some(other_src), Some(other_fs)) =
+                    (self.docs.get(other_uri), uri_to_fs_path(other_uri))
+                {
+                    let other_norm = norm_path_cmp(&other_fs);
+                    if proj_paths.contains(&other_norm) {
+                        emit_for(writer, other_uri, other_src, &other_norm)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         let display_file = uri_to_display_name(uri);
-        let check = crate::check_source(&display_file, src);
+        let diags = crate::check_source(&display_file, src).diagnostics;
         let mut items = String::from("[");
-        for (idx, diag) in check.diagnostics.iter().enumerate() {
+        for (idx, diag) in diags.iter().enumerate() {
             if idx > 0 {
                 items.push(',');
             }
@@ -319,6 +395,31 @@ impl<'a> LspServer<'a> {
                         children
                     ));
                 }
+                Item::StateBlock(sb) => {
+                    let range = span_to_lsp_range(sb.span, src);
+                    let mut children = String::from("[");
+                    for (fi, f) in sb.fields.iter().enumerate() {
+                        if fi > 0 {
+                            children.push(',');
+                        }
+                        let frange = span_to_lsp_range(f.span, src);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":{},\"kind\":8,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&f.name),
+                            json_quote(&f.ty.to_string()),
+                            frange,
+                            frange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"state\",\"kind\":23,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&sb.name),
+                        range,
+                        range,
+                        children
+                    ));
+                }
                 Item::Enum(e) => {
                     let range = span_to_lsp_range(e.span, src);
                     let mut children = String::from("[");
@@ -389,11 +490,49 @@ impl<'a> LspServer<'a> {
         let (word, qualifier) = word_at_position(src, line, character)?;
         let display = uri_to_display_name(&uri);
         let prog = crate::parse_source_lossy(&display, src);
-        let target_span = lookup_program_definition(&prog, qualifier.as_deref(), &word)?;
-        let range = span_to_lsp_range(target_span, src);
+        if let Some(target_span) = lookup_program_definition(&prog, qualifier.as_deref(), &word) {
+            let range = span_to_lsp_range(target_span, src);
+            return Some(format!(
+                "{{\"uri\":{},\"range\":{}}}",
+                json_quote(&uri),
+                range
+            ));
+        }
+        // 跨文件工程跳转定义（支持 `import pkg::a::Sym;` 及 `alias::Sym`）
+        let (fs_path, proj_out) = self.check_uri_in_project(&uri)?;
+        let norm_cur = norm_path_cmp(&fs_path);
+        let cur_mod = proj_out
+            .modules
+            .iter()
+            .find(|m| norm_path_cmp(&m.abs_path) == norm_cur)?;
+        let target_key = if let Some(q) = qualifier.as_deref() {
+            if let Some(im) = cur_mod.scope.imported_mods.get(q) {
+                im.items
+                    .get(&word)
+                    .filter(|s| cur_mod.scope.can_access(s.pkg_id, s.mod_id, s.vis))
+                    .map(|s| s.canonical_key.clone())
+            } else {
+                None
+            }
+        } else {
+            cur_mod
+                .scope
+                .imported_syms
+                .get(&word)
+                .map(|s| s.canonical_key.clone())
+        }?;
+        let (target_path, target_span) = proj_out.symbol_defs.get(&target_key)?;
+        let target_uri = path_to_file_uri(target_path);
+        let target_src = self
+            .docs
+            .get(&target_uri)
+            .cloned()
+            .or_else(|| fs::read_to_string(target_path).ok())
+            .unwrap_or_default();
+        let range = span_to_lsp_range(*target_span, &target_src);
         Some(format!(
             "{{\"uri\":{},\"range\":{}}}",
-            json_quote(&uri),
+            json_quote(&target_uri),
             range
         ))
     }
@@ -408,15 +547,64 @@ impl<'a> LspServer<'a> {
         let display = uri_to_display_name(&uri);
         let prog = crate::parse_source_lossy(&display, src);
 
-        // 检测光标前是否紧跟 `<Effect>.` 或 `<Type>::`（含泛型实参如 `FixedStr<8>::`）成员补全。
+        // 检测光标前是否紧跟 `<Effect>.` 或 `<Type>::` / `<alias>::` 成员补全。
         if let Some((prefix_owner, is_colon_colon)) =
             qualifier_prefix_before_cursor(src, line, character)
         {
+            if is_colon_colon {
+                if let Some((fs_path, proj_out)) = self.check_uri_in_project(&uri) {
+                    let norm_cur = norm_path_cmp(&fs_path);
+                    if let Some(cur_mod) = proj_out
+                        .modules
+                        .iter()
+                        .find(|m| norm_path_cmp(&m.abs_path) == norm_cur)
+                    {
+                        if let Some(im) = cur_mod.scope.imported_mods.get(&prefix_owner) {
+                            let mut visible: Vec<(&String, &crate::checker_scope::ImportedSym)> = im
+                                .items
+                                .iter()
+                                .filter(|(_, s)| {
+                                    cur_mod.scope.can_access(s.pkg_id, s.mod_id, s.vis)
+                                })
+                                .collect();
+                            visible.sort_by(|a, b| a.0.cmp(b.0));
+                            let mut out = String::from("[");
+                            for (idx, (name, sym)) in visible.iter().enumerate() {
+                                if idx > 0 {
+                                    out.push(',');
+                                }
+                                let detail = format!("{}::{name}", im.display_path);
+                                let kind = match sym.kind {
+                                    crate::checker_scope::SymKind::Fn => 3,
+                                    crate::checker_scope::SymKind::Effect => 8,
+                                    crate::checker_scope::SymKind::Enum => 13,
+                                    crate::checker_scope::SymKind::Unit => 25,
+                                    _ => 22,
+                                };
+                                out.push_str(&format!(
+                                    "{{\"label\":{},\"kind\":{},\"detail\":{}}}",
+                                    json_quote(name),
+                                    kind,
+                                    json_quote(&detail)
+                                ));
+                            }
+                            out.push(']');
+                            return out;
+                        }
+                    }
+                }
+            }
             return build_member_completions(&prefix_owner, is_colon_colon, &prog, self.locale);
         }
 
         let mut items: Vec<(&str, u8, String)> = Vec::new();
         let keywords: &[(&str, &str, &str)] = &[
+            ("pub", "公开导出可见性修饰符", "Public visibility modifier"),
+            ("import", "显式导入模块或符号", "Explicitly import a module or symbol"),
+            ("as", "导入重命名别名", "Import alias keyword"),
+            ("module", "冷/热模块头声明词", "Cold/hot module header keyword"),
+            ("hotfix", "声明热更策略模块（禁持冷态、禁高危效应）", "Declare a hotfix policy module"),
+            ("reads", "声明函数所需只读冷状态视图权限列表", "Declare read-only cold state view permissions"),
             ("fn", "声明函数（须显式带 uses [...]）", "Declare a function (requires explicit uses [...])"),
             ("struct", "声明纯值结构体", "Declare a value struct"),
             ("enum", "声明代数枚举类型", "Declare an algebraic enum"),
@@ -470,6 +658,7 @@ impl<'a> LspServer<'a> {
             ("Slice<T>", "非逃逸只读切片视图", "Non-escaping read-only slice view"),
             ("FixedStr<N>", "零堆分配定长 UTF-8 栈字符串", "Zero-alloc fixed UTF-8 stack string"),
             ("RingBuf<T, N>", "零堆分配定长环形缓冲", "Zero-alloc fixed ring buffer"),
+            ("StateView<S>", "非逃逸只读冷状态视图", "Non-escaping read-only cold state view"),
             ("Console", "内置终端打印能力", "Built-in console output effect"),
         ];
         for (ty, zh_doc, en_doc) in types {
@@ -478,20 +667,84 @@ impl<'a> LspServer<'a> {
         }
 
         let mut dynamic_items: Vec<(String, u8, String)> = Vec::new();
+        let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
         for item in &prog.items {
-                match item {
-                    Item::Fn(f) => dynamic_items.push((f.name.clone(), 3, format_fn_signature(f))),
-                    Item::Effect(e) => dynamic_items.push((e.name.clone(), 8, "effect".to_string())),
-                    Item::StateMachine(sm) => {
-                        dynamic_items.push((sm.name.clone(), 7, "state machine".to_string()))
+            match item {
+                Item::Fn(f) => {
+                    if seen_labels.insert(f.name.clone()) {
+                        dynamic_items.push((f.name.clone(), 3, format_fn_signature(f)));
                     }
-                    Item::Struct(s) => dynamic_items.push((s.name.clone(), 22, "struct".to_string())),
-                    Item::Enum(e) => dynamic_items.push((e.name.clone(), 13, "enum".to_string())),
-                    Item::Unit(u) => {
-                        dynamic_items.push((u.name.clone(), 25, format!("Fixed<scale = {}>", u.scale)))
+                }
+                Item::Effect(e) => {
+                    if seen_labels.insert(e.name.clone()) {
+                        dynamic_items.push((e.name.clone(), 8, "effect".to_string()));
+                    }
+                }
+                Item::StateMachine(sm) => {
+                    if seen_labels.insert(sm.name.clone()) {
+                        dynamic_items.push((sm.name.clone(), 7, "state machine".to_string()));
+                    }
+                }
+                Item::Struct(s) => {
+                    if seen_labels.insert(s.name.clone()) {
+                        dynamic_items.push((s.name.clone(), 22, "struct".to_string()));
+                    }
+                }
+                Item::StateBlock(sb) => {
+                    if seen_labels.insert(sb.name.clone()) {
+                        dynamic_items.push((sb.name.clone(), 22, "state".to_string()));
+                    }
+                }
+                Item::Enum(e) => {
+                    if seen_labels.insert(e.name.clone()) {
+                        dynamic_items.push((e.name.clone(), 13, "enum".to_string()));
+                    }
+                }
+                Item::Unit(u) => {
+                    if seen_labels.insert(u.name.clone()) {
+                        dynamic_items.push((
+                            u.name.clone(),
+                            25,
+                            format!("Fixed<scale = {}>", u.scale),
+                        ));
                     }
                 }
             }
+        }
+        // 工程模式下将当前模块已导入的模块别名与可见符号一并纳入顶层补全
+        if let Some((fs_path, proj_out)) = self.check_uri_in_project(&uri) {
+            let norm_cur = norm_path_cmp(&fs_path);
+            if let Some(cur_mod) = proj_out
+                .modules
+                .iter()
+                .find(|m| norm_path_cmp(&m.abs_path) == norm_cur)
+            {
+                let mut mod_aliases: Vec<(&String, &crate::checker_scope::ImportedMod)> =
+                    cur_mod.scope.imported_mods.iter().collect();
+                mod_aliases.sort_by(|a, b| a.0.cmp(b.0));
+                for (alias, im) in mod_aliases {
+                    if seen_labels.insert(alias.clone()) {
+                        dynamic_items.push((alias.clone(), 9, im.display_path.clone()));
+                    }
+                }
+                let mut sym_names: Vec<(&String, &crate::checker_scope::ImportedSym)> =
+                    cur_mod.scope.imported_syms.iter().collect();
+                sym_names.sort_by(|a, b| a.0.cmp(b.0));
+                for (sname, sym) in sym_names {
+                    if seen_labels.insert(sname.clone()) {
+                        let kind = match sym.kind {
+                            crate::checker_scope::SymKind::Fn => 3,
+                            crate::checker_scope::SymKind::Effect => 8,
+                            crate::checker_scope::SymKind::Enum => 13,
+                            crate::checker_scope::SymKind::Unit => 25,
+                            crate::checker_scope::SymKind::StateMachine => 7,
+                            _ => 22,
+                        };
+                        dynamic_items.push((sname.clone(), kind, sym.canonical_key.clone()));
+                    }
+                }
+            }
+        }
 
         let mut out = String::from("[");
         let mut first = true;
@@ -538,6 +791,18 @@ fn build_member_completions(
                     for v in &en.variants {
                         entries.push((v.name.clone(), format!("{}::{}", en.name, v.name)));
                     }
+                }
+                Item::StateMachine(sm) if sm.name == owner => {
+                    for st in &sm.states {
+                        if st.is_initial {
+                            entries.push((
+                                st.name.clone(),
+                                format!("initial state {}::{}", sm.name, st.name),
+                            ));
+                        }
+                    }
+                    entries.push(("Event".to_string(), format!("{}::Event", sm.name)));
+                    entries.push(("Error".to_string(), format!("{}::Error", sm.name)));
                 }
                 Item::Unit(u) if u.name == owner => {
                     entries.push((
@@ -645,14 +910,26 @@ fn format_fn_signature(f: &FnDecl) -> String {
         .iter()
         .map(|p| format!("{}: {}", p.name, p.ty))
         .collect();
-    let effs: Vec<&str> = f.effects.iter().map(|(e, _)| e.as_str()).collect();
-    format!(
-        "fn {}({}) -> {} uses [{}]",
-        f.name,
-        params.join(", "),
-        f.ret_ty,
-        effs.join(", ")
-    )
+    let effs: Vec<String> = f.effects.iter().map(|(e, _)| e.join("::")).collect();
+    if f.reads.is_empty() {
+        format!(
+            "fn {}({}) -> {} uses [{}]",
+            f.name,
+            params.join(", "),
+            f.ret_ty,
+            effs.join(", ")
+        )
+    } else {
+        let reads: Vec<String> = f.reads.iter().map(|(r, _)| r.join("::")).collect();
+        format!(
+            "fn {}({}) -> {} reads [{}] uses [{}]",
+            f.name,
+            params.join(", "),
+            f.ret_ty,
+            reads.join(", "),
+            effs.join(", ")
+        )
+    }
 }
 
 fn format_effect_doc(e: &EffectDecl) -> String {
@@ -743,6 +1020,14 @@ fn lookup_program_hover(
                     .map(|f| format!("{}: {}", f.name, f.ty))
                     .collect();
                 return Some(format!("```jian\nstruct {} {{ {} }}\n```", s.name, fields.join(", ")));
+            }
+            Item::StateBlock(sb) if sb.name == word => {
+                let fields: Vec<String> = sb
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.ty))
+                    .collect();
+                return Some(format!("```jian\nstate {} {{ {} }}\n```", sb.name, fields.join(", ")));
             }
             Item::Enum(e) if e.name == word => {
                 let vs: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
@@ -845,6 +1130,7 @@ fn lookup_program_definition(
     for item in &prog.items {
         match item {
             Item::Struct(s) if s.name == word => return Some(s.span),
+            Item::StateBlock(sb) if sb.name == word => return Some(sb.span),
             Item::Enum(e) if e.name == word => return Some(e.span),
             Item::Unit(u) if u.name == word => return Some(u.span),
             Item::Fn(f) if f.name == word => return Some(f.span),
@@ -1099,6 +1385,39 @@ fn extract_doc_position(params: Option<&JsonValue>) -> Option<(String, usize, us
     let line = pos.get_usize("line")?;
     let character = pos.get_usize("character")?;
     Some((uri, line, character))
+}
+
+fn uri_to_fs_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(rest);
+    // Windows URI 形如 `file:///d:/foo/bar.jian`，剥离前导 `/` 后保留驱动器盘符
+    if cfg!(windows) {
+        if let Some(stripped) = decoded.strip_prefix('/') {
+            let bytes = stripped.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return Some(PathBuf::from(stripped));
+            }
+        }
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let norm = pkg::normalize_display_path(path);
+    if norm.starts_with('/') {
+        format!("file://{norm}")
+    } else {
+        format!("file:///{norm}")
+    }
+}
+
+fn norm_path_cmp(path: &Path) -> String {
+    let s = pkg::normalize_display_path(path);
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
 }
 
 fn uri_to_display_name(uri: &str) -> String {

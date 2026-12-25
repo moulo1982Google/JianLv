@@ -1,0 +1,4 @@
+fn f() -> I64 uses [] {
+    let x: I64 = 10_bad;
+    return x;
+}

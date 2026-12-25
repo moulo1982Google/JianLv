@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/11_fixed_overflow.jian:2:12: 错误 [E_FIXED_OVERFLOW]: 定点字面量 '999999999999.0_px' 按单位 'Price' 缩放后超出 i64 范围

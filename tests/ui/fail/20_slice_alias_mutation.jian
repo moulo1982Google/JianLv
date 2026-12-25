@@ -1,0 +1,6 @@
+fn f() -> I64 uses [] {
+    let mut a: Array<I64, 2> = [1, 2];
+    let s: Slice<I64> = a.as_slice();
+    let _ok: Bool = a.set(0_u64, 9);
+    return s[0_u64];
+}

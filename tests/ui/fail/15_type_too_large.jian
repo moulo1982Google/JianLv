@@ -1,0 +1,4 @@
+fn f() -> I64 uses [] {
+    let _a: Array<I64, 40000> = [0; 40000];
+    return 0;
+}

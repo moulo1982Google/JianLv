@@ -1,0 +1,3 @@
+fn f() -> Bps<0..=100> uses [] {
+    return 150;
+}

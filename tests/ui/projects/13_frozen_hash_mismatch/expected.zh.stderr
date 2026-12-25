@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/13_frozen_hash_mismatch/Jian.lock:1:1: 错误 [E_LOCK_HASH_MISMATCH]: 冻结模式 `--frozen` 下包 'app' 的内容哈希、Git 提交或效应摘要与 `Jian.lock` 不一致
+<UI_ROOT>/projects/13_frozen_hash_mismatch/Jian.lock:1:1: 错误 [E_LOCK_OUTDATED]: 冻结模式 `--frozen` 下 `Jian.lock` 缺失或已过期：source changed for app: lock 'path+.' vs actual 'workspace'

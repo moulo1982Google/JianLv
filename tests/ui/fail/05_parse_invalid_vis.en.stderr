@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/05_parse_invalid_vis.jian:1:1: error [E_PARSE_INVALID_VISIBILITY]: visibility modifier `pub` / `pub(pkg)` is not allowed here

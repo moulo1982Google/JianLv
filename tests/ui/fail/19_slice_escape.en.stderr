@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/19_slice_escape.jian:1:1: error [E_SLICE_ESCAPE]: non-escaping view `Slice<T>` cannot escape via return types, fields, containers, invalid nesting, or inner lexical scopes
+  hint: keep `Slice<T>` as a function parameter or local view whose source outlives it

@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/01_lex_bare_float.jian:2:18: error [E_LEX_FLOAT_FORBIDDEN]: bare floating-point literal '3.14' is forbidden
+  hint: Jian forbids binary floats; use an explicit fixed-point suffix (e.g. `3.14_px` or `3.14_qty`)

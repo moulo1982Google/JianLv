@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/18_match_unreachable_warn.jian:5:9: 警告 [W_MATCH_UNREACHABLE_ARM]: 该 `match` 分支已被前置分支完全覆盖，永远不可达

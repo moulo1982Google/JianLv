@@ -7,7 +7,9 @@ ui.expected_found =  (expected: {expected}, found: {found})
 ui.fix_hint = hint: {hint}
 ui.check_ok = OK: {file} passed all Jian static checks.
 ui.compiled = Compiled {file} -> {out}
-ui.usage = Jian (简律) v0.1.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian>\n  jian compile [--lang zh|en] [--locale-file <catalog>] [--format json|text] <file.jian> [-o <out.rs>]\n  jian run [--lang zh|en] [--locale-file <catalog>] <file.jian>\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
+ui.lock_written = Wrote deterministic lockfile: {path}
+ui.vendor_written = Vendored external dependencies into: {path}
+ui.usage = Jian (简律) v0.2.0 — AI-First Compiler\nUsage:\n  jian check [--lang zh|en] [--locale-file <catalog>] [--format json|text] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian compile [--lang zh|en] [--locale-file <catalog>] [--format json|text] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml> [-o <out.rs>]\n  jian run [--lang zh|en] [--locale-file <catalog>] [-p <member>] [--offline] [--frozen] <file.jian|project_dir|Jian.toml>\n  jian lock [--offline] [project_dir|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [project_dir|Jian.toml]\n  jian audit [--offline] [--frozen] [project_dir|Jian.toml]\n  jian vendor [--offline] [--frozen] [project_dir|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <catalog>]
 
 # Lexical diagnostics
 E_LEX_ESCAPE.msg = unsupported escape sequence '\{ch}'
@@ -162,3 +164,82 @@ E_NO_MAIN.msg = cannot run program without `fn main() -> Int uses [...]`
 E_NO_MAIN.hint = define `fn main() -> Int uses [Console] { ... return 0; }`
 E_INVALID_MAIN.msg = `main` must have signature `fn main() -> Int uses [...]`
 E_UNSUPPORTED_MAIN_EFFECT.msg = `jian run` currently only auto-wires built-in `Console` effect for `main` (found `{effect}`)
+
+# Manifest, workspace & package graph diagnostics
+E_MANIFEST_PARSE.msg = manifest or lockfile syntax error: {detail}
+E_MANIFEST_UNKNOWN_KEY.msg = unknown section or field '{key}' in manifest
+E_MANIFEST_FORBIDDEN_HOOK.msg = build or install script hook '{key}' is forbidden in `Jian.toml`
+E_MANIFEST_FORBIDDEN_HOOK.hint = Jian forbids silent build/install scripts; remove '{key}'
+E_MANIFEST_INVALID_PATH.msg = invalid, out-of-bounds, missing, or symlinked path '{path}'
+E_MANIFEST_INVALID_DEP.msg = invalid dependency declaration '{dep}' (specify exactly one of `path` or `git` with matching package name)
+E_MANIFEST_INVALID_VERSION.msg = invalid SemVer or version requirement '{ver}'
+E_MANIFEST_INVALID_GIT_URL.msg = invalid or unsafe Git URL/ref '{url}' (leading `-`, plaintext `http://`, and whitespace are forbidden)
+E_MANIFEST_GIT_UNPINNED.msg = Git dependency '{dep}' must pin an explicit `tag` or `rev`
+E_MANIFEST_GIT_UNPINNED.hint = add `tag = "..."` or `rev = "..."` for reproducible builds
+E_WORKSPACE_AMBIGUOUS_TARGET.msg = workspace target is ambiguous or member not found: {detail}
+E_WORKSPACE_AMBIGUOUS_TARGET.hint = pass `-p <member>` to select a specific app package
+E_PKG_CYCLE.msg = cyclic package dependency detected: {cycle}
+E_PKG_VERSION_CONFLICT.msg = version or content-hash conflict for package '{pkg}': {detail}
+E_PKG_DUPLICATE_MAJOR.msg = duplicate compatible-bucket versions of '{pkg}' ({versions}) forbidden by `deny_duplicate_majors`
+E_PKG_DUPLICATE_STATE_MAJOR.msg = cold state package '{pkg}' cannot coexist across multiple compatible versions ({versions})
+E_PKG_DUPLICATE_STATE_MAJOR.hint = packages containing `state module` must resolve to a single major version; unify dependencies or apply root `[override]`
+E_PKG_UNDECLARED_EFFECT.msg = dependency '{dep}' statically requires unapproved effect '{effect}'
+E_PKG_UNDECLARED_EFFECT.hint = add `allow_effects = ["{effect}"]` on dependency '{dep}' in `Jian.toml`
+E_PKG_OFFLINE_MISSING.msg = dependency '{dep}' is missing from local cache and `vendor/` under `--offline`
+E_LOCK_OUTDATED.msg = `Jian.lock` is missing or outdated under `--frozen`: {detail}
+E_LOCK_OUTDATED.hint = run `jian lock` to regenerate and verify `Jian.lock`
+E_LOCK_HASH_MISMATCH.msg = content hash, Git commit, or required effects mismatch for '{pkg}' against `Jian.lock` under `--frozen`
+
+# Module firewall, paths & visibility diagnostics
+E_MOD_FORBIDDEN_MOD_FILE.msg = `mod.jian` file is forbidden ('{path}')
+E_MOD_FORBIDDEN_MOD_FILE.hint = Jian maps file paths directly to module names; name files `<module>.jian` instead
+E_MOD_INVALID_NAME.msg = invalid package or module path segment '{name}' (must match `[a-z][a-z0-9_]*` and not be reserved or `src/lib`/`src/main` dir)
+E_MOD_PATH_CONFLICT.msg = module path or sibling symbol collision: '{path}'
+E_MOD_HEADER_POSITION.msg = module header `state module;` / `hotfix module;` must appear at most once as the first item
+E_MOD_CYCLE.msg = cyclic module import detected: {cycle}
+E_PARSE_INVALID_VISIBILITY.msg = visibility modifier `pub` / `pub(pkg)` is not allowed here
+E_IMPORT_WILDCARD_FORBIDDEN.msg = wildcard import `import ...::*` is forbidden
+E_IMPORT_WILDCARD_FORBIDDEN.hint = import explicit symbols or a module alias instead
+E_IMPORT_UNDECLARED_DEP.msg = cannot import package '{pkg}' not listed in `Jian.toml` `[dependencies]` (phantom dependency)
+E_IMPORT_UNKNOWN_MODULE.msg = unknown module path '{path}'
+E_IMPORT_UNKNOWN_SYMBOL.msg = module '{module}' has no symbol '{symbol}'
+E_IMPORT_NAME_CONFLICT.msg = imported name '{name}' conflicts with a local declaration, another import, or a built-in reserved name
+E_VISIBILITY_ITEM.msg = symbol '{symbol}' is not accessible from the current module
+E_VISIBILITY_FIELD.msg = field '{field}' of '{owner}' is not accessible from the current module
+E_VISIBILITY_LEAK.msg = public item '{owner}' leaks less-visible symbol '{leaked}' in its signature
+
+# Cold/hot isolation & StateView diagnostics
+E_PKG_LAYER_MISMATCH.msg = module header `{header}` conflicts with package `layer = "{layer}"` in `Jian.toml`
+E_STATE_DEPENDS_ON_HOTFIX.msg = cold state layer '{state_owner}' cannot depend directly or transitively on hotfix layer '{hotfix_target}'
+E_HOTFIX_STATEFUL.decl.msg = hotfix module cannot declare cold state block or state machine '{name}'
+E_HOTFIX_STATEFUL.construct.msg = hotfix module cannot construct cold state block or state machine '{name}'
+E_HOTFIX_STATEFUL.direct_value.msg = hotfix module cannot accept, hold, or return cold state or state machine value '{ty}' (use `StateView<S>`)
+E_HOTFIX_STATEFUL.sm_step.msg = hotfix module cannot invoke `.step()` on state machine '{ty}' (return a pure Event value instead)
+E_HOTFIX_FORBIDDEN_EFFECT.msg = hotfix module cannot declare or directly/transitively use privileged host effect '{effect}'
+E_STATE_NON_COLD_FIELD.msg = field '{field}' of cold state block '{state}' contains non-cold heap or view type '{ty}'
+E_STATE_VIEW_NON_STATE.msg = `StateView` and `reads [...]` require a `state <Name>` type, found '{ty}'
+E_STATE_VIEW_ESCAPE.msg = non-escaping `StateView<{state}>` cannot escape via return types, fields, containers, `Option`/`Result`, or inner scopes
+E_STATE_VIEW_ESCAPE.hint = keep `StateView<S>` as a function parameter or local read-only binding within the source state's scope
+E_STATE_VIEW_IMMUTABLE.msg = cannot mutate, modify, or move out of '{name}' through read-only `StateView`
+E_STATE_VIEW_ALIAS_MUTATION.msg = cannot mutate source cold state '{name}' while active `StateView` '{view}' borrows it
+E_READS_VIOLATION.direct.msg = function '{context}' accepts `StateView<{state}>` without declaring `reads [{state}]`
+E_READS_VIOLATION.transitive.msg = function '{context}' calls '{callee}' requiring `reads [{state}]` without declaring it
+E_READS_VIOLATION.hint = add `reads [{state}]` between the return type and `uses [...]`
+E_DUP_READS_STATE.msg = duplicate cold state '{state}' in `reads [...]` of '{fn_name}'
+
+# First-class state machine & Move diagnostics
+E_SM_RESERVED_NAME.msg = state or event name '{name}' is reserved in state machine '{sm}'
+E_SM_NON_INITIAL_CONSTRUCT.msg = cannot directly construct non-initial state '{state}' of state machine '{sm}'
+E_SM_NOT_CLONEABLE.msg = linear type '{ty}' (containing `state machine`) does not support `.clone()`
+E_SM_IN_CONTAINER_FORBIDDEN.msg = linear type '{ty}' (containing `state machine`) cannot be stored in `Array`/`Slice`/`RingBuf`
+E_USE_AFTER_MOVE.msg = use of moved variable '{name}' (moved at line {moved_line})
+E_USE_AFTER_MOVE.hint = call `.clone()` before moving if the type is cloneable, or reassign a `let mut` binding as a whole
+E_USE_AFTER_MOVE_IN_LOOP.msg = outer variable '{name}' is moved inside a loop without unconditional reassignment before back-edge or `continue`
+E_PARTIAL_MOVE_FORBIDDEN.msg = cannot partially move Move-typed field '{ty}' out of '{path}'
+E_PARTIAL_MOVE_FORBIDDEN.hint = destructure the whole value with `match`, or call `.clone()` on cloneable fields
+E_MOVE_OUT_OF_CONTAINER.msg = cannot move or implicitly clone Move-typed element '{ty}' out of a container
+E_MOVE_IN_ARRAY_REPEAT.msg = array repeat `[expr; N]` (N >= 2) cannot use Move-typed expression '{ty}'
+E_MOVE_WHILE_BORROWED.msg = cannot move '{name}' while actively borrowed by `Slice`/`StateView`/`for`/method receiver/read-only `match`
+E_MOVE_IN_GUARD.msg = state machine `when` guard cannot consume Move-typed field '{name}'
+E_MOVE_IN_CONTRACT.msg = pure contract `requires` / `ensures` cannot consume Move-typed variable or parameter '{name}'
+E_ENSURES_MOVED_PARAM.msg = postcondition `ensures` references parameter '{name}' which was moved in the function body

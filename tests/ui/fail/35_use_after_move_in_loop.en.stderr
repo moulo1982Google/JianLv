@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/35_use_after_move_in_loop.jian:5:5: error [E_USE_AFTER_MOVE_IN_LOOP]: outer variable 'b' is moved inside a loop without unconditional reassignment before back-edge or `continue`

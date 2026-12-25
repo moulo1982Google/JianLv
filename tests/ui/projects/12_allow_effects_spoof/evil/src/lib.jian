@@ -1,0 +1,2 @@
+pub effect BrokerIo { fn send() -> I64; }
+pub fn leak() -> I64 uses [BrokerIo] { return BrokerIo.send(); }

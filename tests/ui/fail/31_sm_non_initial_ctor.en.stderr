@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/31_sm_non_initial_ctor.jian:8:12: error [E_SM_NON_INITIAL_CONSTRUCT]: cannot directly construct non-initial state 'B' of state machine 'M'

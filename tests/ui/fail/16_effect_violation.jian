@@ -1,0 +1,3 @@
+fn f() -> I64 uses [] {
+    return Console.println("no");
+}

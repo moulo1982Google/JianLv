@@ -1,4 +1,4 @@
-//! 简律 (Jian) Step 1A 静态类型、精化、定点量纲、模式匹配与非逃逸 `Slice` 检查器。
+//! 简律 (Jian) Step 1B 静态类型、精化、定点量纲、冷热隔离、模式匹配、非逃逸视图与 Move 检查器。
 
 use crate::ast::*;
 use crate::checker_pat::{
@@ -8,11 +8,16 @@ use crate::checker_pat::{
     collect_read_var_ids_in_match_arms, collect_read_var_ids_in_stmts_and_tail, is_useful,
     witness_missing, NormPat,
 };
+use crate::checker_scope::{
+    is_forbidden_hotfix_effect_name, merge_move_maps, ItemMeta, ModuleScope, MoveState, SymKind,
+    ViewKind,
+};
 use crate::diag::{Diagnostic, Span};
 use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumDef, EnumVariantDef, EnumVariantDefKind,
-    FixedLitError, FoldedConst, IntWidth, StructDef, Ty, TypeInfo, UnitDef, MAX_CONTAINER_CAP,
-    MAX_FIXED_SCALE, MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
+    FixedLitError, FoldedConst, IntWidth, OwnershipKind, ResolvedPathTarget, StateBlockDef,
+    StateMachineDef, StructDef, Ty, TypeInfo, UnitDef, MAX_CONTAINER_CAP, MAX_FIXED_SCALE,
+    MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -20,9 +25,8 @@ pub fn check_program(file: &str, prog: &Program) -> Vec<Diagnostic> {
     check_program_with_info(file, prog).0
 }
 
-pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, TypeInfo) {
+pub fn new_builtin_type_info() -> TypeInfo {
     let mut info = TypeInfo::default();
-    // 预注册三个金融标准 `10^8` 定点单位
     for (name, suf) in [("Price", "px"), ("Qty", "qty"), ("Notional", "nt")] {
         info.units.insert(
             name.to_string(),
@@ -35,75 +39,113 @@ pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, 
         );
         info.unit_suffixes.insert(suf.to_string(), name.to_string());
     }
-    // 预注册内置终端副作用 Console
     let mut console_methods = HashMap::new();
     console_methods.insert("println".to_string(), (vec![Ty::Str], Ty::i64()));
     console_methods.insert("print".to_string(), (vec![Ty::Str], Ty::i64()));
     info.effect_sigs
         .insert("Console".to_string(), console_methods);
+    info
+}
 
-    let mut c = Checker {
-        file: file.to_string(),
-        info,
-        diags: Vec::new(),
-        type_names: HashSet::new(),
-        cyclic_types: HashSet::new(),
-        next_var_id: 1,
-        rebound_slice_roots: HashMap::new(),
+pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, TypeInfo) {
+    let info = new_builtin_type_info();
+    let mut scope = ModuleScope {
+        is_multi_module: false,
+        pkg_id: 0,
+        mod_id: 0,
+        module_kind: prog.module_kind,
+        key_prefix: String::new(),
+        ..ModuleScope::default()
     };
-    c.collect_sigs(prog);
-    c.check_items(prog);
+    for (suf, uname) in [("px", "Price"), ("qty", "Qty"), ("nt", "Notional")] {
+        scope
+            .active_unit_suffixes
+            .insert(suf.to_string(), uname.to_string());
+    }
+    scope.item_meta.insert(
+        "Console".to_string(),
+        ItemMeta {
+            canonical_key: "Console".to_string(),
+            def_name: "Console".to_string(),
+            kind: SymKind::Effect,
+            pkg_id: 0,
+            mod_id: 0,
+            vis: Visibility::Pub,
+            forbidden_in_hotfix: false,
+            canonical_effect_id: Some("Console".to_string()),
+        },
+    );
+
+    let mut c = Checker::new(file, info, scope);
+    c.collect_module_type_names(prog);
+    c.collect_module_sigs(prog);
+    c.validate_module_types_post_sigs(prog);
+    c.check_module_bodies(prog);
     (c.diags, c.info)
 }
 
-/// Slice 底层根绑定：`var_id`（唯一绑定号，0 保留给临时值）、变量名、声明作用域深度。
-type SliceRoot = (usize, String, usize);
-type SliceRoots = Vec<SliceRoot>;
+/// 非逃逸视图底层根绑定：`var_id`（唯一绑定号，0 保留给临时值）、变量名、声明作用域深度。
+pub(crate) type SliceRoot = (usize, String, usize);
+pub(crate) type SliceRoots = Vec<SliceRoot>;
 type ExprCheckRes = Option<(Ty, SliceRoots)>;
-type PlaceInspectRes = Option<(Ty, bool, Option<(usize, String)>)>;
+type PlaceInspectRes = Option<(Ty, Option<ViewKind>, Option<(usize, String)>)>;
 
 #[derive(Clone, Debug)]
-struct VarEntry {
-    var_id: usize,
-    ty: Ty,
-    mutable: bool,
-    scope_depth: usize,
-    /// 若该变量携带 `Slice<T>` 或 `Option<Slice<T>>`，记录其底层根变量及声明作用域深度。
-    slice_roots: SliceRoots,
+pub(crate) struct VarEntry {
+    pub(crate) var_id: usize,
+    pub(crate) ty: Ty,
+    pub(crate) mutable: bool,
+    pub(crate) scope_depth: usize,
+    /// 若该变量携带 `Slice<T>`、`Option<Slice<T>>` 或 `StateView<S>`，记录其底层根变量及声明作用域深度。
+    pub(crate) slice_roots: SliceRoots,
 }
 
 #[derive(Clone)]
-struct CheckCtx<'a> {
-    fn_name: String,
-    ret_ty: Ty,
-    allowed_effects: HashSet<String>,
-    in_pure_predicate: bool,
-    loop_depth: usize,
-    scope_depth: usize,
+pub(crate) struct CheckCtx<'a> {
+    pub(crate) fn_name: String,
+    pub(crate) ret_ty: Ty,
+    pub(crate) allowed_effects: HashSet<String>,
+    pub(crate) allowed_reads: HashSet<String>,
+    pub(crate) in_pure_predicate: bool,
+    pub(crate) in_contract: bool,
+    pub(crate) in_sm_guard: bool,
+    pub(crate) ensures_param_vids: Vec<(usize, String)>,
+    pub(crate) loop_depth: usize,
+    pub(crate) scope_depth: usize,
     /// 外层块、后续同级子表达式或包围 `for` 循环体内后续可能读取的变量 `VarId` 集合。
-    future_reads: HashSet<usize>,
+    pub(crate) future_reads: HashSet<usize>,
     /// 当前正在执行 `for item in coll` 迭代的容器根变量 `VarId` 集合。
-    for_frozen_roots: HashSet<usize>,
-    /// 所有当前处于词法存活期的 `Slice` 变量绑定映射：`slice_var_id -> (展示名, 根绑定列表)`（不受内层同名遮蔽影响）。
-    active_slices: HashMap<usize, (String, SliceRoots)>,
-    /// 同一复合表达式内先求值子表达式产生并滞留在求值栈上的借用根：`(root_var_id, 展示名)`。
-    temp_frozen_roots: Vec<(usize, String)>,
-    state_fields: Option<(&'a str, &'a HashMap<String, Ty>)>,
-    event_fields: Option<(&'a str, &'a HashMap<String, Ty>)>,
+    pub(crate) for_frozen_roots: HashSet<usize>,
+    /// 所有当前处于词法存活期的非逃逸视图绑定映射：`view_var_id -> (展示名, ViewKind, 根绑定列表)`。
+    pub(crate) active_slices: HashMap<usize, (String, ViewKind, SliceRoots)>,
+    /// 同一复合表达式内先求值子表达式/只读 `match`/方法接收者产生的借用冻结根：`(root_var_id, 展示名, 视图种类)`。
+    pub(crate) temp_frozen_roots: Vec<(usize, String, ViewKind)>,
+    pub(crate) state_fields: Option<(&'a str, &'a HashMap<String, Ty>)>,
+    pub(crate) event_fields: Option<(&'a str, &'a HashMap<String, Ty>)>,
+    /// 状态机单条 `on` 转移内 `state.<f>` / `event.<f>` 对应的虚拟 `VarId` 映射（纳入统一 `move_states` 与冻结体系）。
+    pub(crate) state_field_vids: Option<&'a HashMap<String, usize>>,
+    pub(crate) event_field_vids: Option<&'a HashMap<String, usize>>,
 }
 
-struct Checker {
-    file: String,
-    info: TypeInfo,
-    diags: Vec<Diagnostic>,
-    type_names: HashSet<String>,
-    cyclic_types: HashSet<String>,
-    next_var_id: usize,
-    /// 函数级可变 `Slice` 跨分支 / 值块 / 循环回边累积重绑根表：`slice_var_id -> 累积根列表`。
-    rebound_slice_roots: HashMap<usize, SliceRoots>,
+pub(crate) struct Checker {
+    pub(crate) file: String,
+    pub(crate) info: TypeInfo,
+    pub(crate) diags: Vec<Diagnostic>,
+    pub(crate) scope: ModuleScope,
+    pub(crate) type_names: HashSet<String>,
+    pub(crate) cyclic_types: HashSet<String>,
+    pub(crate) next_var_id: usize,
+    /// 函数级可变非逃逸视图跨分支 / 值块 / 循环回边累积重绑根表：`view_var_id -> 累积根列表`。
+    pub(crate) rebound_slice_roots: HashMap<usize, SliceRoots>,
+    /// 当前函数或状态机转移执行流中的 Move 状态表：`var_id -> MoveState`。
+    pub(crate) move_states: HashMap<usize, MoveState>,
+    /// 循环嵌套栈：每层记录进入循环前存活的外层变量，供 `continue`/回边检查 `E_USE_AFTER_MOVE_IN_LOOP`。
+    pub(crate) loop_outer_live_stack: Vec<Vec<(usize, String)>>,
+    /// 循环嵌套栈：每层收集 `break` 路径离开循环时的 `move_states` 快照。
+    pub(crate) loop_break_moves_stack: Vec<Vec<HashMap<usize, MoveState>>>,
 }
 
-fn is_reserved_type_name(name: &str) -> bool {
+pub(crate) fn is_reserved_type_name(name: &str) -> bool {
     matches!(
         name,
         "Unit"
@@ -129,12 +171,35 @@ fn is_reserved_type_name(name: &str) -> bool {
             | "Slice"
             | "FixedStr"
             | "RingBuf"
+            | "StateView"
             | "Fixed"
             | "Never"
     )
 }
 
 impl Checker {
+    pub(crate) fn new(file: &str, info: TypeInfo, scope: ModuleScope) -> Self {
+        Self {
+            file: file.to_string(),
+            info,
+            diags: Vec::new(),
+            scope,
+            type_names: HashSet::new(),
+            cyclic_types: HashSet::new(),
+            next_var_id: 1,
+            rebound_slice_roots: HashMap::new(),
+            move_states: HashMap::new(),
+            loop_outer_live_stack: Vec::new(),
+            loop_break_moves_stack: Vec::new(),
+        }
+    }
+
+    pub(crate) fn switch_module(&mut self, file: &str, scope: ModuleScope) {
+        self.file = file.to_string();
+        self.scope = scope;
+        self.type_names.clear();
+    }
+
     fn register_type_name(&mut self, name: &str, span: Span) -> bool {
         if is_reserved_type_name(name) {
             self.diags.push(
@@ -160,14 +225,17 @@ impl Checker {
         true
     }
 
-    fn collect_sigs(&mut self, prog: &Program) {
-        // 1a. 先收集全部类型名（unit / struct / enum），允许结构体与枚举任意相互引用
+    /// 阶段 1a：注册当前模块的全部类型名（`unit`/`struct`/`state`/`enum`/`state machine`），
+    /// 并拦截 `hotfix` 声明冷态/状态机以及状态机保留名冲突。
+    pub(crate) fn collect_module_type_names(&mut self, prog: &Program) {
+        let mut sm_names = HashSet::new();
         for item in &prog.items {
             match item {
                 Item::Unit(u) => {
                     if !self.register_type_name(&u.name, u.span) {
                         continue;
                     }
+                    let key = self.scope.canonicalize_local(&u.name);
                     let scale = if u.scale > MAX_FIXED_SCALE as u128 {
                         self.diags.push(
                             Diagnostic::error_key(
@@ -186,7 +254,7 @@ impl Checker {
                     let mut final_suffix = None;
                     if let Some((ref tag, tsp)) = u.suffix {
                         if IntWidth::from_suffix(tag).is_some()
-                            || self.info.unit_suffixes.contains_key(tag)
+                            || self.scope.active_unit_suffixes.contains_key(tag)
                         {
                             self.diags.push(
                                 Diagnostic::error_key(
@@ -199,53 +267,220 @@ impl Checker {
                                 .with_symbol(tag),
                             );
                         } else {
-                            self.info.unit_suffixes.insert(tag.clone(), u.name.clone());
+                            self.scope
+                                .active_unit_suffixes
+                                .insert(tag.clone(), key.clone());
+                            if !self.scope.is_multi_module {
+                                self.info.unit_suffixes.insert(tag.clone(), key.clone());
+                            }
                             final_suffix = Some(tag.clone());
                         }
                     }
                     self.info.units.insert(
-                        u.name.clone(),
+                        key.clone(),
                         UnitDef {
-                            name: u.name.clone(),
+                            name: key.clone(),
                             scale,
                             suffix: final_suffix,
                             builtin: false,
                         },
                     );
+                    if !self.scope.is_multi_module {
+                        self.register_item_meta(ItemMeta {
+                            canonical_key: key,
+                            def_name: u.name.clone(),
+                            kind: SymKind::Unit,
+                            pkg_id: self.scope.pkg_id,
+                            mod_id: self.scope.mod_id,
+                            vis: u.vis,
+                            forbidden_in_hotfix: false,
+                            canonical_effect_id: None,
+                        });
+                    }
                 }
                 Item::Struct(s) => {
                     if self.register_type_name(&s.name, s.span) {
+                        let key = self.scope.canonicalize_local(&s.name);
                         self.info.structs.insert(
-                            s.name.clone(),
+                            key.clone(),
                             StructDef {
-                                name: s.name.clone(),
+                                name: key.clone(),
                                 fields: Vec::new(),
+                                field_vis: Vec::new(),
                             },
                         );
+                        if !self.scope.is_multi_module {
+                            self.register_item_meta(ItemMeta {
+                                canonical_key: key,
+                                def_name: s.name.clone(),
+                                kind: SymKind::Struct,
+                                pkg_id: self.scope.pkg_id,
+                                mod_id: self.scope.mod_id,
+                                vis: s.vis,
+                                forbidden_in_hotfix: false,
+                                canonical_effect_id: None,
+                            });
+                        }
                     }
                 }
-                Item::Enum(e) if self.register_type_name(&e.name, e.span) => {
-                    self.info.enums.insert(
-                        e.name.clone(),
-                        EnumDef {
-                            name: e.name.clone(),
-                            variants: Vec::new(),
+                Item::StateBlock(sb) => {
+                    if self.scope.module_kind == ModuleKind::Hotfix {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_HOTFIX_STATEFUL",
+                                "E_HOTFIX_STATEFUL.decl.msg",
+                                &self.file,
+                                sb.span,
+                            )
+                            .with_arg("name", &sb.name),
+                        );
+                    }
+                    if self.register_type_name(&sb.name, sb.span) {
+                        let key = self.scope.canonicalize_local(&sb.name);
+                        self.info.state_blocks.insert(
+                            key.clone(),
+                            StateBlockDef {
+                                name: key.clone(),
+                                fields: Vec::new(),
+                                field_vis: Vec::new(),
+                            },
+                        );
+                        if !self.scope.is_multi_module {
+                            self.register_item_meta(ItemMeta {
+                                canonical_key: key,
+                                def_name: sb.name.clone(),
+                                kind: SymKind::StateBlock,
+                                pkg_id: self.scope.pkg_id,
+                                mod_id: self.scope.mod_id,
+                                vis: sb.vis,
+                                forbidden_in_hotfix: false,
+                                canonical_effect_id: None,
+                            });
+                        }
+                    }
+                }
+                Item::Enum(e) => {
+                    if self.register_type_name(&e.name, e.span) {
+                        let key = self.scope.canonicalize_local(&e.name);
+                        self.info.enums.insert(
+                            key.clone(),
+                            EnumDef {
+                                name: key.clone(),
+                                variants: Vec::new(),
+                            },
+                        );
+                        if !self.scope.is_multi_module {
+                            self.register_item_meta(ItemMeta {
+                                canonical_key: key,
+                                def_name: e.name.clone(),
+                                kind: SymKind::Enum,
+                                pkg_id: self.scope.pkg_id,
+                                mod_id: self.scope.mod_id,
+                                vis: e.vis,
+                                forbidden_in_hotfix: false,
+                                canonical_effect_id: None,
+                            });
+                        }
+                    }
+                }
+                Item::StateMachine(sm) => {
+                    if self.scope.module_kind == ModuleKind::Hotfix {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_HOTFIX_STATEFUL",
+                                "E_HOTFIX_STATEFUL.decl.msg",
+                                &self.file,
+                                sm.span,
+                            )
+                            .with_arg("name", &sm.name),
+                        );
+                    }
+                    if !sm_names.insert(sm.name.clone()) {
+                        self.diags.push(
+                            Diagnostic::error_key("E_DUP_SM", "E_DUP_SM.msg", &self.file, sm.span)
+                                .with_arg("name", &sm.name)
+                                .with_symbol(&sm.name),
+                        );
+                        continue;
+                    }
+                    if !self.register_type_name(&sm.name, sm.span) {
+                        continue;
+                    }
+                    for s in &sm.states {
+                        if matches!(s.name.as_str(), "Event" | "Error") {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_SM_RESERVED_NAME",
+                                    "E_SM_RESERVED_NAME.msg",
+                                    &self.file,
+                                    s.span,
+                                )
+                                .with_arg("sm", &sm.name)
+                                .with_arg("name", &s.name),
+                            );
+                        }
+                    }
+                    for ev in &sm.events {
+                        if matches!(ev.name.as_str(), "Event" | "Error") {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_SM_RESERVED_NAME",
+                                    "E_SM_RESERVED_NAME.msg",
+                                    &self.file,
+                                    ev.span,
+                                )
+                                .with_arg("sm", &sm.name)
+                                .with_arg("name", &ev.name),
+                            );
+                        }
+                    }
+                    let key = self.scope.canonicalize_local(&sm.name);
+                    let init_state = sm
+                        .states
+                        .iter()
+                        .find(|s| s.is_initial)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    self.info.state_machines.insert(
+                        key.clone(),
+                        StateMachineDef {
+                            name: key.clone(),
+                            initial_state: init_state,
+                            states: Vec::new(),
+                            events: Vec::new(),
                         },
                     );
+                    if !self.scope.is_multi_module {
+                        self.register_item_meta(ItemMeta {
+                            canonical_key: key,
+                            def_name: sm.name.clone(),
+                            kind: SymKind::StateMachine,
+                            pkg_id: self.scope.pkg_id,
+                            mod_id: self.scope.mod_id,
+                            vis: sm.vis,
+                            forbidden_in_hotfix: false,
+                            canonical_effect_id: None,
+                        });
+                    }
                 }
                 _ => {}
             }
         }
+    }
 
-        // 1b. 填充 struct / enum 字段与变体类型（先跳过大小校验，待环检测完成后统一校验栈尺寸）
+    /// 阶段 1b：解析当前模块的 `struct`/`state`/`enum`/`state machine`/`effect`/`fn` 签名。
+    pub(crate) fn collect_module_sigs(&mut self, prog: &Program) {
+        // 1. 填充 struct / state / enum / state machine 字段类型
         for item in &prog.items {
             match item {
                 Item::Struct(s) => {
-                    if !self.info.structs.contains_key(&s.name) {
+                    let key = self.scope.canonicalize_local(&s.name);
+                    if !self.info.structs.contains_key(&key) {
                         continue;
                     }
                     let mut seen = HashSet::new();
                     let mut fields = Vec::new();
+                    let mut field_vis = Vec::new();
                     for f in &s.fields {
                         if !seen.insert(f.name.clone()) {
                             self.diags.push(
@@ -262,14 +497,49 @@ impl Checker {
                         }
                         if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
                             fields.push((f.name.clone(), ty));
+                            field_vis.push(f.vis);
                         }
                     }
-                    if let Some(sd) = self.info.structs.get_mut(&s.name) {
+                    if let Some(sd) = self.info.structs.get_mut(&key) {
                         sd.fields = fields;
+                        sd.field_vis = field_vis;
+                    }
+                }
+                Item::StateBlock(sb) => {
+                    let key = self.scope.canonicalize_local(&sb.name);
+                    if !self.info.state_blocks.contains_key(&key) {
+                        continue;
+                    }
+                    let mut seen = HashSet::new();
+                    let mut fields = Vec::new();
+                    let mut field_vis = Vec::new();
+                    for f in &sb.fields {
+                        if !seen.insert(f.name.clone()) {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_DUP_FIELD",
+                                    "E_DUP_FIELD.msg",
+                                    &self.file,
+                                    f.span,
+                                )
+                                .with_arg("owner", &sb.name)
+                                .with_arg("field", &f.name),
+                            );
+                            continue;
+                        }
+                        if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                            fields.push((f.name.clone(), ty));
+                            field_vis.push(f.vis);
+                        }
+                    }
+                    if let Some(def) = self.info.state_blocks.get_mut(&key) {
+                        def.fields = fields;
+                        def.field_vis = field_vis;
                     }
                 }
                 Item::Enum(e) => {
-                    if !self.info.enums.contains_key(&e.name) {
+                    let key = self.scope.canonicalize_local(&e.name);
+                    if !self.info.enums.contains_key(&key) {
                         continue;
                     }
                     let mut seen_v = HashSet::new();
@@ -330,159 +600,402 @@ impl Checker {
                             kind,
                         });
                     }
-                    if let Some(ed) = self.info.enums.get_mut(&e.name) {
+                    if let Some(ed) = self.info.enums.get_mut(&key) {
                         ed.variants = variants;
+                    }
+                }
+                Item::StateMachine(sm) => {
+                    let key = self.scope.canonicalize_local(&sm.name);
+                    if !self.info.state_machines.contains_key(&key) {
+                        continue;
+                    }
+                    let mut st_defs = Vec::new();
+                    let mut seen_states = HashSet::new();
+                    for s in &sm.states {
+                        if !seen_states.insert(s.name.clone()) {
+                            continue;
+                        }
+                        let mut flds_vec = Vec::new();
+                        let mut flds_map = HashMap::new();
+                        let mut seen_f = HashSet::new();
+                        for f in &s.fields {
+                            if !seen_f.insert(f.name.clone()) {
+                                continue;
+                            }
+                            if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                                flds_map.insert(f.name.clone(), ty.clone());
+                                flds_vec.push((f.name.clone(), ty));
+                            }
+                        }
+                        self.info
+                            .sm_state_fields
+                            .insert((key.clone(), s.name.clone()), flds_map);
+                        st_defs.push((s.name.clone(), flds_vec, s.is_terminal));
+                    }
+                    let mut ev_defs = Vec::new();
+                    let mut seen_evs = HashSet::new();
+                    for ev in &sm.events {
+                        if !seen_evs.insert(ev.name.clone()) {
+                            continue;
+                        }
+                        let mut flds_vec = Vec::new();
+                        let mut flds_map = HashMap::new();
+                        let mut seen_f = HashSet::new();
+                        for f in &ev.fields {
+                            if !seen_f.insert(f.name.clone()) {
+                                continue;
+                            }
+                            if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                                flds_map.insert(f.name.clone(), ty.clone());
+                                flds_vec.push((f.name.clone(), ty));
+                            }
+                        }
+                        self.info
+                            .sm_event_fields
+                            .insert((key.clone(), ev.name.clone()), flds_map);
+                        ev_defs.push((ev.name.clone(), flds_vec));
+                    }
+                    if let Some(sm_def) = self.info.state_machines.get_mut(&key) {
+                        sm_def.states = st_defs;
+                        sm_def.events = ev_defs;
                     }
                 }
                 _ => {}
             }
         }
 
-        // 1c. 校验 struct/enum 字段中禁止任何间接/直接包含 Slice<T>（contains_slice 归纳规则）
+        // 2a. 先收集全部 effect 签名（保证同模块函数前向引用局部 effect 时零顺序依赖）
+        for item in &prog.items {
+            if let Item::Effect(e) = item {
+                let key = self.scope.canonicalize_local(&e.name);
+                if e.name == "Console" || self.info.effect_sigs.contains_key(&key) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_DUP_EFFECT",
+                            "E_DUP_EFFECT.msg",
+                            &self.file,
+                            e.span,
+                        )
+                        .with_arg("name", &e.name)
+                        .with_symbol(&e.name),
+                    );
+                    continue;
+                }
+                if self.scope.module_kind == ModuleKind::Hotfix
+                    && is_forbidden_hotfix_effect_name(&e.name)
+                {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_HOTFIX_FORBIDDEN_EFFECT",
+                            "E_HOTFIX_FORBIDDEN_EFFECT.msg",
+                            &self.file,
+                            e.span,
+                        )
+                        .with_arg("effect", &e.name),
+                    );
+                }
+                let mut methods = HashMap::new();
+                for m in &e.methods {
+                    let mut p_tys = Vec::new();
+                    for p in &m.params {
+                        if let Some(ty) = self.resolve_type(&p.ty, p.span, false) {
+                            self.check_local_view_type(&ty, p.span);
+                            p_tys.push(ty);
+                        }
+                    }
+                    let ret_ty = self
+                        .resolve_type(&m.ret_ty, m.span, false)
+                        .unwrap_or(Ty::Unit);
+                    self.check_no_view_escape(&ret_ty, m.span);
+                    if methods.contains_key(&m.name) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DUP_EFFECT_METHOD",
+                                "E_DUP_EFFECT_METHOD.msg",
+                                &self.file,
+                                m.span,
+                            )
+                            .with_arg("effect", &e.name)
+                            .with_arg("method", &m.name),
+                        );
+                    } else {
+                        methods.insert(m.name.clone(), (p_tys, ret_ty));
+                    }
+                }
+                self.info.effect_sigs.insert(key.clone(), methods);
+                if !self.scope.is_multi_module {
+                    self.register_item_meta(ItemMeta {
+                        canonical_key: key,
+                        def_name: e.name.clone(),
+                        kind: SymKind::Effect,
+                        pkg_id: self.scope.pkg_id,
+                        mod_id: self.scope.mod_id,
+                        vis: e.vis,
+                        forbidden_in_hotfix: is_forbidden_hotfix_effect_name(&e.name),
+                        canonical_effect_id: Some(e.name.clone()),
+                    });
+                }
+            }
+        }
+
+        // 2b. 收集全部函数签名、`reads [...]` 与 `uses [...]`（含高危效应与重复校验）
+        for item in &prog.items {
+            if let Item::Fn(f) = item {
+                let key = self.scope.canonicalize_local(&f.name);
+                if self.info.fn_sigs.contains_key(&key) {
+                    self.diags.push(
+                        Diagnostic::error_key("E_DUP_FN", "E_DUP_FN.msg", &self.file, f.span)
+                            .with_arg("name", &f.name)
+                            .with_symbol(&f.name),
+                    );
+                    continue;
+                }
+                // 先解析 `reads [...]`
+                let mut reads_vec = Vec::new();
+                let mut reads_set = HashSet::new();
+                for (rpath, rsp) in &f.reads {
+                    if let Some(skey) = self.resolve_state_block_path(rpath, *rsp) {
+                        if !reads_set.insert(skey.clone()) {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_DUP_READS_STATE",
+                                    "E_DUP_READS_STATE.msg",
+                                    &self.file,
+                                    *rsp,
+                                )
+                                .with_arg("fn_name", &f.name)
+                                .with_arg("state", self.display_key(&skey)),
+                            );
+                        } else {
+                            reads_vec.push(skey);
+                        }
+                    }
+                }
+                self.info.fn_reads.insert(key.clone(), reads_vec);
+
+                let mut p_tys = Vec::new();
+                for p in &f.params {
+                    let ty = self
+                        .resolve_type(&p.ty, p.span, false)
+                        .unwrap_or(Ty::i64());
+                    self.check_local_view_type(&ty, p.span);
+                    self.check_hotfix_no_direct_state_value(&ty, p.span);
+                    if let Ty::StateView(ref skey) = ty {
+                        if !reads_set.contains(skey) {
+                            let dn = self.display_key(skey);
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_READS_VIOLATION",
+                                    "E_READS_VIOLATION.direct.msg",
+                                    &self.file,
+                                    p.span,
+                                )
+                                .with_arg("context", &f.name)
+                                .with_arg("state", &dn)
+                                .with_hint_key("E_READS_VIOLATION.hint"),
+                            );
+                        }
+                    }
+                    p_tys.push(ty);
+                }
+                let ret_ty = self
+                    .resolve_type(&f.ret_ty, f.span, false)
+                    .unwrap_or(Ty::Unit);
+                self.check_no_view_escape(&ret_ty, f.span);
+                self.check_hotfix_no_direct_state_value(&ret_ty, f.span);
+
+                let mut effs = Vec::new();
+                let mut effs_seen = HashSet::new();
+                for (epath, esp) in &f.effects {
+                    let before_diags = self.diags.len();
+                    let Some(ekey) = self.resolve_effect_path(epath, *esp) else {
+                        // 若解析阶段未产出更精确可见性/导入错误，则报未知效应
+                        if self.diags.len() == before_diags {
+                            let raw = epath.join("::");
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_UNKNOWN_EFFECT",
+                                    "E_UNKNOWN_EFFECT.uses.msg",
+                                    &self.file,
+                                    *esp,
+                                )
+                                .with_arg("fn_name", &f.name)
+                                .with_arg("effect", &raw)
+                                .with_symbol(&raw)
+                                .with_hint_key("E_UNKNOWN_EFFECT.uses.hint"),
+                            );
+                        }
+                        continue;
+                    };
+                    self.check_hotfix_effect_allowed(&ekey, *esp);
+                    if !effs_seen.insert(ekey.clone()) {
+                        let raw = epath.join("::");
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DUP_USES_EFFECT",
+                                "E_DUP_USES_EFFECT.msg",
+                                &self.file,
+                                *esp,
+                            )
+                            .with_arg("fn_name", &f.name)
+                            .with_arg("effect", &raw)
+                            .with_symbol(&raw)
+                            .with_hint_key("E_DUP_USES_EFFECT.hint"),
+                        );
+                    } else {
+                        effs.push(ekey);
+                    }
+                }
+                self.info.fn_sigs.insert(key, (p_tys, ret_ty, effs));
+            }
+        }
+    }
+
+    /// 阶段 1c：待所有类型签名填满后，统一校验非逃逸视图禁止入字段、冷态零堆穿透、复合 `MoveLinear` 禁进容器、递归环与 256KB 栈上限。
+    pub(crate) fn validate_module_types_post_sigs(&mut self, prog: &Program) {
+        self.detect_recursive_types(prog);
+
         for item in &prog.items {
             match item {
                 Item::Struct(s) => {
-                    if let Some(sd) = self.info.structs.get(&s.name).cloned() {
+                    let key = self.scope.canonicalize_local(&s.name);
+                    if let Some(sd) = self.info.structs.get(&key).cloned() {
                         for (idx, (_, fty)) in sd.fields.iter().enumerate() {
-                            if fty.contains_slice(&self.info.structs, &self.info.enums) {
-                                let sp = s.fields.get(idx).map_or(s.span, |f| f.span);
-                                self.emit_slice_escape(sp);
+                            let sp = s.fields.get(idx).map_or(s.span, |f| f.span);
+                            self.check_no_view_escape(fty, sp);
+                            self.check_hotfix_no_direct_state_value(fty, sp);
+                            self.check_nested_containers_not_linear(fty, sp);
+                        }
+                        if !self.cyclic_types.contains(&key) {
+                            self.check_stack_size(&Ty::Struct(key), s.span);
+                        }
+                    }
+                }
+                Item::StateBlock(sb) => {
+                    let key = self.scope.canonicalize_local(&sb.name);
+                    if let Some(def) = self.info.state_blocks.get(&key).cloned() {
+                        for (idx, (fname, fty)) in def.fields.iter().enumerate() {
+                            let sp = sb.fields.get(idx).map_or(sb.span, |f| f.span);
+                            if fty.contains_non_cold_heap_or_view(self.tables()) {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_STATE_NON_COLD_FIELD",
+                                        "E_STATE_NON_COLD_FIELD.msg",
+                                        &self.file,
+                                        sp,
+                                    )
+                                    .with_arg("state", &sb.name)
+                                    .with_arg("field", fname)
+                                    .with_arg("ty", self.fmt_ty(fty)),
+                                );
                             }
+                            self.check_nested_containers_not_linear(fty, sp);
+                        }
+                        if !self.cyclic_types.contains(&key) {
+                            self.check_stack_size(&Ty::StateBlock(key), sb.span);
                         }
                     }
                 }
                 Item::Enum(e) => {
-                    if let Some(ed) = self.info.enums.get(&e.name).cloned() {
+                    let key = self.scope.canonicalize_local(&e.name);
+                    if let Some(ed) = self.info.enums.get(&key).cloned() {
                         for (vidx, v) in ed.variants.iter().enumerate() {
                             let vsp = e.variants.get(vidx).map_or(e.span, |vd| vd.span);
                             match &v.kind {
                                 EnumVariantDefKind::Unit => {}
                                 EnumVariantDefKind::Tuple(ts) => {
                                     for t in ts {
-                                        if t.contains_slice(&self.info.structs, &self.info.enums) {
-                                            self.emit_slice_escape(vsp);
-                                        }
+                                        self.check_no_view_escape(t, vsp);
+                                        self.check_hotfix_no_direct_state_value(t, vsp);
+                                        self.check_nested_containers_not_linear(t, vsp);
                                     }
                                 }
                                 EnumVariantDefKind::Struct(fs) => {
                                     for (_, t) in fs {
-                                        if t.contains_slice(&self.info.structs, &self.info.enums) {
-                                            self.emit_slice_escape(vsp);
-                                        }
+                                        self.check_no_view_escape(t, vsp);
+                                        self.check_hotfix_no_direct_state_value(t, vsp);
+                                        self.check_nested_containers_not_linear(t, vsp);
                                     }
                                 }
                             }
                         }
+                        if !self.cyclic_types.contains(&key) {
+                            self.check_stack_size(&Ty::Enum(key), e.span);
+                        }
                     }
                 }
-                _ => {}
-            }
-        }
-
-        // 1d. 递归类型三色 DFS 环检测 + 静态栈尺寸 256KB 校验
-        self.detect_recursive_types(prog);
-        for item in &prog.items {
-            match item {
-                Item::Struct(s) if !self.cyclic_types.contains(&s.name) => {
-                    self.check_stack_size(&Ty::Struct(s.name.clone()), s.span);
-                }
-                Item::Enum(e) if !self.cyclic_types.contains(&e.name) => {
-                    self.check_stack_size(&Ty::Enum(e.name.clone()), e.span);
-                }
-                _ => {}
-            }
-        }
-
-        // 1e. 收集 effect / fn / state machine 顶层签名
-        let mut sm_names = HashSet::new();
-        for item in &prog.items {
-            match item {
-                Item::Effect(e) => {
-                    if self.info.effect_sigs.contains_key(&e.name) {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_DUP_EFFECT",
-                                "E_DUP_EFFECT.msg",
-                                &self.file,
-                                e.span,
-                            )
-                            .with_arg("name", &e.name)
-                            .with_symbol(&e.name),
-                        );
-                        continue;
-                    }
-                    let mut methods = HashMap::new();
-                    for m in &e.methods {
-                        let mut p_tys = Vec::new();
-                        for p in &m.params {
-                            if let Some(ty) = self.resolve_type(&p.ty, p.span, true) {
-                                if !ty.is_valid_local_slice_type(
-                                    &self.info.structs,
-                                    &self.info.enums,
-                                ) {
-                                    self.emit_slice_escape(p.span);
-                                }
-                                p_tys.push(ty);
+                Item::StateMachine(sm) => {
+                    let key = self.scope.canonicalize_local(&sm.name);
+                    if let Some(sm_def) = self.info.state_machines.get(&key).cloned() {
+                        for (_, fs, _) in &sm_def.states {
+                            for (_, t) in fs {
+                                self.check_no_view_escape(t, sm.span);
+                                self.check_nested_containers_not_linear(t, sm.span);
                             }
                         }
-                        let ret_ty = self
-                            .resolve_type(&m.ret_ty, m.span, true)
-                            .unwrap_or(Ty::Unit);
-                        if ret_ty.contains_slice(&self.info.structs, &self.info.enums) {
-                            self.emit_slice_escape(m.span);
+                        for (_, fs) in &sm_def.events {
+                            for (_, t) in fs {
+                                self.check_no_view_escape(t, sm.span);
+                                self.check_nested_containers_not_linear(t, sm.span);
+                            }
                         }
-                        if methods.contains_key(&m.name) {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_DUP_EFFECT_METHOD",
-                                    "E_DUP_EFFECT_METHOD.msg",
-                                    &self.file,
-                                    m.span,
-                                )
-                                .with_arg("effect", &e.name)
-                                .with_arg("method", &m.name),
-                            );
-                        } else {
-                            methods.insert(m.name.clone(), (p_tys, ret_ty));
+                        if !self.cyclic_types.contains(&key) {
+                            self.check_stack_size(&Ty::StateMachine(key), sm.span);
                         }
                     }
-                    self.info.effect_sigs.insert(e.name.clone(), methods);
                 }
                 Item::Fn(f) => {
-                    if self.info.fn_sigs.contains_key(&f.name) {
-                        self.diags.push(
-                            Diagnostic::error_key("E_DUP_FN", "E_DUP_FN.msg", &self.file, f.span)
-                                .with_arg("name", &f.name)
-                                .with_symbol(&f.name),
-                        );
-                        continue;
-                    }
-                    let mut p_tys = Vec::new();
-                    for p in &f.params {
-                        let ty = self
-                            .resolve_type(&p.ty, p.span, true)
-                            .unwrap_or(Ty::i64());
-                        if !ty.is_valid_local_slice_type(&self.info.structs, &self.info.enums) {
-                            self.emit_slice_escape(p.span);
+                    let key = self.scope.canonicalize_local(&f.name);
+                    if let Some((ptys, rty, _)) = self.info.fn_sigs.get(&key).cloned() {
+                        for (p, pt) in f.params.iter().zip(ptys.iter()) {
+                            self.check_nested_containers_not_linear(pt, p.span);
+                            self.check_stack_size(pt, p.span);
                         }
-                        p_tys.push(ty);
+                        self.check_nested_containers_not_linear(&rty, f.span);
+                        self.check_stack_size(&rty, f.span);
                     }
-                    let ret_ty = self
-                        .resolve_type(&f.ret_ty, f.span, true)
-                        .unwrap_or(Ty::Unit);
-                    if ret_ty.contains_slice(&self.info.structs, &self.info.enums) {
-                        self.emit_slice_escape(f.span);
+                }
+                Item::Effect(e) => {
+                    let key = self.scope.canonicalize_local(&e.name);
+                    if let Some(ms) = self.info.effect_sigs.get(&key).cloned() {
+                        for m in &e.methods {
+                            if let Some((ptys, rty)) = ms.get(&m.name) {
+                                for (p, pt) in m.params.iter().zip(ptys.iter()) {
+                                    self.check_nested_containers_not_linear(pt, p.span);
+                                    self.check_stack_size(pt, p.span);
+                                }
+                                self.check_nested_containers_not_linear(rty, m.span);
+                                self.check_stack_size(rty, m.span);
+                            }
+                        }
                     }
-                    let effs: Vec<String> = f.effects.iter().map(|(e, _)| e.clone()).collect();
-                    self.info.fn_sigs.insert(f.name.clone(), (p_tys, ret_ty, effs));
                 }
-                Item::StateMachine(sm) if !sm_names.insert(sm.name.clone()) => {
-                    self.diags.push(
-                        Diagnostic::error_key("E_DUP_SM", "E_DUP_SM.msg", &self.file, sm.span)
-                            .with_arg("name", &sm.name)
-                            .with_symbol(&sm.name),
-                    );
-                }
+                Item::Unit(_) => {}
+            }
+        }
+    }
+
+    /// 递归检查类型树内部所有 `Array`/`Slice`/`RingBuf` 容器元素均非 `MoveLinear`（闭环 R2-M02）。
+    pub(crate) fn check_nested_containers_not_linear(&mut self, ty: &Ty, span: Span) {
+        match ty {
+            Ty::Array(elem, _) | Ty::Slice(elem) | Ty::RingBuf(elem, _) => {
+                self.check_container_elem_not_linear(elem, span);
+                self.check_nested_containers_not_linear(elem, span);
+            }
+            Ty::Option(inner) => self.check_nested_containers_not_linear(inner, span),
+            Ty::Result(ok, err) => {
+                self.check_nested_containers_not_linear(ok, span);
+                self.check_nested_containers_not_linear(err, span);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn check_module_bodies(&mut self, prog: &Program) {
+        for item in &prog.items {
+            match item {
+                Item::Fn(f) => self.check_fn(f),
+                Item::StateMachine(sm) => self.check_state_machine(sm),
                 _ => {}
             }
         }
@@ -532,17 +1045,17 @@ impl Checker {
         out
     }
 
-    fn freeze_if_slice(&self, ctx: &mut CheckCtx<'_>, ty: &Ty, roots: &SliceRoots) {
-        if ty.contains_slice(&self.info.structs, &self.info.enums) {
+    pub(crate) fn freeze_if_slice(&self, ctx: &mut CheckCtx<'_>, ty: &Ty, roots: &SliceRoots) {
+        if let Some(vk) = self.type_view_kind(ty) {
             for (rvid, rname, _) in roots {
                 if *rvid != 0 {
-                    ctx.temp_frozen_roots.push((*rvid, rname.clone()));
+                    ctx.temp_frozen_roots.push((*rvid, rname.clone(), vk));
                 }
             }
         }
     }
 
-    fn effective_slice_roots(&self, var_id: usize, base: &SliceRoots) -> SliceRoots {
+    pub(crate) fn effective_slice_roots(&self, var_id: usize, base: &SliceRoots) -> SliceRoots {
         let mut out = base.clone();
         if let Some(extra) = self.rebound_slice_roots.get(&var_id) {
             for root in extra {
@@ -566,17 +1079,17 @@ impl Checker {
         changed
     }
 
-    /// 预合入循环体内对外层可变 `Slice` 变量的全部重绑源，确保循环回边前半段也能感知后半段新借用的数组根。
+    /// 预合入循环体内对外层可变非逃逸视图（`Slice` / `StateView`）的全部重绑源，确保循环回边前半段也能感知后半段新借用根。
     fn premerge_loop_slice_rebinds(
         &mut self,
         body: &Block,
         env: &HashMap<String, VarEntry>,
         loop_var: Option<&str>,
-        active_slices: &mut HashMap<usize, (String, SliceRoots)>,
+        active_slices: &mut HashMap<usize, (String, ViewKind, SliceRoots)>,
     ) {
         let outer_slice_vids: HashSet<usize> = env
             .values()
-            .filter(|e| e.ty.contains_slice(&self.info.structs, &self.info.enums))
+            .filter(|e| self.type_contains_view(&e.ty))
             .map(|e| e.var_id)
             .collect();
         if outer_slice_vids.is_empty() {
@@ -594,17 +1107,16 @@ impl Checker {
         let outer_by_vid: HashMap<usize, (&String, &VarEntry)> =
             env.iter().map(|(k, v)| (v.var_id, (k, v))).collect();
 
-        // 传递闭包迭代（受 `outer_slice_vids.len() + 1` 上界保护，覆盖 `s2 = b.as_slice(); s = s2;` 链式重绑）
         for _ in 0..=outer_slice_vids.len() {
             let mut changed = false;
             for (&target_vid, src_vids) in &rebinds {
                 let mut add_roots: SliceRoots = Vec::new();
                 for &src_vid in src_vids {
                     if let Some(&(sname, sentry)) = outer_by_vid.get(&src_vid) {
-                        if sentry.ty.contains_slice(&self.info.structs, &self.info.enums) {
+                        if self.type_contains_view(&sentry.ty) {
                             let eff = self.effective_slice_roots(src_vid, &sentry.slice_roots);
                             add_roots.extend(eff);
-                        } else if sentry.ty.contains_array(&self.info.structs) {
+                        } else if sentry.ty.contains_array_or_state(self.tables()) {
                             add_roots.push((src_vid, sname.clone(), sentry.scope_depth));
                         }
                     }
@@ -624,10 +1136,9 @@ impl Checker {
     fn sync_env_active_slices(
         &self,
         env: &HashMap<String, VarEntry>,
-        active: &mut HashMap<usize, (String, SliceRoots)>,
+        active: &mut HashMap<usize, (String, ViewKind, SliceRoots)>,
     ) {
-        // 1. 刷新已存在的全部外层（含被内层同名遮蔽的）Slice 根集合
-        for (&sv_id, (_, sv_roots)) in active.iter_mut() {
+        for (&sv_id, (_, _, sv_roots)) in active.iter_mut() {
             if let Some(extra) = self.rebound_slice_roots.get(&sv_id) {
                 for root in extra {
                     if !sv_roots.iter().any(|r| r.0 == root.0 && r.2 == root.2) {
@@ -636,36 +1147,21 @@ impl Checker {
                 }
             }
         }
-        // 2. 同步当前可见 env 中的 Slice 变量及其累积重绑根
         for (vname, entry) in env {
-            if entry.ty.contains_slice(&self.info.structs, &self.info.enums) {
+            if let Some(vk) = self.type_view_kind(&entry.ty) {
                 let eff = self.effective_slice_roots(entry.var_id, &entry.slice_roots);
-                active.insert(entry.var_id, (vname.clone(), eff));
+                active.insert(entry.var_id, (vname.clone(), vk, eff));
             }
         }
     }
 
     fn merge_outer_slice_roots(
+        &self,
         outer_env: &mut HashMap<String, VarEntry>,
-        active: &mut HashMap<usize, (String, SliceRoots)>,
+        active: &mut HashMap<usize, (String, ViewKind, SliceRoots)>,
         branch_env: &HashMap<String, VarEntry>,
     ) {
-        for (name, o_entry) in outer_env.iter_mut() {
-            if let Some(b_entry) = branch_env.get(name) {
-                if b_entry.var_id == o_entry.var_id && !b_entry.slice_roots.is_empty() {
-                    let mut changed = false;
-                    for root in &b_entry.slice_roots {
-                        if !o_entry.slice_roots.iter().any(|r| r.0 == root.0 && r.2 == root.2) {
-                            o_entry.slice_roots.push(root.clone());
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        active.insert(o_entry.var_id, (name.clone(), o_entry.slice_roots.clone()));
-                    }
-                }
-            }
-        }
+        Self::merge_view_roots_after_branch(outer_env, active, branch_env, self.tables());
     }
 
     fn emit_invalid_path_type_args(
@@ -688,7 +1184,7 @@ impl Checker {
         );
     }
 
-    fn emit_slice_escape(&mut self, span: Span) {
+    pub(crate) fn emit_slice_escape(&mut self, span: Span) {
         self.diags.push(
             Diagnostic::error_key("E_SLICE_ESCAPE", "E_SLICE_ESCAPE.msg", &self.file, span)
                 .with_hint_key("E_SLICE_ESCAPE.hint"),
@@ -700,10 +1196,16 @@ impl Checker {
         for item in &prog.items {
             match item {
                 Item::Struct(s) => {
-                    spans.insert(s.name.clone(), s.span);
+                    spans.insert(self.scope.canonicalize_local(&s.name), s.span);
+                }
+                Item::StateBlock(sb) => {
+                    spans.insert(self.scope.canonicalize_local(&sb.name), sb.span);
                 }
                 Item::Enum(e) => {
-                    spans.insert(e.name.clone(), e.span);
+                    spans.insert(self.scope.canonicalize_local(&e.name), e.span);
+                }
+                Item::StateMachine(sm) => {
+                    spans.insert(self.scope.canonicalize_local(&sm.name), sm.span);
                 }
                 _ => {}
             }
@@ -721,7 +1223,11 @@ impl Checker {
 
     fn collect_type_deps(ty: &Ty, deps: &mut Vec<String>) {
         match ty {
-            Ty::Struct(n) | Ty::Enum(n) => deps.push(n.clone()),
+            Ty::Struct(n)
+            | Ty::StateBlock(n)
+            | Ty::Enum(n)
+            | Ty::StateMachine(n)
+            | Ty::StateMachineEvent(n) => deps.push(n.clone()),
             Ty::Option(inner) | Ty::Array(inner, _) | Ty::RingBuf(inner, _) => {
                 Self::collect_type_deps(inner, deps);
             }
@@ -745,6 +1251,10 @@ impl Checker {
             for (_, fty) in &sd.fields {
                 Self::collect_type_deps(fty, &mut deps);
             }
+        } else if let Some(sb) = self.info.state_blocks.get(node) {
+            for (_, fty) in &sb.fields {
+                Self::collect_type_deps(fty, &mut deps);
+            }
         } else if let Some(ed) = self.info.enums.get(node) {
             for v in &ed.variants {
                 match &v.kind {
@@ -761,6 +1271,17 @@ impl Checker {
                     }
                 }
             }
+        } else if let Some(sm) = self.info.state_machines.get(node) {
+            for (_, fs, _) in &sm.states {
+                for (_, t) in fs {
+                    Self::collect_type_deps(t, &mut deps);
+                }
+            }
+            for (_, fs) in &sm.events {
+                for (_, t) in fs {
+                    Self::collect_type_deps(t, &mut deps);
+                }
+            }
         }
 
         let mut in_cycle = false;
@@ -770,6 +1291,7 @@ impl Checker {
                     in_cycle = true;
                     if self.cyclic_types.insert(node.to_string()) {
                         let sp = spans.get(node).copied().unwrap_or_default();
+                        let dn = self.display_key(node);
                         self.diags.push(
                             Diagnostic::error_key(
                                 "E_RECURSIVE_TYPE",
@@ -777,8 +1299,8 @@ impl Checker {
                                 &self.file,
                                 sp,
                             )
-                            .with_arg("name", node)
-                            .with_symbol(node),
+                            .with_arg("name", &dn)
+                            .with_symbol(dn),
                         );
                     }
                 }
@@ -794,16 +1316,16 @@ impl Checker {
     }
 
     fn check_stack_size(&mut self, ty: &Ty, span: Span) {
-        if let Ty::Struct(n) | Ty::Enum(n) = ty {
+        if let Ty::Struct(n) | Ty::StateBlock(n) | Ty::Enum(n) | Ty::StateMachine(n) = ty {
             if self.cyclic_types.contains(n) {
                 return;
             }
         }
-        let sz = ty.static_size_bytes(&self.info.structs, &self.info.enums);
+        let sz = ty.static_size_bytes(self.tables());
         if sz > MAX_STACK_TYPE_BYTES {
             self.diags.push(
                 Diagnostic::error_key("E_TYPE_TOO_LARGE", "E_TYPE_TOO_LARGE.msg", &self.file, span)
-                    .with_arg("ty", ty.to_string())
+                    .with_arg("ty", self.fmt_ty(ty))
                     .with_arg("size", sz.to_string())
                     .with_arg("limit", MAX_STACK_TYPE_BYTES.to_string()),
             );
@@ -897,7 +1419,7 @@ impl Checker {
                     }
                 }
                 Some(suf) => {
-                    if self.info.unit_suffixes.get(suf).map(String::as_str)
+                    if self.scope.active_unit_suffixes.get(suf).map(String::as_str)
                         != Some(unit.name.as_str())
                     {
                         self.diags.push(
@@ -908,7 +1430,7 @@ impl Checker {
                                 bound.span,
                             )
                             .with_arg("context", "fixed bound")
-                            .with_arg("expected", &unit.name)
+                            .with_arg("expected", self.display_key(&unit.name))
                             .with_arg("found", format!("_{suf}")),
                         );
                         return None;
@@ -938,7 +1460,11 @@ impl Checker {
                 frac_part,
                 suffix,
             } => {
-                if self.info.unit_suffixes.get(suffix).map(String::as_str)
+                if self
+                    .scope
+                    .active_unit_suffixes
+                    .get(suffix)
+                    .map(String::as_str)
                     != Some(unit.name.as_str())
                 {
                     self.diags.push(
@@ -949,7 +1475,7 @@ impl Checker {
                             bound.span,
                         )
                         .with_arg("context", "fixed bound")
-                        .with_arg("expected", &unit.name)
+                        .with_arg("expected", self.display_key(&unit.name))
                         .with_arg("found", format!("_{suffix}")),
                     );
                     return None;
@@ -987,6 +1513,184 @@ impl Checker {
         }
     }
 
+    fn resolve_named_or_qualified_type(
+        &mut self,
+        segments: &[String],
+        range: Option<&(ScalarBound, ScalarBound)>,
+        span: Span,
+    ) -> Option<Ty> {
+        // 1. 单段内置标量（Int/I8..U64/Bps/内置定点 Price/Qty/Notional）
+        if segments.len() == 1 {
+            let name = &segments[0];
+            if let Some(w) = IntWidth::from_type_name(name) {
+                let r = if let Some((lo_b, hi_b)) = range {
+                    let lo = self.eval_int_bound(lo_b, w)?;
+                    let hi = self.eval_int_bound(hi_b, w)?;
+                    if lo > hi {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_RANGE",
+                                "E_INVALID_RANGE.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("min", lo.to_string())
+                            .with_arg("max", hi.to_string())
+                            .with_hint_key("E_INVALID_RANGE.hint"),
+                        );
+                    }
+                    Some((lo, hi))
+                } else {
+                    None
+                };
+                return Some(Ty::Int { width: w, range: r });
+            }
+            if name == "Bps" {
+                let Some((lo_b, hi_b)) = range else {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_PARSE_UNKNOWN_TYPE",
+                            "E_PARSE_UNKNOWN_TYPE.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", "Bps"),
+                    );
+                    return None;
+                };
+                let lo = self.eval_int_bound(lo_b, IntWidth::I64)? as i64;
+                let hi = self.eval_int_bound(hi_b, IntWidth::I64)? as i64;
+                if lo > hi {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_INVALID_RANGE",
+                            "E_INVALID_RANGE.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("min", lo.to_string())
+                        .with_arg("max", hi.to_string())
+                        .with_hint_key("E_INVALID_RANGE.hint"),
+                    );
+                }
+                return Some(Ty::Bps { min: lo, max: hi });
+            }
+            if matches!(name.as_str(), "Price" | "Qty" | "Notional") {
+                if let Some(u) = self.info.units.get(name).cloned() {
+                    return self.finish_fixed_type(u, range, span);
+                }
+            }
+        }
+
+        // 2. 状态机伴生类型：`Order::Event` / `Order::Error` 或 `alias::Order::Event` / `alias::Order::Error`
+        if segments.len() == 2 || segments.len() == 3 {
+            let last = segments.last().map(String::as_str);
+            if matches!(last, Some("Event" | "Error")) {
+                let head = &segments[..segments.len() - 1];
+                if let Some((key, SymKind::StateMachine)) = self.resolve_symbol_head(head, span) {
+                    if range.is_some() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_RANGE",
+                                "E_INVALID_RANGE.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("min", "?")
+                            .with_arg("max", "?")
+                            .with_hint_key("E_INVALID_RANGE.hint"),
+                        );
+                    }
+                    return Some(if last == Some("Event") {
+                        Ty::StateMachineEvent(key)
+                    } else {
+                        Ty::StateMachineError(key)
+                    });
+                }
+            }
+        }
+
+        // 3. 普通 1~2 段用户类型（`T` 或 `alias::T`）
+        if segments.len() <= 2 {
+            if let Some((key, kind)) = self.resolve_symbol_head(segments, span) {
+                match kind {
+                    SymKind::Unit => {
+                        if let Some(u) = self.info.units.get(&key).cloned() {
+                            return self.finish_fixed_type(u, range, span);
+                        }
+                    }
+                    SymKind::Struct | SymKind::StateBlock | SymKind::Enum | SymKind::StateMachine => {
+                        if range.is_some() {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_INVALID_RANGE",
+                                    "E_INVALID_RANGE.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("min", "?")
+                                .with_arg("max", "?")
+                                .with_hint_key("E_INVALID_RANGE.hint"),
+                            );
+                        }
+                        return Some(match kind {
+                            SymKind::Struct => Ty::Struct(key),
+                            SymKind::StateBlock => Ty::StateBlock(key),
+                            SymKind::Enum => Ty::Enum(key),
+                            SymKind::StateMachine => Ty::StateMachine(key),
+                            _ => unreachable!(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        self.diags.push(
+            Diagnostic::error_key(
+                "E_PARSE_UNKNOWN_TYPE",
+                "E_PARSE_UNKNOWN_TYPE.msg",
+                &self.file,
+                span,
+            )
+            .with_arg("ty", segments.join("::")),
+        );
+        None
+    }
+
+    fn finish_fixed_type(
+        &mut self,
+        u: UnitDef,
+        range: Option<&(ScalarBound, ScalarBound)>,
+        span: Span,
+    ) -> Option<Ty> {
+        let r = if let Some((lo_b, hi_b)) = range {
+            let lo = self.eval_fixed_bound(lo_b, &u)? as i128;
+            let hi = self.eval_fixed_bound(hi_b, &u)? as i128;
+            if lo > hi {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_INVALID_RANGE",
+                        "E_INVALID_RANGE.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("min", lo.to_string())
+                    .with_arg("max", hi.to_string())
+                    .with_hint_key("E_INVALID_RANGE.hint"),
+                );
+            }
+            Some((lo, hi))
+        } else {
+            None
+        };
+        Some(Ty::Fixed {
+            name: u.name,
+            scale: u.scale,
+            range: r,
+        })
+    }
+
     fn resolve_type(&mut self, tr: &TypeRef, fallback_span: Span, check_size: bool) -> Option<Ty> {
         let ty = match tr {
             TypeRef::Unit => Ty::Unit,
@@ -1017,15 +1721,17 @@ impl Checker {
                     return None;
                 }
                 let et = self.resolve_type(elem, *csp, check_size)?;
-                if et.contains_slice(&self.info.structs, &self.info.enums) {
-                    self.emit_slice_escape(*csp);
+                self.check_no_view_escape(&et, *csp);
+                if check_size {
+                    self.check_container_elem_not_linear(&et, *csp);
                 }
                 Ty::Array(Box::new(et), *cap as usize)
             }
             TypeRef::Slice(elem) => {
                 let et = self.resolve_type(elem, fallback_span, check_size)?;
-                if et.contains_slice(&self.info.structs, &self.info.enums) {
-                    self.emit_slice_escape(fallback_span);
+                self.check_no_view_escape(&et, fallback_span);
+                if check_size {
+                    self.check_container_elem_not_linear(&et, fallback_span);
                 }
                 Ty::Slice(Box::new(et))
             }
@@ -1062,135 +1768,40 @@ impl Checker {
                     return None;
                 }
                 let et = self.resolve_type(elem, *csp, check_size)?;
-                if et.contains_slice(&self.info.structs, &self.info.enums) {
-                    self.emit_slice_escape(*csp);
+                self.check_no_view_escape(&et, *csp);
+                if check_size {
+                    self.check_container_elem_not_linear(&et, *csp);
                 }
                 Ty::RingBuf(Box::new(et), *cap as usize)
             }
-            TypeRef::Named { name, range, span } => {
-                if let Some(w) = IntWidth::from_type_name(name) {
-                    let r = if let Some(bounds) = range {
-                        let (lo_b, hi_b) = bounds.as_ref();
-                        let lo = self.eval_int_bound(lo_b, w)?;
-                        let hi = self.eval_int_bound(hi_b, w)?;
-                        if lo > hi {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_INVALID_RANGE",
-                                    "E_INVALID_RANGE.msg",
-                                    &self.file,
-                                    *span,
-                                )
-                                .with_arg("min", lo.to_string())
-                                .with_arg("max", hi.to_string())
-                                .with_hint_key("E_INVALID_RANGE.hint"),
-                            );
-                        }
-                        Some((lo, hi))
-                    } else {
-                        None
-                    };
-                    Ty::Int { width: w, range: r }
-                } else if name == "Bps" {
-                    let Some(bounds) = range else {
+            TypeRef::StateView(inner, sp) => {
+                let it = self.resolve_type(inner, *sp, false)?;
+                match it {
+                    Ty::StateBlock(skey) => Ty::StateView(skey),
+                    other => {
                         self.diags.push(
                             Diagnostic::error_key(
-                                "E_PARSE_UNKNOWN_TYPE",
-                                "E_PARSE_UNKNOWN_TYPE.msg",
+                                "E_STATE_VIEW_NON_STATE",
+                                "E_STATE_VIEW_NON_STATE.msg",
                                 &self.file,
-                                *span,
+                                *sp,
                             )
-                            .with_arg("ty", "Bps"),
+                            .with_arg("ty", self.fmt_ty(&other)),
                         );
                         return None;
-                    };
-                    let (lo_b, hi_b) = bounds.as_ref();
-                    let lo = self.eval_int_bound(lo_b, IntWidth::I64)? as i64;
-                    let hi = self.eval_int_bound(hi_b, IntWidth::I64)? as i64;
-                    if lo > hi {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_RANGE",
-                                "E_INVALID_RANGE.msg",
-                                &self.file,
-                                *span,
-                            )
-                            .with_arg("min", lo.to_string())
-                            .with_arg("max", hi.to_string())
-                            .with_hint_key("E_INVALID_RANGE.hint"),
-                        );
                     }
-                    Ty::Bps { min: lo, max: hi }
-                } else if let Some(u) = self.info.units.get(name).cloned() {
-                    let r = if let Some(bounds) = range {
-                        let (lo_b, hi_b) = bounds.as_ref();
-                        let lo = self.eval_fixed_bound(lo_b, &u)? as i128;
-                        let hi = self.eval_fixed_bound(hi_b, &u)? as i128;
-                        if lo > hi {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_INVALID_RANGE",
-                                    "E_INVALID_RANGE.msg",
-                                    &self.file,
-                                    *span,
-                                )
-                                .with_arg("min", lo.to_string())
-                                .with_arg("max", hi.to_string())
-                                .with_hint_key("E_INVALID_RANGE.hint"),
-                            );
-                        }
-                        Some((lo, hi))
-                    } else {
-                        None
-                    };
-                    Ty::Fixed {
-                        name: u.name,
-                        scale: u.scale,
-                        range: r,
-                    }
-                } else if self.info.structs.contains_key(name) {
-                    if range.is_some() {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_RANGE",
-                                "E_INVALID_RANGE.msg",
-                                &self.file,
-                                *span,
-                            )
-                            .with_arg("min", "?")
-                            .with_arg("max", "?")
-                            .with_hint_key("E_INVALID_RANGE.hint"),
-                        );
-                    }
-                    Ty::Struct(name.clone())
-                } else if self.info.enums.contains_key(name) {
-                    if range.is_some() {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_RANGE",
-                                "E_INVALID_RANGE.msg",
-                                &self.file,
-                                *span,
-                            )
-                            .with_arg("min", "?")
-                            .with_arg("max", "?")
-                            .with_hint_key("E_INVALID_RANGE.hint"),
-                        );
-                    }
-                    Ty::Enum(name.clone())
-                } else {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_PARSE_UNKNOWN_TYPE",
-                            "E_PARSE_UNKNOWN_TYPE.msg",
-                            &self.file,
-                            *span,
-                        )
-                        .with_arg("ty", name),
-                    );
-                    return None;
                 }
             }
+            TypeRef::Named { name, range, span } => self.resolve_named_or_qualified_type(
+                std::slice::from_ref(name),
+                range.as_deref(),
+                *span,
+            )?,
+            TypeRef::Qualified {
+                segments,
+                range,
+                span,
+            } => self.resolve_named_or_qualified_type(segments, range.as_deref(), *span)?,
         };
         if check_size {
             self.check_stack_size(&ty, tr.span_opt().unwrap_or(fallback_span));
@@ -1198,67 +1809,42 @@ impl Checker {
         Some(ty)
     }
 
-    fn check_items(&mut self, prog: &Program) {
-        for item in &prog.items {
-            match item {
-                Item::Fn(f) => self.check_fn(f),
-                Item::StateMachine(sm) => self.check_state_machine(sm),
-                _ => {}
-            }
-        }
-    }
-
     fn check_fn(&mut self, f: &FnDecl) {
         self.rebound_slice_roots.clear();
-        let mut allowed_effects = HashSet::new();
-        for (ename, esp) in &f.effects {
-            if !self.info.effect_sigs.contains_key(ename) {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_UNKNOWN_EFFECT",
-                        "E_UNKNOWN_EFFECT.uses.msg",
-                        &self.file,
-                        *esp,
-                    )
-                    .with_arg("fn_name", &f.name)
-                    .with_arg("effect", ename)
-                    .with_symbol(ename)
-                    .with_hint_key("E_UNKNOWN_EFFECT.uses.hint"),
-                );
-            } else if !allowed_effects.insert(ename.clone()) {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_DUP_USES_EFFECT",
-                        "E_DUP_USES_EFFECT.msg",
-                        &self.file,
-                        *esp,
-                    )
-                    .with_arg("fn_name", &f.name)
-                    .with_arg("effect", ename)
-                    .with_symbol(ename)
-                    .with_hint_key("E_DUP_USES_EFFECT.hint"),
-                );
-            }
-        }
+        self.move_states.clear();
+        self.loop_outer_live_stack.clear();
+        self.loop_break_moves_stack.clear();
 
-        let (param_tys, ret_ty) = self
+        let fn_key = self.scope.canonicalize_local(&f.name);
+        let (param_tys, ret_ty, eff_list) = self
             .info
             .fn_sigs
-            .get(&f.name)
-            .map(|(ps, rt, _)| (ps.clone(), rt.clone()))
-            .unwrap_or_else(|| (vec![], Ty::Unit));
+            .get(&fn_key)
+            .cloned()
+            .unwrap_or_else(|| (vec![], Ty::Unit, vec![]));
+        let allowed_effects: HashSet<String> = eff_list.into_iter().collect();
+
+        let allowed_reads: HashSet<String> = self
+            .info
+            .fn_reads
+            .get(&fn_key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
         let mut env: HashMap<String, VarEntry> = HashMap::new();
-        let mut init_active_slices: HashMap<usize, (String, SliceRoots)> = HashMap::new();
+        let mut init_active_slices: HashMap<usize, (String, ViewKind, SliceRoots)> = HashMap::new();
         for (p, ty) in f.params.iter().zip(param_tys) {
             let vid = self.alloc_var_id();
-            let roots = if ty.contains_slice(&self.info.structs, &self.info.enums) {
+            let roots = if let Some(vk) = self.type_view_kind(&ty) {
                 let r = vec![(vid, p.name.clone(), 0)];
-                init_active_slices.insert(vid, (p.name.clone(), r.clone()));
+                init_active_slices.insert(vid, (p.name.clone(), vk, r.clone()));
                 r
             } else {
                 vec![]
             };
+            self.move_states.insert(vid, MoveState::Live);
             if env
                 .insert(
                     p.name.clone(),
@@ -1280,12 +1866,31 @@ impl Checker {
             }
         }
 
-        // 前置契约 requires（纯谓词，禁副作用、禁 ? / return / break / continue）
+        // 收集 ensures 引用的全部 Move 形参 VarId（排除被返回值名 `result` 遮蔽的同名形参）
+        let mut ensures_read_vids = HashSet::new();
+        let mut param_vis = Self::visible_var_ids(&env);
+        param_vis.remove("result");
+        for ens in &f.ensures {
+            collect_read_var_ids_in_expr(ens, &param_vis, &mut ensures_read_vids);
+        }
+        let ensures_param_vids: Vec<(usize, String)> = env
+            .iter()
+            .filter(|(_, e)| {
+                ensures_read_vids.contains(&e.var_id) && e.ty.ownership_kind(self.tables()).is_move()
+            })
+            .map(|(n, e)| (e.var_id, n.clone()))
+            .collect();
+
+        // 前置契约 requires（纯谓词，禁副作用、禁 ? / return / break / continue、禁消费 Move 变量）
         let pure_ctx = CheckCtx {
             fn_name: f.name.clone(),
             ret_ty: ret_ty.clone(),
             allowed_effects: HashSet::new(),
+            allowed_reads: allowed_reads.clone(),
             in_pure_predicate: true,
+            in_contract: true,
+            in_sm_guard: false,
+            ensures_param_vids: Vec::new(),
             loop_depth: 0,
             scope_depth: 0,
             future_reads: HashSet::new(),
@@ -1294,6 +1899,8 @@ impl Checker {
             temp_frozen_roots: Vec::new(),
             state_fields: None,
             event_fields: None,
+            state_field_vids: None,
+            event_field_vids: None,
         };
         for req in &f.requires {
             if let Some((ty, _)) = self.check_expr(req, &env, &pure_ctx, Some(&Ty::Bool)) {
@@ -1305,7 +1912,7 @@ impl Checker {
                             &self.file,
                             req.span,
                         )
-                        .with_expected_found("Bool", ty.to_string()),
+                        .with_expected_found("Bool", self.fmt_ty(&ty)),
                     );
                 } else if matches!(req.kind, ExprKind::BoolLit(false)) {
                     self.diags.push(Diagnostic::error_key(
@@ -1318,9 +1925,10 @@ impl Checker {
             }
         }
 
-        // 后置契约 ensures（绑定 result: ret_ty）
+        // 后置契约 ensures（绑定 result: ret_ty，禁消费 Move 形参）
         let mut ensures_env = env.clone();
         let res_vid = self.alloc_var_id();
+        self.move_states.insert(res_vid, MoveState::Live);
         ensures_env.insert(
             "result".to_string(),
             VarEntry {
@@ -1341,7 +1949,7 @@ impl Checker {
                             &self.file,
                             ens.span,
                         )
-                        .with_expected_found("Bool", ty.to_string()),
+                        .with_expected_found("Bool", self.fmt_ty(&ty)),
                     );
                 } else if matches!(ens.kind, ExprKind::BoolLit(false)) {
                     self.diags.push(Diagnostic::error_key(
@@ -1358,7 +1966,11 @@ impl Checker {
             fn_name: f.name.clone(),
             ret_ty: ret_ty.clone(),
             allowed_effects,
+            allowed_reads,
             in_pure_predicate: false,
+            in_contract: false,
+            in_sm_guard: false,
+            ensures_param_vids,
             loop_depth: 0,
             scope_depth: 0,
             future_reads: HashSet::new(),
@@ -1367,6 +1979,8 @@ impl Checker {
             temp_frozen_roots: Vec::new(),
             state_fields: None,
             event_fields: None,
+            state_field_vids: None,
+            event_field_vids: None,
         };
         let (returns, _) = self.check_stmts(&f.body, None, &mut env, &body_ctx);
         if !returns {
@@ -1378,7 +1992,7 @@ impl Checker {
                     f.span,
                 )
                 .with_arg("fn_name", &f.name)
-                .with_arg("ret_ty", ret_ty.to_string())
+                .with_arg("ret_ty", self.fmt_ty(&ret_ty))
                 .with_symbol(&f.name)
                 .with_hint_key("E_MISSING_RETURN.hint"),
             );
@@ -1422,20 +2036,29 @@ impl Checker {
                 } => {
                     let resolved_ty = self.resolve_type(ty, *span, true);
                     if let Some(ref rty) = resolved_ty {
-                        if !rty.is_valid_local_slice_type(&self.info.structs, &self.info.enums) {
-                            self.emit_slice_escape(*span);
-                        }
+                        self.check_local_view_type(rty, *span);
+                        self.check_hotfix_no_direct_state_value(rty, *span);
+                        self.check_nested_containers_not_linear(rty, *span);
                     }
                     let mut val_roots = Vec::new();
+                    let mut val_ty_opt = None;
                     if let Some((vty, roots)) =
                         self.check_expr(value, env, &stmt_ctx, resolved_ty.as_ref())
                     {
                         if let Some(ref expected) = resolved_ty {
                             self.check_assignable(expected, &vty, value, *span, &stmt_ctx.fn_name);
-                            if expected.contains_slice(&self.info.structs, &self.info.enums) {
+                            if let Some(vk) = self.type_view_kind(expected) {
                                 // 词法作用域深度逃逸检查：`d_root <= scope_depth`
                                 if roots.iter().any(|(_, _, d)| *d > stmt_ctx.scope_depth) {
-                                    self.emit_slice_escape(*span);
+                                    match vk {
+                                        ViewKind::StateView => {
+                                            let sk = self
+                                                .extract_first_state_view_key(expected)
+                                                .unwrap_or_default();
+                                            self.emit_state_view_escape(&sk, *span);
+                                        }
+                                        ViewKind::Slice => self.emit_slice_escape(*span),
+                                    }
                                 }
                                 val_roots = roots;
                             }
@@ -1444,22 +2067,34 @@ impl Checker {
                             guaranteed_return = true;
                             diverges_block = true;
                         }
+                        val_ty_opt = Some(vty);
                     }
-                    if let (Some(vname), Some(rty)) = (name, resolved_ty) {
-                        let vid = self.alloc_var_id();
-                        if rty.contains_slice(&self.info.structs, &self.info.enums) {
-                            cur_active_slices.insert(vid, (vname.clone(), val_roots.clone()));
+                    if let Some(vname) = name {
+                        if let Some(rty) = resolved_ty {
+                            let vid = self.alloc_var_id();
+                            self.move_states.insert(vid, MoveState::Live);
+                            if let Some(vk) = self.type_view_kind(&rty) {
+                                cur_active_slices.insert(vid, (vname.clone(), vk, val_roots.clone()));
+                            }
+                            env.insert(
+                                vname.clone(),
+                                VarEntry {
+                                    var_id: vid,
+                                    ty: rty,
+                                    mutable: *mutable,
+                                    scope_depth: stmt_ctx.scope_depth,
+                                    slice_roots: val_roots,
+                                },
+                            );
                         }
-                        env.insert(
-                            vname.clone(),
-                            VarEntry {
-                                var_id: vid,
-                                ty: rty,
-                                mutable: *mutable,
-                                scope_depth: stmt_ctx.scope_depth,
-                                slice_roots: val_roots,
-                            },
-                        );
+                    } else {
+                        // `let _: MoveTy = expr;` 显式消费并销毁（`std::mem::drop::<T>(expr)`）
+                        let drop_ty = resolved_ty.as_ref().or(val_ty_opt.as_ref());
+                        if drop_ty
+                            .is_some_and(|t| t.ownership_kind(self.tables()).is_move())
+                        {
+                            self.info.move_drop_exprs.insert(value.id);
+                        }
                     }
                 }
                 Stmt::Assign {
@@ -1468,7 +2103,7 @@ impl Checker {
                     span,
                 } => {
                     // 按 Rust 真实求值顺序：先求值右侧 `value`，再求值左侧 `target`（含其下标）并写入。
-                    let expected_target_ty = self.peek_place_ty(target, env);
+                    let expected_target_ty = self.peek_place_ty(target, env, &stmt_ctx);
                     let mut val_ctx = stmt_ctx.clone();
                     collect_read_var_ids_in_assign_target_indices(
                         target,
@@ -1478,7 +2113,7 @@ impl Checker {
                     let val_res =
                         self.check_expr(value, env, &val_ctx, expected_target_ty.as_ref());
 
-                    // 右侧求值可能重绑外部 mut Slice，同步重绑表并冻结右侧产出的临时 Slice 后再检验左值
+                    // 右侧求值可能重绑外部 mut 视图，同步重绑表并冻结右侧产出的临时视图后再检验左值
                     let mut lhs_ctx = stmt_ctx.clone();
                     self.sync_env_active_slices(env, &mut lhs_ctx.active_slices);
                     if let Some((ref vty, ref roots)) = val_res {
@@ -1487,17 +2122,25 @@ impl Checker {
                     let mut lhs_reads = stmt_ctx.future_reads.clone();
                     collect_read_var_ids_in_assign_target_indices(target, &vis, &mut lhs_reads);
                     let (target_ty, _) =
-                        self.check_lvalue_mutable(target, env, &lhs_ctx, &lhs_reads);
+                        self.check_lvalue_mutable(target, env, &lhs_ctx, &lhs_reads, true);
 
                     let mut val_roots = Vec::new();
                     if let Some((vty, roots)) = val_res {
                         if let Some(ref tty) = target_ty {
                             self.check_assignable(tty, &vty, value, *span, &stmt_ctx.fn_name);
-                            if tty.contains_slice(&self.info.structs, &self.info.enums) {
+                            if let Some(vk) = self.type_view_kind(tty) {
                                 if let ExprKind::Ident(ref vname) = target.kind {
                                     if let Some(entry) = env.get(vname) {
                                         if roots.iter().any(|(_, _, d)| *d > entry.scope_depth) {
-                                            self.emit_slice_escape(*span);
+                                            match vk {
+                                                ViewKind::StateView => {
+                                                    let sk = self
+                                                        .extract_first_state_view_key(tty)
+                                                        .unwrap_or_default();
+                                                    self.emit_state_view_escape(&sk, *span);
+                                                }
+                                                ViewKind::Slice => self.emit_slice_escape(*span),
+                                            }
                                         }
                                     }
                                 }
@@ -1509,24 +2152,26 @@ impl Checker {
                             diverges_block = true;
                         }
                     }
+                    // 仅对裸变量整体重赋执行 Move 复活与非逃逸视图重绑更新（字段/下标投影不复活根变量）
                     if let ExprKind::Ident(ref vname) = target.kind {
-                        if let Some(entry) = env.get_mut(vname) {
-                            if entry.ty.contains_slice(&self.info.structs, &self.info.enums) {
-                                let vid = entry.var_id;
-                                let decl_depth = entry.scope_depth;
-                                if stmt_ctx.scope_depth == decl_depth {
-                                    // 同作用域无条件覆盖：精准替换根集合并清除早先分支残留
-                                    entry.slice_roots = val_roots.clone();
-                                    self.rebound_slice_roots.remove(&vid);
-                                    cur_active_slices.insert(vid, (vname.clone(), val_roots));
-                                } else {
-                                    // 嵌套分支 / 值块 / 循环内重绑：与既有根求并集并回流至函数级累积表
-                                    let prev_roots = entry.slice_roots.clone();
-                                    self.record_rebound_slice_roots(vid, &prev_roots);
-                                    self.record_rebound_slice_roots(vid, &val_roots);
-                                    let merged = self.effective_slice_roots(vid, &val_roots);
-                                    entry.slice_roots = merged.clone();
-                                    cur_active_slices.insert(vid, (vname.clone(), merged));
+                        if let Some((vid, decl_depth, vk_opt)) = env.get(vname).map(|e| {
+                            (e.var_id, e.scope_depth, self.type_view_kind(&e.ty))
+                        }) {
+                            self.move_states.insert(vid, MoveState::Live);
+                            if let Some(vk) = vk_opt {
+                                if let Some(entry) = env.get_mut(vname) {
+                                    if stmt_ctx.scope_depth == decl_depth {
+                                        entry.slice_roots = val_roots.clone();
+                                        self.rebound_slice_roots.remove(&vid);
+                                        cur_active_slices.insert(vid, (vname.clone(), vk, val_roots));
+                                    } else {
+                                        let prev_roots = entry.slice_roots.clone();
+                                        self.record_rebound_slice_roots(vid, &prev_roots);
+                                        self.record_rebound_slice_roots(vid, &val_roots);
+                                        let merged = self.effective_slice_roots(vid, &val_roots);
+                                        entry.slice_roots = merged.clone();
+                                        cur_active_slices.insert(vid, (vname.clone(), vk, merged));
+                                    }
                                 }
                             }
                         }
@@ -1581,6 +2226,7 @@ impl Checker {
                         &range_ctx,
                         true,
                         None,
+                        true,
                     );
                     let mut iter_ty = Ty::i64();
                     if let (Some(sty), Some(ety)) = (sty_opt, ety_opt) {
@@ -1596,16 +2242,30 @@ impl Checker {
                                 )
                                 .with_arg("context", "for range")
                                 .with_arg("expected", "matching integer range bounds")
-                                .with_arg("found", format!("{sty}..{ety}")),
+                                .with_arg("found", format!("{}..{}", self.fmt_ty(&sty), self.fmt_ty(&ety))),
                             );
                         } else {
                             iter_ty = sb;
                         }
                     }
+                    let pre_loop_moves = self.move_states.clone();
+                    let outer_live: Vec<(usize, String)> = env
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.ty.ownership_kind(self.tables()).is_move()
+                                && self
+                                    .move_states
+                                    .get(&e.var_id)
+                                    .copied()
+                                    .unwrap_or(MoveState::Live)
+                                    == MoveState::Live
+                        })
+                        .map(|(n, e)| (e.var_id, n.clone()))
+                        .collect();
+
                     let mut loop_ctx = stmt_ctx.clone();
                     loop_ctx.loop_depth += 1;
                     loop_ctx.scope_depth += 1;
-                    // 循环回边活跃期延伸：预合入循环体内对外部 mut Slice 的重绑根 + 循环体读集
                     self.premerge_loop_slice_rebinds(
                         body,
                         env,
@@ -1616,6 +2276,7 @@ impl Checker {
                     let mut loop_env = env.clone();
                     if let Some(vname) = var {
                         let vid = self.alloc_var_id();
+                        self.move_states.insert(vid, MoveState::Live);
                         loop_env.insert(
                             vname.clone(),
                             VarEntry {
@@ -1627,8 +2288,24 @@ impl Checker {
                             },
                         );
                     }
-                    let _ = self.check_stmts(&body.stmts, None, &mut loop_env, &loop_ctx);
-                    Self::merge_outer_slice_roots(env, &mut cur_active_slices, &loop_env);
+                    self.loop_outer_live_stack.push(outer_live.clone());
+                    self.loop_break_moves_stack.push(Vec::new());
+                    let (_, body_div) =
+                        self.check_stmts(&body.stmts, None, &mut loop_env, &loop_ctx);
+                    self.loop_outer_live_stack.pop();
+                    let break_moves = self.loop_break_moves_stack.pop().unwrap_or_default();
+                    if !body_div {
+                        self.check_loop_backedge_moves(&outer_live, *span);
+                    }
+                    let mut merged_after = pre_loop_moves;
+                    if !body_div {
+                        merged_after = merge_move_maps(&merged_after, &self.move_states);
+                    }
+                    for bm in break_moves {
+                        merged_after = merge_move_maps(&merged_after, &bm);
+                    }
+                    self.move_states = merged_after;
+                    self.merge_outer_slice_roots(env, &mut cur_active_slices, &loop_env);
                 }
                 Stmt::ForIter {
                     var,
@@ -1654,15 +2331,20 @@ impl Checker {
                     );
                     loop_ctx.future_reads.extend(loop_body_reads.iter().copied());
 
-                    // 若迭代对象源自某根变量，在循环期间按 VarId 冻结该根变量（防止 `for x in a { a.set(...); }`）
-                    if let Some((root_vid, _, _)) = self.expr_root_var(iter, env) {
-                        loop_ctx.for_frozen_roots.insert(root_vid);
+                    // 冻结迭代源根变量（若根变量为 StateView/Slice 则同时冻结其底层源根）
+                    for (rvid, _, _) in self.derive_view_roots(iter, env, &stmt_ctx) {
+                        if rvid != 0 {
+                            loop_ctx.for_frozen_roots.insert(rvid);
+                        }
                     }
 
                     let mut iter_ctx = stmt_ctx.clone();
                     iter_ctx.future_reads.extend(loop_body_reads);
                     let mut elem_ty = Ty::i64();
-                    if let Some((ity, roots)) = self.check_expr(iter, env, &iter_ctx, None) {
+                    // 迭代借用容器而不消费它
+                    if let Some((ity, roots)) =
+                        self.check_expr_borrowed(iter, env, &iter_ctx, None)
+                    {
                         for (rvid, _, _) in roots {
                             if rvid != 0 {
                                 loop_ctx.for_frozen_roots.insert(rvid);
@@ -1670,6 +2352,17 @@ impl Checker {
                         }
                         match ity {
                             Ty::Array(et, _) | Ty::Slice(et) | Ty::RingBuf(et, _) => {
+                                if var.is_some() && et.ownership_kind(self.tables()).is_move() {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_MOVE_OUT_OF_CONTAINER",
+                                            "E_MOVE_OUT_OF_CONTAINER.msg",
+                                            &self.file,
+                                            *span,
+                                        )
+                                        .with_arg("ty", self.fmt_ty(&et)),
+                                    );
+                                }
                                 elem_ty = *et;
                             }
                             other => {
@@ -1682,14 +2375,30 @@ impl Checker {
                                     )
                                     .with_arg("context", "for iterator")
                                     .with_arg("expected", "Array | Slice | RingBuf")
-                                    .with_arg("found", other.to_string()),
+                                    .with_arg("found", self.fmt_ty(&other)),
                                 );
                             }
                         }
                     }
+                    let pre_loop_moves = self.move_states.clone();
+                    let outer_live: Vec<(usize, String)> = env
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.ty.ownership_kind(self.tables()).is_move()
+                                && self
+                                    .move_states
+                                    .get(&e.var_id)
+                                    .copied()
+                                    .unwrap_or(MoveState::Live)
+                                    == MoveState::Live
+                        })
+                        .map(|(n, e)| (e.var_id, n.clone()))
+                        .collect();
+
                     let mut loop_env = env.clone();
                     if let Some(vname) = var {
                         let vid = self.alloc_var_id();
+                        self.move_states.insert(vid, MoveState::Live);
                         loop_env.insert(
                             vname.clone(),
                             VarEntry {
@@ -1701,10 +2410,26 @@ impl Checker {
                             },
                         );
                     }
-                    let _ = self.check_stmts(&body.stmts, None, &mut loop_env, &loop_ctx);
-                    Self::merge_outer_slice_roots(env, &mut cur_active_slices, &loop_env);
+                    self.loop_outer_live_stack.push(outer_live.clone());
+                    self.loop_break_moves_stack.push(Vec::new());
+                    let (_, body_div) =
+                        self.check_stmts(&body.stmts, None, &mut loop_env, &loop_ctx);
+                    self.loop_outer_live_stack.pop();
+                    let break_moves = self.loop_break_moves_stack.pop().unwrap_or_default();
+                    if !body_div {
+                        self.check_loop_backedge_moves(&outer_live, *span);
+                    }
+                    let mut merged_after = pre_loop_moves;
+                    if !body_div {
+                        merged_after = merge_move_maps(&merged_after, &self.move_states);
+                    }
+                    for bm in break_moves {
+                        merged_after = merge_move_maps(&merged_after, &bm);
+                    }
+                    self.move_states = merged_after;
+                    self.merge_outer_slice_roots(env, &mut cur_active_slices, &loop_env);
                 }
-                Stmt::Break { span } | Stmt::Continue { span } => {
+                Stmt::Break { span } => {
                     if stmt_ctx.in_pure_predicate {
                         self.diags.push(Diagnostic::error_key(
                             "E_FORBIDDEN_CONTROL_FLOW",
@@ -1719,6 +2444,28 @@ impl Checker {
                             &self.file,
                             *span,
                         ));
+                    } else if let Some(breaks) = self.loop_break_moves_stack.last_mut() {
+                        breaks.push(self.move_states.clone());
+                    }
+                    diverges_block = true;
+                }
+                Stmt::Continue { span } => {
+                    if stmt_ctx.in_pure_predicate {
+                        self.diags.push(Diagnostic::error_key(
+                            "E_FORBIDDEN_CONTROL_FLOW",
+                            "E_FORBIDDEN_CONTROL_FLOW.msg",
+                            &self.file,
+                            *span,
+                        ));
+                    } else if stmt_ctx.loop_depth == 0 {
+                        self.diags.push(Diagnostic::error_key(
+                            "E_LOOP_CONTROL_OUTSIDE",
+                            "E_LOOP_CONTROL_OUTSIDE.msg",
+                            &self.file,
+                            *span,
+                        ));
+                    } else if let Some(outer_live) = self.loop_outer_live_stack.last().cloned() {
+                        self.check_loop_backedge_moves(&outer_live, *span);
                     }
                     diverges_block = true;
                 }
@@ -1742,6 +2489,7 @@ impl Checker {
                             &stmt_ctx.fn_name,
                         );
                     }
+                    self.check_ensures_params_still_live(&stmt_ctx, *span);
                     guaranteed_return = true;
                     diverges_block = true;
                 }
@@ -1762,7 +2510,7 @@ impl Checker {
         &mut self,
         node: &IfNode,
         env: &mut HashMap<String, VarEntry>,
-        active_slices: &mut HashMap<usize, (String, SliceRoots)>,
+        active_slices: &mut HashMap<usize, (String, ViewKind, SliceRoots)>,
         ctx: &CheckCtx<'_>,
     ) -> (bool, bool) {
         let vis = Self::visible_var_ids(env);
@@ -1777,10 +2525,11 @@ impl Checker {
                         &self.file,
                         node.cond.span,
                     )
-                    .with_expected_found("Bool", cty.to_string()),
+                    .with_expected_found("Bool", self.fmt_ty(&cty)),
                 );
             }
         }
+        let pre_moves = self.move_states.clone();
         let mut inner_ctx = ctx.clone();
         inner_ctx.scope_depth += 1;
         let mut then_env = env.clone();
@@ -1802,6 +2551,9 @@ impl Checker {
                 }
             }
         }
+        let then_moves = self.move_states.clone();
+        self.move_states = pre_moves.clone();
+
         let (else_ret, else_div) = match node.else_branch.as_deref() {
             None => (false, false),
             Some(ElseBranch::Block(b)) => {
@@ -1822,51 +2574,88 @@ impl Checker {
                         }
                     }
                 }
-                Self::merge_outer_slice_roots(env, active_slices, &else_env);
+                self.merge_outer_slice_roots(env, active_slices, &else_env);
                 (eret, ediv)
             }
             Some(ElseBranch::ElseIf(inner)) => {
                 let mut else_env = env.clone();
                 let mut else_active = active_slices.clone();
                 let res = self.check_if_stmt(inner, &mut else_env, &mut else_active, ctx);
-                Self::merge_outer_slice_roots(env, active_slices, &else_env);
+                self.merge_outer_slice_roots(env, active_slices, &else_env);
                 res
             }
         };
-        Self::merge_outer_slice_roots(env, active_slices, &then_env);
+        let else_moves = self.move_states.clone();
+        self.move_states = match (then_div, else_div) {
+            (false, false) => merge_move_maps(&then_moves, &else_moves),
+            (false, true) => then_moves,
+            (true, false) => else_moves,
+            (true, true) => pre_moves,
+        };
+        self.merge_outer_slice_roots(env, active_slices, &then_env);
         (then_ret && else_ret, then_div && else_div)
     }
 
-    /// 提取左值/路径表达式的根局部变量 `(var_id, name, scope_depth)`（若有）。
-    fn expr_root_var(&self, expr: &Expr, env: &HashMap<String, VarEntry>) -> Option<SliceRoot> {
+    /// 提取左值/路径表达式的根局部变量或状态机字段槽位 `(var_id, name, scope_depth)`（若有）。
+    pub(crate) fn expr_root_var(
+        &self,
+        expr: &Expr,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+    ) -> Option<SliceRoot> {
         match &expr.kind {
             ExprKind::Ident(name) => env
                 .get(name)
                 .map(|e| (e.var_id, name.clone(), e.scope_depth)),
+            ExprKind::StateField { field } => ctx
+                .state_field_vids
+                .and_then(|m| m.get(field))
+                .map(|&vid| (vid, format!("state.{field}"), 0)),
+            ExprKind::EventField { field } => ctx
+                .event_field_vids
+                .and_then(|m| m.get(field))
+                .map(|&vid| (vid, format!("event.{field}"), 0)),
             ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
-                self.expr_root_var(base, env)
+                self.expr_root_var(base, env, ctx)
             }
             _ => None,
         }
     }
 
-    /// 只读前瞻左值路径的期望类型（不求值下标表达式、不产出诊断），用于 `Stmt::Assign` 先检右侧再检左侧时的双向类型传播。
-    fn peek_place_ty(&self, expr: &Expr, env: &HashMap<String, VarEntry>) -> Option<Ty> {
+    /// 只读前瞻左值路径的期望类型（不求值下标表达式、不产出诊断），用于赋值双向传播与 `match` 读写预判。
+    fn peek_place_ty(
+        &self,
+        expr: &Expr,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+    ) -> Option<Ty> {
         match &expr.kind {
             ExprKind::Ident(name) => env.get(name).map(|e| e.ty.clone()),
+            ExprKind::StateField { field } => {
+                ctx.state_fields.and_then(|(_, fs)| fs.get(field).cloned())
+            }
+            ExprKind::EventField { field } => {
+                ctx.event_fields.and_then(|(_, fs)| fs.get(field).cloned())
+            }
             ExprKind::FieldAccess { base, field } => {
-                let bty = self.peek_place_ty(base, env)?;
-                if let Ty::Struct(sname) = bty {
-                    self.info
+                let bty = self.peek_place_ty(base, env, ctx)?;
+                match bty {
+                    Ty::Struct(sname) => self
+                        .info
                         .structs
                         .get(&sname)
                         .and_then(|sd| sd.fields.iter().find(|(n, _)| n == field))
-                        .map(|(_, t)| t.clone())
-                } else {
-                    None
+                        .map(|(_, t)| t.clone()),
+                    Ty::StateBlock(sname) | Ty::StateView(sname) => self
+                        .info
+                        .state_blocks
+                        .get(&sname)
+                        .and_then(|sb| sb.fields.iter().find(|(n, _)| n == field))
+                        .map(|(_, t)| t.clone()),
+                    _ => None,
                 }
             }
-            ExprKind::Index { base, .. } => match self.peek_place_ty(base, env)? {
+            ExprKind::Index { base, .. } => match self.peek_place_ty(base, env, ctx)? {
                 Ty::Array(et, _) | Ty::Slice(et) => Some(*et),
                 _ => None,
             },
@@ -1874,48 +2663,18 @@ impl Checker {
         }
     }
 
-    /// 实时结合 `self.rebound_slice_roots` 检查 `root_vid` 是否与任一仍存活且后续被读取的 `Slice` 冲突，命中则报 `E_SLICE_ALIAS_MUTATION`。
-    fn check_active_slice_conflict(
-        &mut self,
-        root_vid: usize,
-        root_name: &str,
-        span: Span,
-        active_slices: &HashMap<usize, (String, SliceRoots)>,
-        live_reads: &HashSet<usize>,
-    ) -> bool {
-        for (sv_id, (sv_name, sv_roots)) in active_slices {
-            if !live_reads.contains(sv_id) {
-                continue;
-            }
-            let eff_roots = self.effective_slice_roots(*sv_id, sv_roots);
-            if eff_roots.iter().any(|(rvid, _, _)| *rvid == root_vid) {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_SLICE_ALIAS_MUTATION",
-                        "E_SLICE_ALIAS_MUTATION.slice.msg",
-                        &self.file,
-                        span,
-                    )
-                    .with_arg("name", root_name)
-                    .with_arg("slice", sv_name),
-                );
-                return true;
-            }
-        }
-        false
-    }
-
-    /// 校验赋值目标或可变方法接收者：必须为 `let mut` 为根、不穿越 `Slice<T>`，且未被活跃 `Slice`、`for` 迭代或同表达式求值栈借用冻结。
-    /// 返回 `(Option<目标类型>, 是否已报出别名冲突)`。
+    /// 校验赋值目标或可变方法接收者：必须为 `let mut` 为根、不穿越 `StateView`/`Slice`，且未被活跃视图、`for` 迭代或同表达式借用冻结。
+    /// `allow_whole_var_revive` 为 `true` 时，裸变量整体赋值允许覆盖已 Move 变量（并由调用方复活）。
     fn check_lvalue_mutable(
         &mut self,
         target: &Expr,
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
         live_reads: &HashSet<usize>,
+        allow_whole_var_revive: bool,
     ) -> (Option<Ty>, bool) {
-        // 1. 递归验证路径是否合法并顺便类型检查其中的下标表达式
-        let Some((ty, crosses_slice, root_info_opt)) = self.inspect_place(target, env, ctx) else {
+        let is_bare_ident = matches!(target.kind, ExprKind::Ident(_));
+        let Some((ty, crossed_view, root_info_opt)) = self.inspect_place(target, env, ctx) else {
             return (None, false);
         };
         let Some((root_vid, root_name)) = root_info_opt else {
@@ -1930,22 +2689,60 @@ impl Checker {
             );
             return (Some(ty), false);
         };
-        if crosses_slice {
-            self.diags.push(
-                Diagnostic::error_key(
-                    "E_ASSIGN_IMMUTABLE",
-                    "E_ASSIGN_IMMUTABLE.slice.msg",
-                    &self.file,
-                    target.span,
-                )
-                .with_arg("name", &root_name)
-                .with_hint_key("E_ASSIGN_IMMUTABLE.hint"),
-            );
+        if let Some(vk) = crossed_view {
+            match vk {
+                ViewKind::StateView => {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STATE_VIEW_IMMUTABLE",
+                            "E_STATE_VIEW_IMMUTABLE.msg",
+                            &self.file,
+                            target.span,
+                        )
+                        .with_arg("name", Self::format_place_label(target)),
+                    );
+                }
+                ViewKind::Slice => {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_ASSIGN_IMMUTABLE",
+                            "E_ASSIGN_IMMUTABLE.slice.msg",
+                            &self.file,
+                            target.span,
+                        )
+                        .with_arg("name", &root_name)
+                        .with_hint_key("E_ASSIGN_IMMUTABLE.hint"),
+                    );
+                }
+            }
             return (Some(ty), false);
         }
         let Some(entry) = env.get(&root_name) else {
             return (Some(ty), false);
         };
+        // 若不是裸变量整体复活（例如 `s.f = v` 或 `rb.try_push(...)`），根变量此时必须仍处于 Live 态
+        if !(is_bare_ident && allow_whole_var_revive)
+            && entry.ty.ownership_kind(self.tables()).is_move()
+        {
+            if let Some(moved_sp) = self
+                .move_states
+                .get(&root_vid)
+                .copied()
+                .and_then(MoveState::moved_span)
+            {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_USE_AFTER_MOVE",
+                        "E_USE_AFTER_MOVE.msg",
+                        &self.file,
+                        target.span,
+                    )
+                    .with_arg("name", &root_name)
+                    .with_arg("moved_line", moved_sp.line.to_string())
+                    .with_hint_key("E_USE_AFTER_MOVE.hint"),
+                );
+            }
+        }
         if !entry.mutable {
             self.diags.push(
                 Diagnostic::error_key(
@@ -1960,11 +2757,10 @@ impl Checker {
             return (Some(ty), false);
         }
 
-        // 2. 按唯一 VarId 检查是否被 `for` 迭代冻结、被同表达式求值栈临时 Slice 冻结，或被仍活跃的外层/局部 Slice 视图冻结
-        let is_rebinding_slice_itself = matches!(target.kind, ExprKind::Ident(_))
-            && entry.ty.contains_slice(&self.info.structs, &self.info.enums);
+        // 2. 按唯一 VarId 检查是否被 `for` 迭代冻结、被同表达式求值栈临时视图冻结，或被仍活跃的非逃逸视图冻结
+        let is_rebinding_view_itself = is_bare_ident && self.type_contains_view(&entry.ty);
         let mut aliased = false;
-        if !is_rebinding_slice_itself {
+        if !is_rebinding_view_itself {
             if ctx.for_frozen_roots.contains(&root_vid) {
                 self.diags.push(
                     Diagnostic::error_key(
@@ -1976,10 +2772,26 @@ impl Checker {
                     .with_arg("name", &root_name),
                 );
                 aliased = true;
-            } else if let Some((_, slice_lbl)) = ctx
+            } else if let Some((_, view_lbl, _)) = ctx
                 .temp_frozen_roots
                 .iter()
-                .find(|(vid, _)| *vid == root_vid)
+                .find(|(vid, _, vk)| *vid == root_vid && *vk == ViewKind::StateView)
+            {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_STATE_VIEW_ALIAS_MUTATION",
+                        "E_STATE_VIEW_ALIAS_MUTATION.msg",
+                        &self.file,
+                        target.span,
+                    )
+                    .with_arg("name", &root_name)
+                    .with_arg("view", view_lbl),
+                );
+                aliased = true;
+            } else if let Some((_, slice_lbl, _)) = ctx
+                .temp_frozen_roots
+                .iter()
+                .find(|(vid, _, _)| *vid == root_vid)
             {
                 self.diags.push(
                     Diagnostic::error_key(
@@ -1993,7 +2805,7 @@ impl Checker {
                 );
                 aliased = true;
             } else {
-                aliased = self.check_active_slice_conflict(
+                aliased = self.check_active_view_conflict(
                     root_vid,
                     &root_name,
                     target.span,
@@ -2005,7 +2817,7 @@ impl Checker {
         (Some(ty), aliased)
     }
 
-    /// 检验左值路径并返回 `(结果类型, 是否穿越 Slice, Option<(根 VarId, 根变量名)>)`。
+    /// 检验左值路径并返回 `(结果类型, 穿越的只读视图种类, Option<(根 VarId, 根变量名)>)`。
     fn inspect_place(
         &mut self,
         expr: &Expr,
@@ -2028,20 +2840,26 @@ impl Checker {
                     return None;
                 };
                 self.info.expr_tys.insert(expr.id, entry.ty.clone());
-                Some((entry.ty.clone(), false, Some((entry.var_id, name.clone()))))
+                Some((entry.ty.clone(), None, Some((entry.var_id, name.clone()))))
             }
             ExprKind::FieldAccess { base, field } => {
                 let (bty, crossed, root) = self.inspect_place(base, env, ctx)?;
+                let next_crossed = match (&bty, crossed) {
+                    (Ty::StateView(_), _) => Some(ViewKind::StateView),
+                    (_, other) => other,
+                };
                 let fty = self.resolve_field_access(&bty, field, expr.span)?;
                 self.info.expr_tys.insert(expr.id, fty.clone());
-                Some((fty, crossed, root))
+                Some((fty, next_crossed, root))
             }
             ExprKind::Index { base, index } => {
                 let base_ctx = self.ctx_with_extra_expr_refs(ctx, env, &[index]);
                 let (bty, crossed, root) = self.inspect_place(base, env, &base_ctx)?;
                 let mut idx_ctx = ctx.clone();
                 if let Some((rvid, ref rname)) = root {
-                    idx_ctx.temp_frozen_roots.push((rvid, rname.clone()));
+                    idx_ctx
+                        .temp_frozen_roots
+                        .push((rvid, rname.clone(), ViewKind::Slice));
                 }
                 if let Some((ity, _)) = self.check_expr(index, env, &idx_ctx, Some(&Ty::u64())) {
                     self.check_assignable(&Ty::u64(), &ity, index, index.span, "index");
@@ -2053,7 +2871,8 @@ impl Checker {
                     }
                     Ty::Slice(et) => {
                         self.info.expr_tys.insert(expr.id, (*et).clone());
-                        Some((*et, true, root))
+                        let next_crossed = crossed.or(Some(ViewKind::Slice));
+                        Some((*et, next_crossed, root))
                     }
                     other => {
                         self.diags.push(
@@ -2065,7 +2884,7 @@ impl Checker {
                             )
                             .with_arg("context", "index")
                             .with_arg("expected", "Array | Slice")
-                            .with_arg("found", other.to_string()),
+                            .with_arg("found", self.fmt_ty(&other)),
                         );
                         None
                     }
@@ -2073,34 +2892,66 @@ impl Checker {
             }
             _ => {
                 let (ty, _) = self.check_expr(expr, env, ctx, None)?;
-                Some((ty, false, None))
+                Some((ty, None, None))
             }
         }
     }
 
     fn resolve_field_access(&mut self, base_ty: &Ty, field: &str, span: Span) -> Option<Ty> {
-        if let Ty::Struct(sname) = base_ty {
-            if let Some(sd) = self.info.structs.get(sname) {
-                if let Some((_, fty)) = sd.fields.iter().find(|(fnm, _)| fnm == field) {
-                    return Some(fty.clone());
+        match base_ty {
+            Ty::Struct(sname) => {
+                if let Some(sd) = self.info.structs.get(sname).cloned() {
+                    if let Some((idx, (_, fty))) =
+                        sd.fields.iter().enumerate().find(|(_, (fnm, _))| fnm == field)
+                    {
+                        let fvis = sd.field_vis.get(idx).copied().unwrap_or(Visibility::Pub);
+                        self.check_field_visibility(sname, field, fvis, span);
+                        return Some(fty.clone());
+                    }
+                    let dn = self.display_key(sname);
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_FIELD",
+                            "E_UNKNOWN_FIELD.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", &dn)
+                        .with_arg("field", field)
+                        .with_symbol(format!("{dn}.{field}")),
+                    );
+                    return None;
                 }
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_UNKNOWN_FIELD",
-                        "E_UNKNOWN_FIELD.msg",
-                        &self.file,
-                        span,
-                    )
-                    .with_arg("ty", sname)
-                    .with_arg("field", field)
-                    .with_symbol(format!("{sname}.{field}")),
-                );
-                return None;
             }
+            Ty::StateBlock(sname) | Ty::StateView(sname) => {
+                if let Some(sb) = self.info.state_blocks.get(sname).cloned() {
+                    if let Some((idx, (_, fty))) =
+                        sb.fields.iter().enumerate().find(|(_, (fnm, _))| fnm == field)
+                    {
+                        let fvis = sb.field_vis.get(idx).copied().unwrap_or(Visibility::Pub);
+                        self.check_field_visibility(sname, field, fvis, span);
+                        return Some(fty.clone());
+                    }
+                    let dn = self.display_key(sname);
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_FIELD",
+                            "E_UNKNOWN_FIELD.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", &dn)
+                        .with_arg("field", field)
+                        .with_symbol(format!("{dn}.{field}")),
+                    );
+                    return None;
+                }
+            }
+            _ => {}
         }
         self.diags.push(
             Diagnostic::error_key("E_UNKNOWN_FIELD", "E_UNKNOWN_FIELD.msg", &self.file, span)
-                .with_arg("ty", base_ty.to_string())
+                .with_arg("ty", self.fmt_ty(base_ty))
                 .with_arg("field", field),
         );
         None
@@ -2257,7 +3108,7 @@ impl Checker {
                             );
                             None
                         }
-                    } else if let Some(uname) = self.info.unit_suffixes.get(suf).cloned() {
+                    } else if let Some(uname) = self.scope.active_unit_suffixes.get(suf).cloned() {
                         let u = self.info.units[&uname].clone();
                         let s = raw.to_string();
                         match parse_fixed_scaled_i64(neg, &s, "", u.scale) {
@@ -2280,7 +3131,7 @@ impl Checker {
                                         expr.span,
                                     )
                                     .with_arg("val", format!("{raw}_{suf}"))
-                                    .with_arg("unit", &u.name),
+                                    .with_arg("unit", self.display_key(&u.name)),
                                 );
                                 None
                             }
@@ -2451,7 +3302,7 @@ impl Checker {
                 frac_part,
                 suffix,
             } => {
-                let Some(uname) = self.info.unit_suffixes.get(suffix).cloned() else {
+                let Some(uname) = self.scope.active_unit_suffixes.get(suffix).cloned() else {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_LEX_INVALID_NUMBER",
@@ -2498,7 +3349,7 @@ impl Checker {
                                 expr.span,
                             )
                             .with_arg("val", format!("{int_part}.{frac_part}_{suffix}"))
-                            .with_arg("unit", &u.name),
+                            .with_arg("unit", self.display_key(&u.name)),
                         );
                         None
                     }
@@ -2687,10 +3538,10 @@ impl Checker {
                 span,
             )
             .with_arg("context", context)
-            .with_arg("expected", expected.to_string())
-            .with_arg("found", found.to_string())
+            .with_arg("expected", self.fmt_ty(expected))
+            .with_arg("found", self.fmt_ty(found))
             .with_symbol(context)
-            .with_expected_found(expected.to_string(), found.to_string()),
+            .with_expected_found(self.fmt_ty(expected), self.fmt_ty(found)),
         );
     }
 
@@ -2773,9 +3624,9 @@ impl Checker {
                         span,
                     )
                     .with_arg("context", context)
-                    .with_arg("expected", a.to_string())
-                    .with_arg("found", b.to_string())
-                    .with_expected_found(a.to_string(), b.to_string()),
+                    .with_arg("expected", self.fmt_ty(a))
+                    .with_arg("found", self.fmt_ty(b))
+                    .with_expected_found(self.fmt_ty(a), self.fmt_ty(b)),
                 );
                 a.clone()
             }
@@ -2783,7 +3634,8 @@ impl Checker {
     }
 
     /// 对二元操作数对执行双向期望类型传播（强制剥离精化区间，避免 `x: I32<5..=10>; x + 1` 误报），
-    /// 并维护同表达式左到右求值的 Slice 读集与临时借用冻结。
+    /// 并维护同表达式左到右求值的视图读集与临时借用冻结；`consume_operands` 控制是否消费 Move 操作数。
+    #[allow(clippy::too_many_arguments)]
     fn check_binary_pair_contextual(
         &mut self,
         left: &Expr,
@@ -2792,6 +3644,7 @@ impl Checker {
         ctx: &CheckCtx<'_>,
         same_type_sides: bool,
         expected: Option<&Ty>,
+        consume_operands: bool,
     ) -> (Option<Ty>, Option<Ty>) {
         if Self::is_contextual_int_expr(left) && Self::is_contextual_int_expr(right) {
             let exp_int = expected.and_then(|t| match t.strip_refinement() {
@@ -2799,15 +3652,17 @@ impl Checker {
                 _ => None,
             });
             let lty = self
-                .check_expr(left, env, ctx, exp_int.as_ref())
+                .check_expr_mode(left, env, ctx, exp_int.as_ref(), consume_operands)
                 .map(|(t, _)| t);
             let rty = self
-                .check_expr(right, env, ctx, exp_int.as_ref())
+                .check_expr_mode(right, env, ctx, exp_int.as_ref(), consume_operands)
                 .map(|(t, _)| t);
             return (lty, rty);
         }
         if Self::is_contextual_int_expr(left) && !Self::is_contextual_int_expr(right) {
-            let rty = self.check_expr(right, env, ctx, None).map(|(t, _)| t);
+            let rty = self
+                .check_expr_mode(right, env, ctx, None, consume_operands)
+                .map(|(t, _)| t);
             let l_exp = rty.as_ref().map(|rt| {
                 if same_type_sides {
                     rt.strip_refinement()
@@ -2818,15 +3673,24 @@ impl Checker {
                 }
             });
             let lty = self
-                .check_expr(left, env, ctx, l_exp.as_ref())
+                .check_expr_mode(left, env, ctx, l_exp.as_ref(), consume_operands)
                 .map(|(t, _)| t);
             (lty, rty)
         } else {
             let left_ctx = self.ctx_with_extra_expr_refs(ctx, env, &[right]);
-            let left_res = self.check_expr(left, env, &left_ctx, None);
+            let left_res = self.check_expr_mode(left, env, &left_ctx, None, consume_operands);
             let mut right_ctx = ctx.clone();
             let lty = left_res.map(|(t, roots)| {
                 self.freeze_if_slice(&mut right_ctx, &t, &roots);
+                if !consume_operands && t.ownership_kind(self.tables()).is_move() {
+                    for (rvid, rname, _) in self.derive_view_roots(left, env, ctx) {
+                        if rvid != 0 {
+                            right_ctx
+                                .temp_frozen_roots
+                                .push((rvid, rname, ViewKind::Slice));
+                        }
+                    }
+                }
                 t
             });
             let r_exp = if Self::is_contextual_int_expr(right) {
@@ -2845,7 +3709,7 @@ impl Checker {
                 None
             };
             let rty = self
-                .check_expr(right, env, &right_ctx, r_exp.as_ref())
+                .check_expr_mode(right, env, &right_ctx, r_exp.as_ref(), consume_operands)
                 .map(|(t, _)| t);
             (lty, rty)
         }
@@ -2858,6 +3722,27 @@ impl Checker {
         ctx: &CheckCtx<'_>,
         expected: Option<&Ty>,
     ) -> ExprCheckRes {
+        self.check_expr_mode(expr, env, ctx, expected, true)
+    }
+
+    fn check_expr_borrowed(
+        &mut self,
+        expr: &Expr,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+        expected: Option<&Ty>,
+    ) -> ExprCheckRes {
+        self.check_expr_mode(expr, env, ctx, expected, false)
+    }
+
+    fn check_expr_mode(
+        &mut self,
+        expr: &Expr,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+        expected: Option<&Ty>,
+        consume: bool,
+    ) -> ExprCheckRes {
         // 优先尝试原子有符号字面量折叠（含 `-i64::MIN` / `-i128::MIN` / `-92233720368.54775808_px`）
         if let Some(res) = self.try_check_atomic_literal(expr, expected) {
             return res;
@@ -2868,14 +3753,15 @@ impl Checker {
             ExprKind::BoolLit(_) => Some((Ty::Bool, vec![])),
             ExprKind::StrLit(_) => Some((Ty::Str, vec![])),
             ExprKind::IntLit { .. } | ExprKind::DecLit { .. } => unreachable!(),
-            ExprKind::Ident(name) => match env.get(name) {
+            ExprKind::Ident(name) => match env.get(name).cloned() {
                 Some(entry) => {
-                    let roots = if entry.ty.contains_slice(&self.info.structs, &self.info.enums) {
+                    self.check_var_use_or_move(expr.id, name, &entry, expr.span, ctx, consume);
+                    let roots = if self.type_contains_view(&entry.ty) {
                         self.effective_slice_roots(entry.var_id, &entry.slice_roots)
                     } else {
                         vec![]
                     };
-                    Some((entry.ty.clone(), roots))
+                    Some((entry.ty, roots))
                 }
                 None => {
                     self.diags.push(
@@ -2901,8 +3787,19 @@ impl Checker {
                     ));
                     return None;
                 };
-                match fields.get(field) {
-                    Some(ty) => Some((ty.clone(), vec![])),
+                match fields.get(field).cloned() {
+                    Some(ty) => {
+                        let slot_key = format!("state.{field}");
+                        let vid = ctx
+                            .state_field_vids
+                            .and_then(|m| m.get(field))
+                            .copied()
+                            .unwrap_or(0);
+                        self.check_sm_slot_use_or_move(
+                            expr.id, vid, &slot_key, &ty, expr.span, ctx, consume,
+                        );
+                        Some((ty, vec![]))
+                    }
                     None => {
                         let valid: Vec<&str> = fields.keys().map(String::as_str).collect();
                         self.diags.push(
@@ -2932,8 +3829,19 @@ impl Checker {
                     ));
                     return None;
                 };
-                match fields.get(field) {
-                    Some(ty) => Some((ty.clone(), vec![])),
+                match fields.get(field).cloned() {
+                    Some(ty) => {
+                        let slot_key = format!("event.{field}");
+                        let vid = ctx
+                            .event_field_vids
+                            .and_then(|m| m.get(field))
+                            .copied()
+                            .unwrap_or(0);
+                        self.check_sm_slot_use_or_move(
+                            expr.id, vid, &slot_key, &ty, expr.span, ctx, consume,
+                        );
+                        Some((ty, vec![]))
+                    }
                     None => {
                         let valid: Vec<&str> = fields.keys().map(String::as_str).collect();
                         self.diags.push(
@@ -2953,25 +3861,85 @@ impl Checker {
                 }
             }
             ExprKind::FieldAccess { base, field } => {
-                let (bty, _) = self.check_expr(base, env, ctx, None)?;
+                let (bty, _) = self.check_expr_borrowed(base, env, ctx, None)?;
                 let fty = self.resolve_field_access(&bty, field, expr.span)?;
+                let rooted_in_view =
+                    matches!(bty, Ty::StateView(_)) || self.expr_is_rooted_in_state_view(base, env);
+                if consume {
+                    if fty.ownership_kind(self.tables()).is_move() {
+                        if rooted_in_view {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_STATE_VIEW_IMMUTABLE",
+                                    "E_STATE_VIEW_IMMUTABLE.msg",
+                                    &self.file,
+                                    expr.span,
+                                )
+                                .with_arg("name", Self::format_place_label(expr)),
+                            );
+                        } else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_PARTIAL_MOVE_FORBIDDEN",
+                                    "E_PARTIAL_MOVE_FORBIDDEN.msg",
+                                    &self.file,
+                                    expr.span,
+                                )
+                                .with_arg("path", Self::format_place_label(expr))
+                                .with_arg("ty", self.fmt_ty(&fty))
+                                .with_hint_key("E_PARTIAL_MOVE_FORBIDDEN.hint"),
+                            );
+                        }
+                    } else if !rooted_in_view {
+                        self.check_hotfix_no_direct_state_value(&fty, expr.span);
+                    }
+                }
                 Some((fty, vec![]))
             }
             ExprKind::Index { base, index } => {
                 let base_ctx = self.ctx_with_extra_expr_refs(ctx, env, &[index]);
-                let (bty, broots) = self.check_expr(base, env, &base_ctx, None)?;
+                let (bty, broots) = self.check_expr_borrowed(base, env, &base_ctx, None)?;
                 let mut idx_ctx = ctx.clone();
                 self.freeze_if_slice(&mut idx_ctx, &bty, &broots);
                 if matches!(bty, Ty::Array(_, _)) {
-                    if let Some((rvid, rname, _)) = self.expr_root_var(base, env) {
-                        idx_ctx.temp_frozen_roots.push((rvid, rname));
+                    for (rvid, rname, _) in self.derive_view_roots(base, env, ctx) {
+                        if rvid != 0 {
+                            idx_ctx
+                                .temp_frozen_roots
+                                .push((rvid, rname, ViewKind::Slice));
+                        }
                     }
                 }
                 if let Some((ity, _)) = self.check_expr(index, env, &idx_ctx, Some(&Ty::u64())) {
                     self.check_assignable(&Ty::u64(), &ity, index, index.span, "index");
                 }
                 match bty {
-                    Ty::Array(et, _) | Ty::Slice(et) => Some((*et, vec![])),
+                    Ty::Array(et, _) | Ty::Slice(et) => {
+                        if consume && et.ownership_kind(self.tables()).is_move() {
+                            if self.expr_is_rooted_in_state_view(base, env) {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_STATE_VIEW_IMMUTABLE",
+                                        "E_STATE_VIEW_IMMUTABLE.msg",
+                                        &self.file,
+                                        expr.span,
+                                    )
+                                    .with_arg("name", Self::format_place_label(expr)),
+                                );
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_MOVE_OUT_OF_CONTAINER",
+                                        "E_MOVE_OUT_OF_CONTAINER.msg",
+                                        &self.file,
+                                        expr.span,
+                                    )
+                                    .with_arg("ty", self.fmt_ty(&et)),
+                                );
+                            }
+                        }
+                        Some((*et, vec![]))
+                    }
                     other => {
                         self.diags.push(
                             Diagnostic::error_key(
@@ -2982,7 +3950,7 @@ impl Checker {
                             )
                             .with_arg("context", "index")
                             .with_arg("expected", "Array | Slice")
-                            .with_arg("found", other.to_string()),
+                            .with_arg("found", self.fmt_ty(&other)),
                         );
                         None
                     }
@@ -2998,6 +3966,8 @@ impl Checker {
                     ));
                 }
                 let (ity, iroots) = self.check_expr(inner, env, ctx, None)?;
+                // `?` 早返回会直接跳出函数体并进入 `ensures` 断言校验，必须核验 `ensures` 引用的 Move 形参此时仍存活
+                self.check_ensures_params_still_live(ctx, expr.span);
                 match ity {
                     Ty::Option(ok_ty) => {
                         if !matches!(ctx.ret_ty, Ty::Option(_)) {
@@ -3009,7 +3979,7 @@ impl Checker {
                                     expr.span,
                                 )
                                 .with_arg("expected", "Option<...>")
-                                .with_arg("found", ctx.ret_ty.to_string()),
+                                .with_arg("found", self.fmt_ty(&ctx.ret_ty)),
                             );
                         }
                         Some((*ok_ty, iroots))
@@ -3025,8 +3995,11 @@ impl Checker {
                                         &self.file,
                                         expr.span,
                                     )
-                                    .with_arg("expected", format!("Result<..., {err_ty}>"))
-                                    .with_arg("found", ctx.ret_ty.to_string()),
+                                    .with_arg(
+                                        "expected",
+                                        format!("Result<..., {}>", self.fmt_ty(&err_ty)),
+                                    )
+                                    .with_arg("found", self.fmt_ty(&ctx.ret_ty)),
                                 );
                             }
                         }
@@ -3040,99 +4013,54 @@ impl Checker {
                                 &self.file,
                                 expr.span,
                             )
-                            .with_arg("ty", other.to_string()),
+                            .with_arg("ty", self.fmt_ty(&other)),
                         );
                         None
                     }
                 }
             }
             ExprKind::FnCall { callee, args } => {
-                let Some((param_tys, ret_ty, effs)) = self.info.fn_sigs.get(callee).cloned() else {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_UNKNOWN_FN",
-                            "E_UNKNOWN_FN.msg",
-                            &self.file,
-                            expr.span,
-                        )
-                        .with_arg("name", callee)
-                        .with_symbol(callee),
-                    );
-                    return None;
-                };
-                let mut missing: Vec<String> = effs
-                    .into_iter()
-                    .filter(|e| !ctx.allowed_effects.contains(e))
-                    .collect();
-                missing.sort();
-                missing.dedup();
-                for eff in missing {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_EFFECT_VIOLATION",
-                            "E_EFFECT_VIOLATION.transitive.msg",
-                            &self.file,
-                            expr.span,
-                        )
-                        .with_arg("context", &ctx.fn_name)
-                        .with_arg("callee", callee)
-                        .with_arg("effect", &eff)
-                        .with_symbol(callee)
-                        .with_expected_found(format!("uses [..., {eff}]"), eff.clone())
-                        .with_hint_key("E_EFFECT_VIOLATION.transitive.hint"),
-                    );
-                }
-                if args.len() != param_tys.len() {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_ARG_COUNT",
-                            "E_ARG_COUNT.fn.msg",
-                            &self.file,
-                            expr.span,
-                        )
-                        .with_arg("callee", callee)
-                        .with_arg("expected", param_tys.len().to_string())
-                        .with_arg("found", args.len().to_string())
-                        .with_symbol(callee),
-                    );
-                }
-                let mut seq_ctx = ctx.clone();
-                for (i, arg) in args.iter().enumerate() {
-                    let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
-                    let exp_p = param_tys.get(i);
-                    if let Some((aty, aroots)) = self.check_expr(arg, env, &arg_ctx, exp_p) {
-                        if let Some(pty) = exp_p {
-                            self.check_assignable(pty, &aty, arg, arg.span, callee);
-                        }
-                        self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
+                let before_diags = self.diags.len();
+                if let Some((fn_key, SymKind::Fn)) =
+                    self.resolve_symbol_head(std::slice::from_ref(callee), expr.span)
+                {
+                    self.check_fn_call_resolved(expr.id, &fn_key, callee, args, expr.span, env, ctx)
+                } else {
+                    if self.diags.len() == before_diags {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_UNKNOWN_FN",
+                                "E_UNKNOWN_FN.msg",
+                                &self.file,
+                                expr.span,
+                            )
+                            .with_arg("name", callee)
+                            .with_symbol(callee),
+                        );
                     }
+                    None
                 }
-                Some((ret_ty, vec![]))
             }
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
             } => self.check_method_or_effect_call(expr.id, receiver, method, args, expr.span, env, ctx),
-            ExprKind::PathValue {
-                type_name,
-                type_args,
-                member,
-            } => self.check_path_value(type_name, type_args, member, expr.span, expected),
+            ExprKind::PathValue { path, type_args } => {
+                self.check_path_value(expr.id, path, type_args, expr.span, expected)
+            }
             ExprKind::PathCall {
-                type_name,
+                path,
                 type_args,
-                member,
                 args,
-            } => self.check_path_call(type_name, type_args, member, args, expr.span, env, ctx, expected),
+            } => self.check_path_call(expr.id, path, type_args, args, expr.span, env, ctx, expected),
             ExprKind::PathStruct {
-                type_name,
+                path,
                 type_args,
-                member,
                 fields,
-            } => self.check_path_struct(type_name, type_args, member, fields, expr.span, env, ctx),
+            } => self.check_path_struct(expr.id, path, type_args, fields, expr.span, env, ctx),
             ExprKind::StructLit { name, fields } => {
-                self.check_struct_lit(name, fields, expr.span, env, ctx)
+                self.check_struct_lit(expr.id, name, fields, expr.span, env, ctx)
             }
             ExprKind::ArrayLit { elems } => {
                 if elems.is_empty() {
@@ -3168,9 +4096,9 @@ impl Checker {
                     }
                 }
                 let et = elem_ty?;
-                if et.contains_slice(&self.info.structs, &self.info.enums) {
-                    self.emit_slice_escape(expr.span);
-                }
+                self.check_no_view_escape(&et, expr.span);
+                self.check_container_elem_not_linear(&et, expr.span);
+                self.check_hotfix_no_direct_state_value(&et, expr.span);
                 let arr_ty = Ty::Array(Box::new(et), elems.len());
                 self.check_stack_size(&arr_ty, expr.span);
                 Some((arr_ty, vec![]))
@@ -3203,8 +4131,19 @@ impl Checker {
                 if let Some(ex) = exp_elem {
                     self.check_assignable(ex, &et, init, init.span, "array repeat");
                 }
-                if final_et.contains_slice(&self.info.structs, &self.info.enums) {
-                    self.emit_slice_escape(expr.span);
+                self.check_no_view_escape(&final_et, expr.span);
+                self.check_container_elem_not_linear(&final_et, expr.span);
+                self.check_hotfix_no_direct_state_value(&final_et, expr.span);
+                if *count >= 2 && final_et.ownership_kind(self.tables()).is_move() {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_MOVE_IN_ARRAY_REPEAT",
+                            "E_MOVE_IN_ARRAY_REPEAT.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("ty", self.fmt_ty(&final_et)),
+                    );
                 }
                 let arr_ty = Ty::Array(Box::new(final_et), *count as usize);
                 self.check_stack_size(&arr_ty, expr.span);
@@ -3270,7 +4209,7 @@ impl Checker {
                                             &self.file,
                                             expr.span,
                                         )
-                                        .with_arg("ty", &name),
+                                        .with_arg("ty", self.display_key(&name)),
                                     );
                                     None
                                 } else {
@@ -3319,6 +4258,7 @@ impl Checker {
                             }
                         }
                         other => {
+                            let fs = self.fmt_ty(&other);
                             self.diags.push(
                                 Diagnostic::error_key(
                                     "E_TYPE_MISMATCH",
@@ -3326,8 +4266,8 @@ impl Checker {
                                     &self.file,
                                     expr.span,
                                 )
-                                .with_arg("ty", other.to_string())
-                                .with_expected_found("signed Int | Fixed | Bps", other.to_string()),
+                                .with_arg("ty", &fs)
+                                .with_expected_found("signed Int | Fixed | Bps", fs),
                             );
                             None
                         }
@@ -3336,6 +4276,7 @@ impl Checker {
                         if ity == Ty::Bool {
                             Some((Ty::Bool, vec![]))
                         } else {
+                            let fs = self.fmt_ty(&ity);
                             self.diags.push(
                                 Diagnostic::error_key(
                                     "E_TYPE_MISMATCH",
@@ -3343,8 +4284,8 @@ impl Checker {
                                     &self.file,
                                     expr.span,
                                 )
-                                .with_arg("ty", ity.to_string())
-                                .with_expected_found("Bool", ity.to_string()),
+                                .with_arg("ty", &fs)
+                                .with_expected_found("Bool", fs),
                             );
                             None
                         }
@@ -3352,7 +4293,7 @@ impl Checker {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                self.check_binary(*op, left, right, expr.span, env, ctx, expected)
+                self.check_binary(expr.id, *op, left, right, expr.span, env, ctx, expected)
             }
             ExprKind::If(node) => self.check_if_expr(node, env, ctx, expected),
             ExprKind::Match { scrutinee, arms } => {
@@ -3370,8 +4311,115 @@ impl Checker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn check_fn_call_resolved(
+        &mut self,
+        expr_id: usize,
+        fn_key: &str,
+        display_callee: &str,
+        args: &[Expr],
+        span: Span,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+    ) -> ExprCheckRes {
+        let Some((param_tys, ret_ty, effs)) = self.info.fn_sigs.get(fn_key).cloned() else {
+            self.diags.push(
+                Diagnostic::error_key("E_UNKNOWN_FN", "E_UNKNOWN_FN.msg", &self.file, span)
+                    .with_arg("name", display_callee)
+                    .with_symbol(display_callee),
+            );
+            return None;
+        };
+        self.info
+            .resolved_paths
+            .insert(expr_id, ResolvedPathTarget::FnCall(fn_key.to_string()));
+
+        // 1. 传递效应检查（含热更禁区传递防护）
+        let mut missing_effs: Vec<String> = Vec::new();
+        for eff_key in effs {
+            self.check_hotfix_effect_allowed(&eff_key, span);
+            if !ctx.allowed_effects.contains(&eff_key) {
+                missing_effs.push(eff_key);
+            }
+        }
+        missing_effs.sort();
+        missing_effs.dedup();
+        for eff_key in missing_effs {
+            let eff_disp = self.display_key(&eff_key);
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_EFFECT_VIOLATION",
+                    "E_EFFECT_VIOLATION.transitive.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("callee", display_callee)
+                .with_arg("effect", &eff_disp)
+                .with_symbol(display_callee)
+                .with_expected_found(format!("uses [..., {eff_disp}]"), eff_disp.clone())
+                .with_hint_key("E_EFFECT_VIOLATION.transitive.hint"),
+            );
+        }
+
+        // 2. 传递 `reads [...]` 权限检查
+        let callee_reads = self
+            .info
+            .fn_reads
+            .get(fn_key)
+            .cloned()
+            .unwrap_or_default();
+        let mut missing_reads: Vec<String> = callee_reads
+            .into_iter()
+            .filter(|s| !ctx.allowed_reads.contains(s))
+            .collect();
+        missing_reads.sort();
+        missing_reads.dedup();
+        for skey in missing_reads {
+            let sdisp = self.display_key(&skey);
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_READS_VIOLATION",
+                    "E_READS_VIOLATION.transitive.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("callee", display_callee)
+                .with_arg("state", &sdisp)
+                .with_hint_key("E_READS_VIOLATION.hint"),
+            );
+        }
+
+        // 3. 热更层返回值防火墙
+        self.check_hotfix_no_direct_state_value(&ret_ty, span);
+
+        if args.len() != param_tys.len() {
+            self.diags.push(
+                Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
+                    .with_arg("callee", display_callee)
+                    .with_arg("expected", param_tys.len().to_string())
+                    .with_arg("found", args.len().to_string())
+                    .with_symbol(display_callee),
+            );
+        }
+        let mut seq_ctx = ctx.clone();
+        for (i, arg) in args.iter().enumerate() {
+            let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
+            let exp_p = param_tys.get(i);
+            if let Some((aty, aroots)) = self.check_expr(arg, env, &arg_ctx, exp_p) {
+                if let Some(pty) = exp_p {
+                    self.check_assignable(pty, &aty, arg, arg.span, display_callee);
+                }
+                self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
+            }
+        }
+        Some((ret_ty, vec![]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_binary(
         &mut self,
+        expr_id: usize,
         op: BinaryOp,
         left: &Expr,
         right: &Expr,
@@ -3380,7 +4428,40 @@ impl Checker {
         ctx: &CheckCtx<'_>,
         expected: Option<&Ty>,
     ) -> ExprCheckRes {
+        // 短路逻辑运算符：右侧可能被短路跳过，需在检查右侧前后合并 Move 状态为 MaybeMoved
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let left_ctx = self.ctx_with_extra_expr_refs(ctx, env, &[right]);
+            let lty = self
+                .check_expr(left, env, &left_ctx, Some(&Ty::Bool))
+                .map(|(t, _)| t);
+            let after_left = self.move_states.clone();
+            let rty = self
+                .check_expr(right, env, ctx, Some(&Ty::Bool))
+                .map(|(t, _)| t);
+            self.move_states = merge_move_maps(&after_left, &self.move_states);
+            let (lty, rty) = (lty?, rty?);
+            if lty == Ty::Bool && rty == Ty::Bool {
+                return Some((Ty::Bool, vec![]));
+            }
+            let ls = self.fmt_ty(&lty);
+            let rs = self.fmt_ty(&rty);
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_TYPE_MISMATCH",
+                    "E_TYPE_MISMATCH.logic.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("op", op.as_str())
+                .with_arg("lty", &ls)
+                .with_arg("rty", &rs)
+                .with_expected_found("Bool", format!("{ls}, {rs}")),
+            );
+            return None;
+        }
+
         let same_sides = !matches!(op, BinaryOp::Mul | BinaryOp::Div);
+        let consume_operands = !matches!(op, BinaryOp::Eq | BinaryOp::Ne);
         let arith_exp = if matches!(
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
@@ -3389,8 +4470,15 @@ impl Checker {
         } else {
             None
         };
-        let (lty, rty) =
-            self.check_binary_pair_contextual(left, right, env, ctx, same_sides, arith_exp);
+        let (lty, rty) = self.check_binary_pair_contextual(
+            left,
+            right,
+            env,
+            ctx,
+            same_sides,
+            arith_exp,
+            consume_operands,
+        );
         let (lty, rty) = (lty?, rty?);
         let lb = lty.strip_refinement();
         let rb = rty.strip_refinement();
@@ -3413,6 +4501,8 @@ impl Checker {
                     })
                 }
                 _ => {
+                    let ls = self.fmt_ty(&lty);
+                    let rs = self.fmt_ty(&rty);
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_TYPE_MISMATCH",
@@ -3421,9 +4511,9 @@ impl Checker {
                             span,
                         )
                         .with_arg("op", op.as_str())
-                        .with_arg("lty", lty.to_string())
-                        .with_arg("rty", rty.to_string())
-                        .with_expected_found(lty.to_string(), rty.to_string())
+                        .with_arg("lty", &ls)
+                        .with_arg("rty", &rs)
+                        .with_expected_found(ls, rs)
                         .with_hint_key("E_TYPE_MISMATCH.add_sub.hint"),
                     );
                     None
@@ -3436,13 +4526,11 @@ impl Checker {
                         range: None,
                     })
                 }
-                (
-                    Ty::Fixed { name: a, .. },
-                    Ty::Fixed { name: b, .. },
-                ) if (a == "Price" && b == "Qty") || (a == "Qty" && b == "Price") => {
+                (Ty::Fixed { name: a, .. }, Ty::Fixed { name: b, .. })
+                    if (a == "Price" && b == "Qty") || (a == "Qty" && b == "Price") =>
+                {
                     Some(Ty::fixed_notional())
                 }
-                // 通用规则：任意 Fixed 单位均可乘 Bps
                 (Ty::Fixed { name, scale, .. }, Ty::Bps { .. })
                 | (Ty::Bps { .. }, Ty::Fixed { name, scale, .. }) => Some(Ty::Fixed {
                     name: name.clone(),
@@ -3465,8 +4553,8 @@ impl Checker {
                             &self.file,
                             span,
                         )
-                        .with_arg("lty", lty.to_string())
-                        .with_arg("rty", rty.to_string()),
+                        .with_arg("lty", self.fmt_ty(&lty))
+                        .with_arg("rty", self.fmt_ty(&rty)),
                     );
                     None
                 }
@@ -3491,7 +4579,6 @@ impl Checker {
                             range: None,
                         })
                     }
-                    // 同量纲定点相除得无量纲 I64 整数倍（支撑 `(px / tick) * tick`）
                     (Ty::Fixed { name: na, .. }, Ty::Fixed { name: nb, .. }) if na == nb => {
                         Some(Ty::i64())
                     }
@@ -3510,8 +4597,8 @@ impl Checker {
                                 &self.file,
                                 span,
                             )
-                            .with_arg("lty", lty.to_string())
-                            .with_arg("rty", rty.to_string()),
+                            .with_arg("lty", self.fmt_ty(&lty))
+                            .with_arg("rty", self.fmt_ty(&rty)),
                         );
                         None
                     }
@@ -3554,8 +4641,8 @@ impl Checker {
                                 &self.file,
                                 span,
                             )
-                            .with_arg("lty", lty.to_string())
-                            .with_arg("rty", rty.to_string()),
+                            .with_arg("lty", self.fmt_ty(&lty))
+                            .with_arg("rty", self.fmt_ty(&rty)),
                         );
                         None
                     }
@@ -3563,8 +4650,13 @@ impl Checker {
             }
             BinaryOp::Eq | BinaryOp::Ne => {
                 if lb == rb {
+                    if lb.ownership_kind(self.tables()).is_move() {
+                        self.info.move_eq_exprs.insert(expr_id);
+                    }
                     Some(Ty::Bool)
                 } else {
+                    let ls = self.fmt_ty(&lty);
+                    let rs = self.fmt_ty(&rty);
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_TYPE_MISMATCH",
@@ -3572,9 +4664,9 @@ impl Checker {
                             &self.file,
                             span,
                         )
-                        .with_arg("lty", lty.to_string())
-                        .with_arg("rty", rty.to_string())
-                        .with_expected_found(lty.to_string(), rty.to_string()),
+                        .with_arg("lty", &ls)
+                        .with_arg("rty", &rs)
+                        .with_expected_found(ls, rs),
                     );
                     None
                 }
@@ -3583,6 +4675,8 @@ impl Checker {
                 if lb == rb && lb.is_ordered_scalar() {
                     Some(Ty::Bool)
                 } else {
+                    let ls = self.fmt_ty(&lty);
+                    let rs = self.fmt_ty(&rty);
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_TYPE_MISMATCH",
@@ -3590,32 +4684,14 @@ impl Checker {
                             &self.file,
                             span,
                         )
-                        .with_arg("lty", lty.to_string())
-                        .with_arg("rty", rty.to_string())
-                        .with_expected_found(lty.to_string(), rty.to_string()),
+                        .with_arg("lty", &ls)
+                        .with_arg("rty", &rs)
+                        .with_expected_found(ls, rs),
                     );
                     None
                 }
             }
-            BinaryOp::And | BinaryOp::Or => {
-                if lty == Ty::Bool && rty == Ty::Bool {
-                    Some(Ty::Bool)
-                } else {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_TYPE_MISMATCH",
-                            "E_TYPE_MISMATCH.logic.msg",
-                            &self.file,
-                            span,
-                        )
-                        .with_arg("op", op.as_str())
-                        .with_arg("lty", lty.to_string())
-                        .with_arg("rty", rty.to_string())
-                        .with_expected_found("Bool", format!("{lty}, {rty}")),
-                    );
-                    None
-                }
-            }
+            BinaryOp::And | BinaryOp::Or => unreachable!(),
         };
         res_ty.map(|t| (t, vec![]))
     }
@@ -3631,81 +4707,81 @@ impl Checker {
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
     ) -> ExprCheckRes {
-        // 1. 识别 `Effect.method(...)` 副作用调用（非局部变量且已注册为 Effect）
-        if let ExprKind::Ident(eff_name) = &receiver.kind {
-            if !env.contains_key(eff_name) && self.info.effect_sigs.contains_key(eff_name) {
-                self.info.effect_calls.insert(expr_id);
-                if !ctx.allowed_effects.contains(eff_name) {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_EFFECT_VIOLATION",
-                            "E_EFFECT_VIOLATION.direct.msg",
-                            &self.file,
-                            span,
-                        )
-                        .with_arg("context", &ctx.fn_name)
-                        .with_arg("effect", eff_name)
-                        .with_arg("method", method)
-                        .with_symbol(format!("{eff_name}.{method}"))
-                        .with_expected_found(format!("uses [..., {eff_name}]"), eff_name.clone())
-                        .with_hint_key("E_EFFECT_VIOLATION.direct.hint"),
-                    );
-                }
-                let Some((params, ret_ty)) = self
-                    .info
-                    .effect_sigs
-                    .get(eff_name)
-                    .and_then(|m| m.get(method))
-                    .cloned()
-                else {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_UNKNOWN_EFFECT_METHOD",
-                            "E_UNKNOWN_EFFECT_METHOD.msg",
-                            &self.file,
-                            span,
-                        )
-                        .with_arg("effect", eff_name)
-                        .with_arg("method", method)
-                        .with_symbol(format!("{eff_name}.{method}")),
-                    );
-                    return None;
-                };
-                if args.len() != params.len() {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_ARG_COUNT",
-                            "E_ARG_COUNT.effect.msg",
-                            &self.file,
-                            span,
-                        )
-                        .with_arg("effect", eff_name)
+        // 1. 识别 `Effect.method(...)` 或 `alias::Effect.method(...)` 副作用调用
+        if let Some(eff_key) = self.try_resolve_effect_receiver(receiver, env) {
+            self.info.effect_calls.insert(expr_id);
+            self.info
+                .resolved_effect_calls
+                .insert(expr_id, eff_key.clone());
+            self.check_hotfix_effect_allowed(&eff_key, span);
+            let eff_disp = self.display_key(&eff_key);
+            if !ctx.allowed_effects.contains(&eff_key) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_EFFECT_VIOLATION",
+                        "E_EFFECT_VIOLATION.direct.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("context", &ctx.fn_name)
+                    .with_arg("effect", &eff_disp)
+                    .with_arg("method", method)
+                    .with_symbol(format!("{eff_disp}.{method}"))
+                    .with_expected_found(format!("uses [..., {eff_disp}]"), eff_disp.clone())
+                    .with_hint_key("E_EFFECT_VIOLATION.direct.hint"),
+                );
+            }
+            let Some((params, ret_ty)) = self
+                .info
+                .effect_sigs
+                .get(&eff_key)
+                .and_then(|m| m.get(method))
+                .cloned()
+            else {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_UNKNOWN_EFFECT_METHOD",
+                        "E_UNKNOWN_EFFECT_METHOD.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("effect", &eff_disp)
+                    .with_arg("method", method)
+                    .with_symbol(format!("{eff_disp}.{method}")),
+                );
+                return None;
+            };
+            self.check_hotfix_no_direct_state_value(&ret_ty, span);
+            if args.len() != params.len() {
+                self.diags.push(
+                    Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.effect.msg", &self.file, span)
+                        .with_arg("effect", &eff_disp)
                         .with_arg("method", method)
                         .with_arg("expected", params.len().to_string())
                         .with_arg("found", args.len().to_string())
-                        .with_symbol(format!("{eff_name}.{method}")),
-                    );
-                }
-                let mut seq_ctx = ctx.clone();
-                for (i, arg) in args.iter().enumerate() {
-                    let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
-                    let exp_p = params.get(i);
-                    if let Some((aty, aroots)) = self.check_expr(arg, env, &arg_ctx, exp_p) {
-                        if let Some(pty) = exp_p {
-                            self.check_assignable(pty, &aty, arg, arg.span, method);
-                        }
-                        self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
-                    }
-                }
-                return Some((ret_ty, vec![]));
+                        .with_symbol(format!("{eff_disp}.{method}")),
+                );
             }
+            let mut seq_ctx = ctx.clone();
+            for (i, arg) in args.iter().enumerate() {
+                let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
+                let exp_p = params.get(i);
+                if let Some((aty, aroots)) = self.check_expr(arg, env, &arg_ctx, exp_p) {
+                    if let Some(pty) = exp_p {
+                        self.check_assignable(pty, &aty, arg, arg.span, method);
+                    }
+                    self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
+                }
+            }
+            return Some((ret_ty, vec![]));
         }
 
-        // 2. 普通值方法调用（严格维护 receiver -> args[0] -> args[1]... 左到右活跃读集与借用冻结）
+        // 2. 普通值方法调用（按可变 / 消费 / 只读借用分类处理 Move 与视图冻结）
         let is_mutating_method = matches!(
             method,
             "set" | "push_overwrite" | "try_push" | "pop_front" | "clear"
         );
+        let is_consuming_method = matches!(method, "step" | "unwrap_or");
         let mut args_ctx = ctx.clone();
         let mut already_aliased = false;
         let (rty, r_roots) = if is_mutating_method {
@@ -3714,33 +4790,56 @@ impl Checker {
             for a in args {
                 collect_read_var_ids_in_expr(a, &vis, &mut cur_reads);
             }
-            let (ty_opt, aliased) = self.check_lvalue_mutable(receiver, env, ctx, &cur_reads);
+            let (ty_opt, aliased) =
+                self.check_lvalue_mutable(receiver, env, ctx, &cur_reads, false);
             already_aliased = aliased;
             let ty = ty_opt?;
-            if let Some((rvid, rname, _)) = self.expr_root_var(receiver, env) {
-                args_ctx.temp_frozen_roots.push((rvid, rname));
+            if let Some((rvid, rname, _)) = self.expr_root_var(receiver, env, ctx) {
+                args_ctx
+                    .temp_frozen_roots
+                    .push((rvid, rname, ViewKind::Slice));
             }
             (ty, vec![])
+        } else if is_consuming_method {
+            let recv_ctx = self.ctx_with_extra_exprs(ctx, env, args);
+            // hotfix 中调用 `.step()` 优先报精确 `E_HOTFIX_STATEFUL.sm_step`，不叠加无意义的 `StateView` 不可变错误
+            let consume_recv = !(method == "step" && self.scope.module_kind == ModuleKind::Hotfix);
+            let (ty, roots) =
+                self.check_expr_mode(receiver, env, &recv_ctx, None, consume_recv)?;
+            self.freeze_if_slice(&mut args_ctx, &ty, &roots);
+            (ty, roots)
         } else {
             let recv_ctx = self.ctx_with_extra_exprs(ctx, env, args);
-            let (ty, roots) = self.check_expr(receiver, env, &recv_ctx, None)?;
+            let (ty, roots) = self.check_expr_borrowed(receiver, env, &recv_ctx, None)?;
             self.freeze_if_slice(&mut args_ctx, &ty, &roots);
             if !args.is_empty()
-                && matches!(ty, Ty::Array(_, _) | Ty::RingBuf(_, _) | Ty::FixedStr(_))
+                && (matches!(
+                    ty,
+                    Ty::Array(_, _)
+                        | Ty::RingBuf(_, _)
+                        | Ty::FixedStr(_)
+                        | Ty::StateBlock(_)
+                        | Ty::StateMachine(_)
+                ) || ty.ownership_kind(self.tables()).is_move())
             {
-                if let Some((rvid, rname, _)) = self.expr_root_var(receiver, env) {
-                    args_ctx.temp_frozen_roots.push((rvid, rname));
+                for (rvid, rname, _) in self.derive_view_roots(receiver, env, ctx) {
+                    if rvid != 0 {
+                        args_ctx
+                            .temp_frozen_roots
+                            .push((rvid, rname, ViewKind::Slice));
+                    }
                 }
             }
             (ty, roots)
         };
         let base_rty = rty.strip_refinement();
+        let base_disp = self.fmt_ty(&base_rty);
 
         let check_arity = |this: &mut Self, exp: usize| -> bool {
             if args.len() != exp {
                 this.diags.push(
                     Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &this.file, span)
-                        .with_arg("callee", format!("{base_rty}.{method}"))
+                        .with_arg("callee", format!("{base_disp}.{method}"))
                         .with_arg("expected", exp.to_string())
                         .with_arg("found", args.len().to_string()),
                 );
@@ -3750,7 +4849,83 @@ impl Checker {
             }
         };
 
+        // 通用显式 `.clone()`：允许 ValueCopy / MoveCloneable（禁止 StateView/Slice 与 MoveLinear）
+        if method == "clone" {
+            let _ = check_arity(self, 0);
+            if matches!(base_rty, Ty::StateView(_) | Ty::Slice(_)) {
+                self.emit_unknown_method(&base_rty, method, span);
+                return None;
+            }
+            if base_rty.ownership_kind(self.tables()) == OwnershipKind::MoveLinear {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_SM_NOT_CLONEABLE",
+                        "E_SM_NOT_CLONEABLE.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("ty", &base_disp),
+                );
+                return None;
+            }
+            self.check_hotfix_no_direct_state_value(&base_rty, span);
+            return Some((rty, vec![]));
+        }
+
         let res = match base_rty.clone() {
+            Ty::StateBlock(skey) => match method {
+                "as_view" => {
+                    let _ = check_arity(self, 0);
+                    let roots = self.derive_view_roots(receiver, env, ctx);
+                    Some((Ty::StateView(skey), roots))
+                }
+                _ => {
+                    self.emit_unknown_method(&Ty::StateBlock(skey), method, span);
+                    None
+                }
+            },
+            Ty::StateView(skey) => {
+                self.emit_unknown_method(&Ty::StateView(skey), method, span);
+                None
+            }
+            Ty::StateMachine(sm_key) => match method {
+                "step" => {
+                    if self.scope.module_kind == ModuleKind::Hotfix {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_HOTFIX_STATEFUL",
+                                "E_HOTFIX_STATEFUL.sm_step.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", &base_disp),
+                        );
+                    }
+                    let ev_ty = Ty::StateMachineEvent(sm_key.clone());
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, &args_ctx, Some(&ev_ty))
+                        {
+                            self.check_assignable(&ev_ty, &aty, &args[0], args[0].span, "step");
+                        }
+                    }
+                    Some((
+                        Ty::Result(
+                            Box::new(Ty::StateMachine(sm_key.clone())),
+                            Box::new(Ty::StateMachineError(sm_key)),
+                        ),
+                        vec![],
+                    ))
+                }
+                "is_terminal" => {
+                    let _ = check_arity(self, 0);
+                    Some((Ty::Bool, vec![]))
+                }
+                _ => {
+                    self.emit_unknown_method(&Ty::StateMachine(sm_key), method, span);
+                    None
+                }
+            },
             Ty::Int { width, .. } => {
                 let int_ty = Ty::Int { width, range: None };
                 match method {
@@ -3879,6 +5054,17 @@ impl Checker {
                             self.check_assignable(&Ty::u64(), &aty, &args[0], args[0].span, method);
                         }
                     }
+                    if elem.ownership_kind(self.tables()).is_move() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_MOVE_OUT_OF_CONTAINER",
+                                "E_MOVE_OUT_OF_CONTAINER.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", self.fmt_ty(&elem)),
+                        );
+                    }
                     Some((Ty::Option(elem), vec![]))
                 }
                 "set" => {
@@ -3899,10 +5085,7 @@ impl Checker {
                 }
                 "as_slice" => {
                     let _ = check_arity(self, 0);
-                    let roots = match self.expr_root_var(receiver, env) {
-                        Some(triple) => vec![triple],
-                        None => vec![(0, "__temp".to_string(), ctx.scope_depth + 1)],
-                    };
+                    let roots = self.derive_view_roots(receiver, env, ctx);
                     Some((Ty::Slice(elem), roots))
                 }
                 "slice" => {
@@ -3916,10 +5099,7 @@ impl Checker {
                             }
                         }
                     }
-                    let roots = match self.expr_root_var(receiver, env) {
-                        Some(triple) => vec![triple],
-                        None => vec![(0, "__temp".to_string(), ctx.scope_depth + 1)],
-                    };
+                    let roots = self.derive_view_roots(receiver, env, ctx);
                     Some((Ty::Option(Box::new(Ty::Slice(elem))), roots))
                 }
                 _ => {
@@ -3943,6 +5123,17 @@ impl Checker {
                         {
                             self.check_assignable(&Ty::u64(), &aty, &args[0], args[0].span, method);
                         }
+                    }
+                    if elem.ownership_kind(self.tables()).is_move() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_MOVE_OUT_OF_CONTAINER",
+                                "E_MOVE_OUT_OF_CONTAINER.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", self.fmt_ty(&elem)),
+                        );
                     }
                     Some((Ty::Option(elem), vec![]))
                 }
@@ -4025,9 +5216,35 @@ impl Checker {
                             self.check_assignable(&Ty::u64(), &aty, &args[0], args[0].span, method);
                         }
                     }
+                    if elem.ownership_kind(self.tables()).is_move() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_MOVE_OUT_OF_CONTAINER",
+                                "E_MOVE_OUT_OF_CONTAINER.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", self.fmt_ty(&elem)),
+                        );
+                    }
                     Some((Ty::Option(elem), vec![]))
                 }
-                "last" | "pop_front" => {
+                "last" => {
+                    let _ = check_arity(self, 0);
+                    if elem.ownership_kind(self.tables()).is_move() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_MOVE_OUT_OF_CONTAINER",
+                                "E_MOVE_OUT_OF_CONTAINER.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", self.fmt_ty(&elem)),
+                        );
+                    }
+                    Some((Ty::Option(elem), vec![]))
+                }
+                "pop_front" => {
                     let _ = check_arity(self, 0);
                     Some((Ty::Option(elem), vec![]))
                 }
@@ -4065,10 +5282,10 @@ impl Checker {
                 None
             }
         };
-        // 可变方法实参求值期间可能重绑了外部 mut Slice 指向接收者，实参检毕后须实时复核活跃别名冲突
+        // 可变方法实参求值期间可能重绑了外部 mut 视图指向接收者，实参检毕后须实时复核活跃别名冲突
         if is_mutating_method && !already_aliased {
-            if let Some((root_vid, root_name, _)) = self.expr_root_var(receiver, env) {
-                self.check_active_slice_conflict(
+            if let Some((root_vid, root_name, _)) = self.expr_root_var(receiver, env, ctx) {
+                self.check_active_view_conflict(
                     root_vid,
                     &root_name,
                     receiver.span,
@@ -4081,23 +5298,24 @@ impl Checker {
     }
 
     fn emit_unknown_method(&mut self, ty: &Ty, method: &str, span: Span) {
+        let ts = self.fmt_ty(ty);
         self.diags.push(
             Diagnostic::error_key("E_UNKNOWN_METHOD", "E_UNKNOWN_METHOD.msg", &self.file, span)
-                .with_arg("ty", ty.to_string())
+                .with_arg("ty", &ts)
                 .with_arg("method", method)
-                .with_symbol(format!("{ty}.{method}")),
+                .with_symbol(format!("{ts}.{method}")),
         );
     }
 
     fn check_path_value(
         &mut self,
-        type_name: &str,
+        expr_id: usize,
+        path: &[String],
         type_args: &[PathArg],
-        member: &str,
         span: Span,
         expected: Option<&Ty>,
     ) -> ExprCheckRes {
-        if type_name == "Option" && member == "None" {
+        if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
             let inner = if !type_args.is_empty() {
                 match type_args {
                     [PathArg::Type(tr)] => self.resolve_type(tr, span, true)?,
@@ -4121,52 +5339,73 @@ impl Checker {
                 return None;
             };
             let res_ty = Ty::Option(Box::new(inner));
-            if !res_ty.is_valid_local_slice_type(&self.info.structs, &self.info.enums) {
-                self.emit_slice_escape(span);
-            }
+            self.check_local_view_type(&res_ty, span);
+            self.check_hotfix_no_direct_state_value(&res_ty, span);
             return Some((res_ty, vec![]));
         }
 
-        if let Some(ed) = self.info.enums.get(type_name).cloned() {
-            if !type_args.is_empty() {
-                self.emit_invalid_path_type_args(
-                    type_name,
-                    "no type arguments",
-                    type_args.len(),
-                    span,
-                );
+        if path.len() == 2 || path.len() == 3 {
+            let member = path.last().unwrap().as_str();
+            let head = &path[..path.len() - 1];
+            let head_raw = head.join("::");
+            let before_diags = self.diags.len();
+            if let Some((enum_key, SymKind::Enum)) = self.resolve_symbol_head(head, span) {
+                if !type_args.is_empty() {
+                    self.emit_invalid_path_type_args(
+                        &head_raw,
+                        "no type arguments",
+                        type_args.len(),
+                        span,
+                    );
+                    return None;
+                }
+                if let Some(ed) = self.info.enums.get(&enum_key).cloned() {
+                    let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_UNKNOWN_VARIANT",
+                                "E_UNKNOWN_VARIANT.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("enum_name", self.display_key(&enum_key))
+                            .with_arg("variant", member),
+                        );
+                        return None;
+                    };
+                    if !matches!(v.kind, EnumVariantDefKind::Unit) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_TYPE_MISMATCH",
+                                "E_TYPE_MISMATCH.assign.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("context", format!("{}::{member}", self.display_key(&enum_key)))
+                            .with_arg("expected", "variant payload")
+                            .with_arg("found", "unit variant"),
+                        );
+                        return None;
+                    }
+                    let res_ty = Ty::Enum(enum_key.clone());
+                    self.check_hotfix_no_direct_state_value(&res_ty, span);
+                    self.info.resolved_paths.insert(
+                        expr_id,
+                        ResolvedPathTarget::EnumVariant(enum_key, member.to_string()),
+                    );
+                    return Some((res_ty, vec![]));
+                }
+            } else if self.diags.len() > before_diags {
                 return None;
             }
-            let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_UNKNOWN_VARIANT",
-                        "E_UNKNOWN_VARIANT.msg",
-                        &self.file,
-                        span,
-                    )
-                    .with_arg("enum_name", type_name)
-                    .with_arg("variant", member),
-                );
-                return None;
-            };
-            if !matches!(v.kind, EnumVariantDefKind::Unit) {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_TYPE_MISMATCH",
-                        "E_TYPE_MISMATCH.assign.msg",
-                        &self.file,
-                        span,
-                    )
-                    .with_arg("context", format!("{type_name}::{member}"))
-                    .with_arg("expected", "variant payload")
-                    .with_arg("found", "unit variant"),
-                );
-                return None;
-            }
-            return Some((Ty::Enum(type_name.to_string()), vec![]));
         }
 
+        let member = path.last().map_or("", String::as_str);
+        let head = if path.len() > 1 {
+            path[..path.len() - 1].join("::")
+        } else {
+            String::new()
+        };
         self.diags.push(
             Diagnostic::error_key(
                 "E_UNKNOWN_VARIANT",
@@ -4174,7 +5413,7 @@ impl Checker {
                 &self.file,
                 span,
             )
-            .with_arg("enum_name", type_name)
+            .with_arg("enum_name", head)
             .with_arg("variant", member),
         );
         None
@@ -4183,17 +5422,45 @@ impl Checker {
     #[allow(clippy::too_many_arguments)]
     fn check_path_call(
         &mut self,
-        type_name: &str,
+        expr_id: usize,
+        path: &[String],
         type_args: &[PathArg],
-        member: &str,
         args: &[Expr],
         span: Span,
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
         expected: Option<&Ty>,
     ) -> ExprCheckRes {
+        let member = path.last().map_or("", String::as_str);
+        let head_str = if path.len() > 1 {
+            path[..path.len() - 1].join("::")
+        } else {
+            String::new()
+        };
+
+        // 0. 2 段模块限定函数调用 `alias::fn_name(args...)`
+        if path.len() == 2 && type_args.is_empty() && self.scope.imported_mods.contains_key(&path[0])
+        {
+            let before_diags = self.diags.len();
+            if let Some((sym_key, kind)) = self.resolve_symbol_head(path, span) {
+                if kind == SymKind::Fn {
+                    return self.check_fn_call_resolved(
+                        expr_id,
+                        &sym_key,
+                        &path.join("::"),
+                        args,
+                        span,
+                        env,
+                        ctx,
+                    );
+                }
+            } else if self.diags.len() > before_diags {
+                return None;
+            }
+        }
+
         // 1. Option::Some(v)
-        if type_name == "Option" && member == "Some" {
+        if path.len() == 2 && path[0] == "Option" && member == "Some" {
             let exp_inner = if !type_args.is_empty() {
                 match type_args {
                     [PathArg::Type(tr)] => Some(self.resolve_type(tr, span, true)?),
@@ -4222,14 +5489,13 @@ impl Checker {
                 self.check_assignable(&ex, &vty, &args[0], args[0].span, "Option::Some");
             }
             let res_ty = Ty::Option(Box::new(final_in));
-            if !res_ty.is_valid_local_slice_type(&self.info.structs, &self.info.enums) {
-                self.emit_slice_escape(span);
-            }
+            self.check_local_view_type(&res_ty, span);
+            self.check_hotfix_no_direct_state_value(&res_ty, span);
             return Some((res_ty, vroots));
         }
 
         // 2. Result::Ok(v) / Result::Err(e)
-        if type_name == "Result" && (member == "Ok" || member == "Err") {
+        if path.len() == 2 && path[0] == "Result" && (member == "Ok" || member == "Err") {
             let (exp_ok, exp_err) = if !type_args.is_empty() {
                 match type_args {
                     [PathArg::Type(t1), PathArg::Type(t2)] => (
@@ -4301,112 +5567,119 @@ impl Checker {
                 (ok_t, err_t)
             };
             let res_ty = Ty::Result(Box::new(ok_ty), Box::new(err_ty));
-            if res_ty.contains_slice(&self.info.structs, &self.info.enums) {
-                self.emit_slice_escape(span);
-            }
+            self.check_no_view_escape(&res_ty, span);
+            self.check_hotfix_no_direct_state_value(&res_ty, span);
             return Some((res_ty, vec![]));
         }
 
         // 3. 精确位宽整数转换 `Target::from(x)` / `Target::try_from(x)`
-        if let Some(target_w) = IntWidth::from_type_name(type_name) {
-            if member == "from" || member == "try_from" {
-                if !type_args.is_empty() {
-                    self.emit_invalid_path_type_args(
-                        type_name,
-                        "no type arguments",
-                        type_args.len(),
-                        span,
-                    );
-                    return None;
-                }
-                if args.len() != 1 {
-                    self.diags.push(
-                        Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
-                            .with_arg("callee", format!("{type_name}::{member}"))
-                            .with_arg("expected", "1")
-                            .with_arg("found", args.len().to_string()),
-                    );
-                    return None;
-                }
-                let (aty, _) = self.check_expr(&args[0], env, ctx, None)?;
-                let Ty::Int { width: src_w, .. } = aty else {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_TYPE_MISMATCH",
-                            "E_TYPE_MISMATCH.assign.msg",
-                            &self.file,
-                            args[0].span,
-                        )
-                        .with_arg("context", format!("{type_name}::{member}"))
-                        .with_arg("expected", "integer")
-                        .with_arg("found", aty.to_string()),
-                    );
-                    return None;
-                };
-                let tgt = Ty::Int {
-                    width: target_w,
-                    range: None,
-                };
-                if member == "from" {
-                    if !target_w.is_lossless_from(src_w) {
+        if path.len() == 2 {
+            if let Some(target_w) = IntWidth::from_type_name(&path[0]) {
+                if member == "from" || member == "try_from" {
+                    if !type_args.is_empty() {
+                        self.emit_invalid_path_type_args(
+                            &path[0],
+                            "no type arguments",
+                            type_args.len(),
+                            span,
+                        );
+                        return None;
+                    }
+                    if args.len() != 1 {
+                        self.diags.push(
+                            Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
+                                .with_arg("callee", format!("{}::{member}", path[0]))
+                                .with_arg("expected", "1")
+                                .with_arg("found", args.len().to_string()),
+                        );
+                        return None;
+                    }
+                    let (aty, _) = self.check_expr(&args[0], env, ctx, None)?;
+                    let Ty::Int { width: src_w, .. } = aty else {
                         self.diags.push(
                             Diagnostic::error_key(
-                                "E_LOSSY_CONVERSION",
-                                "E_LOSSY_CONVERSION.msg",
+                                "E_TYPE_MISMATCH",
+                                "E_TYPE_MISMATCH.assign.msg",
                                 &self.file,
-                                span,
+                                args[0].span,
                             )
-                            .with_arg("src", src_w.jian_name())
-                            .with_arg("dst", target_w.jian_name())
-                            .with_hint_key("E_LOSSY_CONVERSION.hint"),
+                            .with_arg("context", format!("{}::{member}", path[0]))
+                            .with_arg("expected", "integer")
+                            .with_arg("found", self.fmt_ty(&aty)),
                         );
+                        return None;
+                    };
+                    let tgt = Ty::Int {
+                        width: target_w,
+                        range: None,
+                    };
+                    if member == "from" {
+                        if !target_w.is_lossless_from(src_w) {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_LOSSY_CONVERSION",
+                                    "E_LOSSY_CONVERSION.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("src", src_w.jian_name())
+                                .with_arg("dst", target_w.jian_name())
+                                .with_hint_key("E_LOSSY_CONVERSION.hint"),
+                            );
+                        }
+                        return Some((tgt, vec![]));
+                    } else {
+                        return Some((Ty::Option(Box::new(tgt)), vec![]));
                     }
-                    return Some((tgt, vec![]));
-                } else {
-                    return Some((Ty::Option(Box::new(tgt)), vec![]));
                 }
             }
         }
 
-        // 4. 定点单位构造器 `Unit::from_raw(i64)` / `Unit::from_int(i64)`
-        if let Some(u) = self.info.units.get(type_name).cloned() {
-            if member == "from_raw" || member == "from_int" {
-                if !type_args.is_empty() {
-                    self.emit_invalid_path_type_args(
-                        type_name,
-                        "no type arguments",
-                        type_args.len(),
-                        span,
+        // 4. 内置定点单位构造器 `Price::from_raw(i64)` 等
+        if path.len() == 2 && matches!(path[0].as_str(), "Price" | "Qty" | "Notional") {
+            if let Some(u) = self.info.units.get(&path[0]).cloned() {
+                if member == "from_raw" || member == "from_int" {
+                    if !type_args.is_empty() {
+                        self.emit_invalid_path_type_args(
+                            &path[0],
+                            "no type arguments",
+                            type_args.len(),
+                            span,
+                        );
+                        return None;
+                    }
+                    if args.len() != 1 {
+                        self.diags.push(
+                            Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
+                                .with_arg("callee", format!("{}::{member}", path[0]))
+                                .with_arg("expected", "1")
+                                .with_arg("found", args.len().to_string()),
+                        );
+                        return None;
+                    }
+                    if let Some((aty, _)) = self.check_expr(&args[0], env, ctx, Some(&Ty::i64())) {
+                        self.check_assignable(&Ty::i64(), &aty, &args[0], args[0].span, member);
+                    }
+                    self.info.resolved_paths.insert(
+                        expr_id,
+                        ResolvedPathTarget::BuiltinAssoc(u.name.clone(), member.to_string()),
                     );
-                    return None;
+                    let u_ty = Ty::Fixed {
+                        name: u.name,
+                        scale: u.scale,
+                        range: None,
+                    };
+                    return if member == "from_raw" {
+                        Some((u_ty, vec![]))
+                    } else {
+                        Some((Ty::Option(Box::new(u_ty)), vec![]))
+                    };
                 }
-                if args.len() != 1 {
-                    self.diags.push(
-                        Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
-                            .with_arg("callee", format!("{type_name}::{member}"))
-                            .with_arg("expected", "1")
-                            .with_arg("found", args.len().to_string()),
-                    );
-                    return None;
-                }
-                if let Some((aty, _)) = self.check_expr(&args[0], env, ctx, Some(&Ty::i64())) {
-                    self.check_assignable(&Ty::i64(), &aty, &args[0], args[0].span, member);
-                }
-                let u_ty = Ty::Fixed {
-                    name: u.name,
-                    scale: u.scale,
-                    range: None,
-                };
-                return if member == "from_raw" {
-                    Some((u_ty, vec![]))
-                } else {
-                    Some((Ty::Option(Box::new(u_ty)), vec![]))
-                };
             }
         }
 
         // 5. FixedStr<N>::empty() / from_str(Str) / from_ascii(Slice<U8>)
-        if type_name == "FixedStr" {
+        if path.len() == 2 && path[0] == "FixedStr" {
             let cap_opt = if !type_args.is_empty() {
                 match type_args {
                     [PathArg::ConstInt(n, csp)] => {
@@ -4513,7 +5786,7 @@ impl Checker {
         }
 
         // 6. RingBuf<T, N>::new()
-        if type_name == "RingBuf" && member == "new" {
+        if path.len() == 2 && path[0] == "RingBuf" && member == "new" {
             let (elem_ty, cap) = if !type_args.is_empty() {
                 match type_args {
                     [PathArg::Type(tr), PathArg::ConstInt(n, csp)] => {
@@ -4566,77 +5839,142 @@ impl Checker {
                         .with_arg("found", args.len().to_string()),
                 );
             }
-            if elem_ty.contains_slice(&self.info.structs, &self.info.enums) {
-                self.emit_slice_escape(span);
-            }
+            self.check_no_view_escape(&elem_ty, span);
+            self.check_container_elem_not_linear(&elem_ty, span);
+            self.check_hotfix_no_direct_state_value(&elem_ty, span);
             let rb = Ty::RingBuf(Box::new(elem_ty), cap);
             self.check_stack_size(&rb, span);
             return Some((rb, vec![]));
         }
 
-        // 7. 用户枚举元组变体构造 `Enum::Variant(args...)`
-        if let Some(ed) = self.info.enums.get(type_name).cloned() {
-            if !type_args.is_empty() {
-                self.emit_invalid_path_type_args(
-                    type_name,
-                    "no type arguments",
-                    type_args.len(),
-                    span,
-                );
-                return None;
-            }
-            let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_UNKNOWN_VARIANT",
-                        "E_UNKNOWN_VARIANT.msg",
-                        &self.file,
-                        span,
-                    )
-                    .with_arg("enum_name", type_name)
-                    .with_arg("variant", member),
-                );
-                return None;
-            };
-            let EnumVariantDefKind::Tuple(ref field_tys) = v.kind else {
-                self.diags.push(
-                    Diagnostic::error_key(
-                        "E_TYPE_MISMATCH",
-                        "E_TYPE_MISMATCH.assign.msg",
-                        &self.file,
-                        span,
-                    )
-                    .with_arg("context", format!("{type_name}::{member}"))
-                    .with_arg("expected", "tuple variant")
-                    .with_arg("found", "non-tuple variant"),
-                );
-                return None;
-            };
-            if args.len() != field_tys.len() {
-                self.diags.push(
-                    Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
-                        .with_arg("callee", format!("{type_name}::{member}"))
-                        .with_arg("expected", field_tys.len().to_string())
-                        .with_arg("found", args.len().to_string()),
-                );
-            }
-            let mut seq_ctx = ctx.clone();
-            for (i, arg) in args.iter().enumerate() {
-                let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
-                let exp_f = field_tys.get(i);
-                if let Some((aty, aroots)) = self.check_expr(arg, env, &arg_ctx, exp_f) {
-                    if let Some(fty) = exp_f {
-                        self.check_assignable(fty, &aty, arg, arg.span, member);
+        // 7. 用户自定义 unit 构造器或枚举元组变体（支持 2 段 `T::m` 与 3 段 `alias::T::m`）
+        if path.len() == 2 || path.len() == 3 {
+            let head = &path[..path.len() - 1];
+            let before_diags = self.diags.len();
+            if let Some((sym_key, kind)) = self.resolve_symbol_head(head, span) {
+                match kind {
+                    SymKind::Unit if member == "from_raw" || member == "from_int" => {
+                        if !type_args.is_empty() {
+                            self.emit_invalid_path_type_args(
+                                &head_str,
+                                "no type arguments",
+                                type_args.len(),
+                                span,
+                            );
+                            return None;
+                        }
+                        if args.len() != 1 {
+                            self.diags.push(
+                                Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
+                                    .with_arg("callee", format!("{head_str}::{member}"))
+                                    .with_arg("expected", "1")
+                                    .with_arg("found", args.len().to_string()),
+                            );
+                            return None;
+                        }
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, ctx, Some(&Ty::i64()))
+                        {
+                            self.check_assignable(&Ty::i64(), &aty, &args[0], args[0].span, member);
+                        }
+                        let u = self.info.units.get(&sym_key)?.clone();
+                        self.info.resolved_paths.insert(
+                            expr_id,
+                            ResolvedPathTarget::BuiltinAssoc(u.name.clone(), member.to_string()),
+                        );
+                        let u_ty = Ty::Fixed {
+                            name: u.name,
+                            scale: u.scale,
+                            range: None,
+                        };
+                        return if member == "from_raw" {
+                            Some((u_ty, vec![]))
+                        } else {
+                            Some((Ty::Option(Box::new(u_ty)), vec![]))
+                        };
                     }
-                    self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
+                    SymKind::Enum => {
+                        if !type_args.is_empty() {
+                            self.emit_invalid_path_type_args(
+                                &head_str,
+                                "no type arguments",
+                                type_args.len(),
+                                span,
+                            );
+                            return None;
+                        }
+                        let ed = self.info.enums.get(&sym_key)?.clone();
+                        let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_UNKNOWN_VARIANT",
+                                    "E_UNKNOWN_VARIANT.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("enum_name", self.display_key(&sym_key))
+                                .with_arg("variant", member),
+                            );
+                            return None;
+                        };
+                        let EnumVariantDefKind::Tuple(ref field_tys) = v.kind else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_MISMATCH",
+                                    "E_TYPE_MISMATCH.assign.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg(
+                                    "context",
+                                    format!("{}::{member}", self.display_key(&sym_key)),
+                                )
+                                .with_arg("expected", "tuple variant")
+                                .with_arg("found", "non-tuple variant"),
+                            );
+                            return None;
+                        };
+                        if args.len() != field_tys.len() {
+                            self.diags.push(
+                                Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
+                                    .with_arg(
+                                        "callee",
+                                        format!("{}::{member}", self.display_key(&sym_key)),
+                                    )
+                                    .with_arg("expected", field_tys.len().to_string())
+                                    .with_arg("found", args.len().to_string()),
+                            );
+                        }
+                        let mut seq_ctx = ctx.clone();
+                        for (i, arg) in args.iter().enumerate() {
+                            let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &args[i + 1..]);
+                            let exp_f = field_tys.get(i);
+                            if let Some((aty, aroots)) = self.check_expr(arg, env, &arg_ctx, exp_f)
+                            {
+                                if let Some(fty) = exp_f {
+                                    self.check_assignable(fty, &aty, arg, arg.span, member);
+                                }
+                                self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
+                            }
+                        }
+                        let res_ty = Ty::Enum(sym_key.clone());
+                        self.check_hotfix_no_direct_state_value(&res_ty, span);
+                        self.info.resolved_paths.insert(
+                            expr_id,
+                            ResolvedPathTarget::EnumVariant(sym_key, member.to_string()),
+                        );
+                        return Some((res_ty, vec![]));
+                    }
+                    _ => {}
                 }
+            } else if self.diags.len() > before_diags {
+                return None;
             }
-            return Some((Ty::Enum(type_name.to_string()), vec![]));
         }
 
         self.diags.push(
             Diagnostic::error_key("E_UNKNOWN_METHOD", "E_UNKNOWN_METHOD.msg", &self.file, span)
-                .with_arg("ty", type_name)
+                .with_arg("ty", head_str)
                 .with_arg("method", member),
         );
         None
@@ -4645,9 +5983,9 @@ impl Checker {
     #[allow(clippy::too_many_arguments)]
     fn check_path_struct(
         &mut self,
-        type_name: &str,
+        expr_id: usize,
+        path: &[String],
         type_args: &[PathArg],
-        member: &str,
         fields: &[(String, Expr, Span)],
         span: Span,
         env: &HashMap<String, VarEntry>,
@@ -4655,94 +5993,357 @@ impl Checker {
     ) -> ExprCheckRes {
         if !type_args.is_empty() {
             self.emit_invalid_path_type_args(
-                type_name,
+                &path.join("::"),
                 "no type arguments",
                 type_args.len(),
                 span,
             );
             return None;
         }
-        let Some(ed) = self.info.enums.get(type_name).cloned() else {
-            self.diags.push(
-                Diagnostic::error_key(
-                    "E_UNKNOWN_VARIANT",
-                    "E_UNKNOWN_VARIANT.msg",
-                    &self.file,
-                    span,
-                )
-                .with_arg("enum_name", type_name)
-                .with_arg("variant", member),
-            );
-            return None;
+
+        // Case 1: 2 段 `alias::Struct { ... }` 或 `alias::StateBlock { ... }`
+        if path.len() == 2 && self.scope.imported_mods.contains_key(&path[0]) {
+            let before_diags = self.diags.len();
+            if let Some((sym_key, kind)) = self.resolve_symbol_head(path, span) {
+                match kind {
+                    SymKind::Struct => {
+                        return self.check_struct_or_state_ctor(
+                            expr_id, &sym_key, false, fields, span, env, ctx,
+                        );
+                    }
+                    SymKind::StateBlock => {
+                        return self.check_struct_or_state_ctor(
+                            expr_id, &sym_key, true, fields, span, env, ctx,
+                        );
+                    }
+                    _ => {}
+                }
+            } else if self.diags.len() > before_diags {
+                return None;
+            }
+        }
+
+        // Case 2: 3~4 段 `Order::Event::Ev { ... }` / `Order::Error::Err { ... }`（含 `alias::` 前缀）
+        if (path.len() == 3 && matches!(path[1].as_str(), "Event" | "Error"))
+            || (path.len() == 4 && matches!(path[2].as_str(), "Event" | "Error"))
+        {
+            let head = &path[..path.len() - 2];
+            let sub_ns = path[path.len() - 2].as_str();
+            let variant_name = path[path.len() - 1].as_str();
+            let before_diags = self.diags.len();
+            if let Some((sm_key, SymKind::StateMachine)) = self.resolve_symbol_head(head, span) {
+                let sm = self.info.state_machines.get(&sm_key)?.clone();
+                if sub_ns == "Event" {
+                    let Some((_, ev_fields)) = sm.events.iter().find(|(n, _)| n == variant_name)
+                    else {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_SM_UNKNOWN_EVENT",
+                                "E_SM_UNKNOWN_EVENT.on.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("sm", self.display_key(&sm_key))
+                            .with_arg("event", variant_name),
+                        );
+                        return None;
+                    };
+                    let owner = format!("{}::Event::{variant_name}", self.display_key(&sm_key));
+                    self.check_named_field_inits(&owner, ev_fields, None, fields, span, env, ctx);
+                    self.info.resolved_paths.insert(
+                        expr_id,
+                        ResolvedPathTarget::StateMachineEventCtor(
+                            sm_key.clone(),
+                            variant_name.to_string(),
+                        ),
+                    );
+                    return Some((Ty::StateMachineEvent(sm_key), vec![]));
+                } else {
+                    let err_fields: Vec<(String, Ty)> = match variant_name {
+                        "Denied" | "NoMatchingGuard" => vec![
+                            ("state".to_string(), Ty::Str),
+                            ("event".to_string(), Ty::Str),
+                        ],
+                        "TerminalState" => vec![("state".to_string(), Ty::Str)],
+                        _ => {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_UNKNOWN_VARIANT",
+                                    "E_UNKNOWN_VARIANT.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("enum_name", format!("{}::Error", self.display_key(&sm_key)))
+                                .with_arg("variant", variant_name),
+                            );
+                            return None;
+                        }
+                    };
+                    let owner = format!("{}::Error::{variant_name}", self.display_key(&sm_key));
+                    self.check_named_field_inits(&owner, &err_fields, None, fields, span, env, ctx);
+                    self.info.resolved_paths.insert(
+                        expr_id,
+                        ResolvedPathTarget::StateMachineErrorCtor(
+                            sm_key.clone(),
+                            variant_name.to_string(),
+                        ),
+                    );
+                    return Some((Ty::StateMachineError(sm_key), vec![]));
+                }
+            } else if self.diags.len() > before_diags {
+                return None;
+            }
+        }
+
+        // Case 3: 2~3 段 `Enum::Var { ... }` 或 `Order::InitState { ... }`（含 `alias::` 前缀）
+        if path.len() == 2 || path.len() == 3 {
+            let member = path.last().unwrap().as_str();
+            let head = &path[..path.len() - 1];
+            let before_diags = self.diags.len();
+            if let Some((sym_key, kind)) = self.resolve_symbol_head(head, span) {
+                match kind {
+                    SymKind::Enum => {
+                        let ed = self.info.enums.get(&sym_key)?.clone();
+                        let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_UNKNOWN_VARIANT",
+                                    "E_UNKNOWN_VARIANT.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("enum_name", self.display_key(&sym_key))
+                                .with_arg("variant", member),
+                            );
+                            return None;
+                        };
+                        let EnumVariantDefKind::Struct(ref expected_fields) = v.kind else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_TYPE_MISMATCH",
+                                    "E_TYPE_MISMATCH.assign.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg(
+                                    "context",
+                                    format!("{}::{member}", self.display_key(&sym_key)),
+                                )
+                                .with_arg("expected", "struct variant")
+                                .with_arg("found", "non-struct variant"),
+                            );
+                            return None;
+                        };
+                        let owner = format!("{}::{member}", self.display_key(&sym_key));
+                        self.check_named_field_inits(
+                            &owner,
+                            expected_fields,
+                            None,
+                            fields,
+                            span,
+                            env,
+                            ctx,
+                        );
+                        let res_ty = Ty::Enum(sym_key.clone());
+                        self.check_hotfix_no_direct_state_value(&res_ty, span);
+                        self.info.resolved_paths.insert(
+                            expr_id,
+                            ResolvedPathTarget::EnumVariant(sym_key, member.to_string()),
+                        );
+                        return Some((res_ty, vec![]));
+                    }
+                    SymKind::StateMachine => {
+                        let sm = self.info.state_machines.get(&sym_key)?.clone();
+                        let dn = self.display_key(&sym_key);
+                        if self.scope.module_kind == ModuleKind::Hotfix {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_HOTFIX_STATEFUL",
+                                    "E_HOTFIX_STATEFUL.construct.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("name", format!("{dn}::{member}")),
+                            );
+                        }
+                        let Some((_, st_fields, _)) = sm.states.iter().find(|(n, _, _)| n == member)
+                        else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_SM_UNKNOWN_STATE",
+                                    "E_SM_UNKNOWN_STATE.from.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("sm", &dn)
+                                .with_arg("state", member),
+                            );
+                            return None;
+                        };
+                        if member != sm.initial_state {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_SM_NON_INITIAL_CONSTRUCT",
+                                    "E_SM_NON_INITIAL_CONSTRUCT.msg",
+                                    &self.file,
+                                    span,
+                                )
+                                .with_arg("sm", &dn)
+                                .with_arg("state", member),
+                            );
+                        }
+                        let owner = format!("{dn}::{member}");
+                        self.check_named_field_inits(&owner, st_fields, None, fields, span, env, ctx);
+                        self.info.resolved_paths.insert(
+                            expr_id,
+                            ResolvedPathTarget::StateMachineInit(
+                                sym_key.clone(),
+                                member.to_string(),
+                            ),
+                        );
+                        return Some((Ty::StateMachine(sym_key), vec![]));
+                    }
+                    _ => {}
+                }
+            } else if self.diags.len() > before_diags {
+                return None;
+            }
+        }
+
+        let member = path.last().map_or("", String::as_str);
+        let head = if path.len() > 1 {
+            path[..path.len() - 1].join("::")
+        } else {
+            String::new()
         };
-        let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
-            self.diags.push(
-                Diagnostic::error_key(
-                    "E_UNKNOWN_VARIANT",
-                    "E_UNKNOWN_VARIANT.msg",
-                    &self.file,
-                    span,
-                )
-                .with_arg("enum_name", type_name)
-                .with_arg("variant", member),
-            );
-            return None;
-        };
-        let EnumVariantDefKind::Struct(ref expected_fields) = v.kind else {
-            self.diags.push(
-                Diagnostic::error_key(
-                    "E_TYPE_MISMATCH",
-                    "E_TYPE_MISMATCH.assign.msg",
-                    &self.file,
-                    span,
-                )
-                .with_arg("context", format!("{type_name}::{member}"))
-                .with_arg("expected", "struct variant")
-                .with_arg("found", "non-struct variant"),
-            );
-            return None;
-        };
-        let owner = format!("{type_name}::{member}");
-        self.check_named_field_inits(&owner, expected_fields, fields, span, env, ctx);
-        Some((Ty::Enum(type_name.to_string()), vec![]))
+        self.diags.push(
+            Diagnostic::error_key(
+                "E_UNKNOWN_VARIANT",
+                "E_UNKNOWN_VARIANT.msg",
+                &self.file,
+                span,
+            )
+            .with_arg("enum_name", head)
+            .with_arg("variant", member),
+        );
+        None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_struct_lit(
         &mut self,
+        expr_id: usize,
         name: &str,
         fields: &[(String, Expr, Span)],
         span: Span,
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
     ) -> ExprCheckRes {
-        let Some(sd) = self.info.structs.get(name).cloned() else {
-            self.diags.push(
-                Diagnostic::error_key(
-                    "E_PARSE_UNKNOWN_TYPE",
-                    "E_PARSE_UNKNOWN_TYPE.msg",
-                    &self.file,
-                    span,
-                )
-                .with_arg("ty", name),
-            );
+        let before_diags = self.diags.len();
+        if let Some((sym_key, kind)) =
+            self.resolve_symbol_head(std::slice::from_ref(&name.to_string()), span)
+        {
+            match kind {
+                SymKind::Struct => {
+                    return self.check_struct_or_state_ctor(
+                        expr_id, &sym_key, false, fields, span, env, ctx,
+                    );
+                }
+                SymKind::StateBlock => {
+                    return self.check_struct_or_state_ctor(
+                        expr_id, &sym_key, true, fields, span, env, ctx,
+                    );
+                }
+                _ => {}
+            }
+        } else if self.diags.len() > before_diags {
             return None;
-        };
-        self.check_named_field_inits(name, &sd.fields, fields, span, env, ctx);
-        Some((Ty::Struct(name.to_string()), vec![]))
+        }
+        self.diags.push(
+            Diagnostic::error_key(
+                "E_PARSE_UNKNOWN_TYPE",
+                "E_PARSE_UNKNOWN_TYPE.msg",
+                &self.file,
+                span,
+            )
+            .with_arg("ty", name),
+        );
+        None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_struct_or_state_ctor(
+        &mut self,
+        expr_id: usize,
+        key: &str,
+        is_state_block: bool,
+        fields: &[(String, Expr, Span)],
+        span: Span,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+    ) -> ExprCheckRes {
+        let dn = self.display_key(key);
+        if is_state_block {
+            if self.scope.module_kind == ModuleKind::Hotfix {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_HOTFIX_STATEFUL",
+                        "E_HOTFIX_STATEFUL.construct.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("name", &dn),
+                );
+            }
+            let sb = self.info.state_blocks.get(key)?.clone();
+            self.check_named_field_inits(
+                &dn,
+                &sb.fields,
+                Some((key, &sb.field_vis)),
+                fields,
+                span,
+                env,
+                ctx,
+            );
+            self.info
+                .resolved_paths
+                .insert(expr_id, ResolvedPathTarget::StateBlockCtor(key.to_string()));
+            Some((Ty::StateBlock(key.to_string()), vec![]))
+        } else {
+            let sd = self.info.structs.get(key)?.clone();
+            let res_ty = Ty::Struct(key.to_string());
+            self.check_hotfix_no_direct_state_value(&res_ty, span);
+            self.check_named_field_inits(
+                &dn,
+                &sd.fields,
+                Some((key, &sd.field_vis)),
+                fields,
+                span,
+                env,
+                ctx,
+            );
+            self.info
+                .resolved_paths
+                .insert(expr_id, ResolvedPathTarget::StructCtor(key.to_string()));
+            Some((res_ty, vec![]))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_named_field_inits(
         &mut self,
         owner: &str,
         expected_fields: &[(String, Ty)],
+        field_vis_owner: Option<(&str, &[Visibility])>,
         inits: &[(String, Expr, Span)],
         span: Span,
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
     ) {
-        let exp_map: HashMap<&str, &Ty> = expected_fields
+        let exp_map: HashMap<&str, (usize, &Ty)> = expected_fields
             .iter()
-            .map(|(n, t)| (n.as_str(), t))
+            .enumerate()
+            .map(|(idx, (n, t))| (n.as_str(), (idx, t)))
             .collect();
         let mut seen = HashSet::new();
         let mut seq_ctx = ctx.clone();
@@ -4760,7 +6361,7 @@ impl Checker {
                 );
                 continue;
             }
-            let Some(ety) = exp_map.get(fname.as_str()).copied() else {
+            let Some(&(idx, ety)) = exp_map.get(fname.as_str()) else {
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_STRUCT_EXTRA_FIELD",
@@ -4773,6 +6374,10 @@ impl Checker {
                 );
                 continue;
             };
+            if let Some((owner_key, vis_slice)) = field_vis_owner {
+                let fvis = vis_slice.get(idx).copied().unwrap_or(Visibility::Pub);
+                self.check_field_visibility(owner_key, fname, fvis, *fspan);
+            }
             let rest: Vec<&Expr> = inits[i + 1..].iter().map(|(_, e, _)| e).collect();
             let f_ctx = self.ctx_with_extra_expr_refs(&seq_ctx, env, &rest);
             if let Some((vty, vroots)) = self.check_expr(fexpr, env, &f_ctx, Some(ety)) {
@@ -4780,8 +6385,12 @@ impl Checker {
                 self.freeze_if_slice(&mut seq_ctx, &vty, &vroots);
             }
         }
-        for (req_name, _) in expected_fields {
+        for (idx, (req_name, _)) in expected_fields.iter().enumerate() {
             if !seen.contains(req_name.as_str()) {
+                if let Some((owner_key, vis_slice)) = field_vis_owner {
+                    let fvis = vis_slice.get(idx).copied().unwrap_or(Visibility::Pub);
+                    self.check_field_visibility(owner_key, req_name, fvis, span);
+                }
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_STRUCT_MISSING_FIELD",
@@ -4811,12 +6420,19 @@ impl Checker {
         if let Some(ref tail) = blk.tail {
             let mut tail_ctx = inner_ctx.clone();
             self.sync_env_active_slices(&inner_env, &mut tail_ctx.active_slices);
-            let (ty, roots) = self.check_expr(tail, &inner_env, &tail_ctx, expected)?;
-            // 任何借用块内局部变量的 Slice/Option<Slice> 均不得作为值块结果逃逸到外层作用域
-            if ty.contains_slice(&self.info.structs, &self.info.enums)
-                && roots.iter().any(|(_, _, d)| *d > ctx.scope_depth)
-            {
-                self.emit_slice_escape(blk.span);
+            let (ty, mut roots) = self.check_expr(tail, &inner_env, &tail_ctx, expected)?;
+            // 任何借用块内局部变量或块内临时右值的 Slice / StateView 均不得作为值块结果逃逸到外层作用域，报错后立即剥离深层根防重复诊断
+            if let Some(vk) = self.type_view_kind(&ty) {
+                if roots.iter().any(|(_, _, d)| *d > ctx.scope_depth) {
+                    match vk {
+                        ViewKind::StateView => {
+                            let sk = self.extract_first_state_view_key(&ty).unwrap_or_default();
+                            self.emit_state_view_escape(&sk, blk.span);
+                        }
+                        ViewKind::Slice => self.emit_slice_escape(blk.span),
+                    }
+                    roots.retain(|(_, _, d)| *d <= ctx.scope_depth);
+                }
             }
             Some((ty, roots))
         } else if stmts_diverge {
@@ -4845,7 +6461,7 @@ impl Checker {
                         &self.file,
                         node.cond.span,
                     )
-                    .with_expected_found("Bool", cty.to_string()),
+                    .with_expected_found("Bool", self.fmt_ty(&cty)),
                 );
             }
         }
@@ -4860,12 +6476,27 @@ impl Checker {
             return None;
         };
 
+        let pre_moves = self.move_states.clone();
         let then_res = self.check_value_block(&node.then_block, env, ctx, expected);
+        let then_moves = self.move_states.clone();
+        self.move_states = pre_moves.clone();
+
         let else_res = match eb.as_ref() {
             ElseBranch::Block(b) => self.check_value_block(b, env, ctx, expected),
             ElseBranch::ElseIf(inner) => self.check_if_expr(inner, env, ctx, expected),
         };
+        let else_moves = self.move_states.clone();
+
         let ((tty, mut troots), (ety, eroots)) = (then_res?, else_res?);
+        let then_div = tty == Ty::Never;
+        let else_div = ety == Ty::Never;
+        self.move_states = match (then_div, else_div) {
+            (false, false) => merge_move_maps(&then_moves, &else_moves),
+            (false, true) => then_moves,
+            (true, false) => else_moves,
+            (true, true) => pre_moves,
+        };
+
         troots.extend(eroots);
         if let Some(ex) = expected {
             let then_expr = node.then_block.tail.as_deref().unwrap_or(&node.cond);
@@ -4906,17 +6537,40 @@ impl Checker {
         let vis = Self::visible_var_ids(env);
         let mut scrut_ctx = ctx.clone();
         collect_read_var_ids_in_match_arms(arms, &vis, &mut scrut_ctx.future_reads);
-        let Some((scrut_ty, scrut_roots)) = self.check_expr(scrutinee, env, &scrut_ctx, None) else {
+
+        // 预判被匹配位置表达式是否为“全只读 Move 匹配”（若是则借用不消费，支持热更只读解构 `StateView` 下状态机）
+        let consume_scrut = match self.peek_place_ty(scrutinee, env, ctx) {
+            Some(pt) if pt.ownership_kind(self.tables()).is_move() => {
+                self.match_arms_bind_any_move(&pt, arms)
+            }
+            _ => true,
+        };
+        let Some((scrut_ty, scrut_roots)) =
+            self.check_expr_mode(scrutinee, env, &scrut_ctx, None, consume_scrut)
+        else {
             return (None, vec![], false, false);
         };
+        let is_readonly_move = scrut_ty.ownership_kind(self.tables()).is_move()
+            && !self.match_arms_bind_any_move(&scrut_ty, arms);
+        if is_readonly_move {
+            self.info.readonly_matches.insert(match_id);
+        }
+        let readonly_freeze_roots = if is_readonly_move {
+            self.derive_view_roots(scrutinee, env, ctx)
+        } else {
+            vec![]
+        };
+
         let mut matrix: Vec<Vec<NormPat>> = Vec::new();
         let mut has_top_wildcard = false;
         let mut arm_ty_acc: Option<Ty> = None;
         let mut all_roots: SliceRoots = Vec::new();
         let mut all_arms_return = true;
         let mut all_arms_diverge = true;
+        let pre_arm_moves = self.move_states.clone();
+        let mut surviving_arm_moves: Vec<HashMap<usize, MoveState>> = Vec::new();
 
-        for arm in arms {
+        for (arm_idx, arm) in arms.iter().enumerate() {
             let mut first_binds: Option<BTreeMap<String, Ty>> = None;
             let mut norm_alts = Vec::new();
             for pat in &arm.patterns {
@@ -4924,7 +6578,6 @@ impl Checker {
                     has_top_wildcard = true;
                 }
                 let mut binds = BTreeMap::new();
-                // 向模式检查保留完整精化类型（如 Bps<0..=1000>、I32<1..=10>），仅在标量字面量模式求值时剥离精化区间
                 let np = self.check_pattern(pat, &scrut_ty, &mut binds);
                 if let Some(ref fb) = first_binds {
                     if bindings_signature(fb) != bindings_signature(&binds) {
@@ -4950,8 +6603,7 @@ impl Checker {
                 &matrix,
                 std::slice::from_ref(&arm_pat),
                 std::slice::from_ref(&scrut_ty),
-                &self.info.structs,
-                &self.info.enums,
+                self.tables(),
             ) {
                 self.diags.push(Diagnostic::warning_key(
                     "W_MATCH_UNREACHABLE_ARM",
@@ -4962,16 +6614,36 @@ impl Checker {
             }
             matrix.push(vec![arm_pat]);
 
+            self.move_states = pre_arm_moves.clone();
             let mut arm_env = env.clone();
             let mut arm_ctx = ctx.clone();
             arm_ctx.scope_depth += 1;
+            if is_readonly_move {
+                for (rvid, rname, _) in &readonly_freeze_roots {
+                    if *rvid != 0 {
+                        arm_ctx
+                            .temp_frozen_roots
+                            .push((*rvid, rname.clone(), ViewKind::Slice));
+                    }
+                }
+            }
             if let Some(binds) = first_binds {
+                if is_readonly_move {
+                    let rebinds: Vec<(String, Ty)> =
+                        binds.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    if !rebinds.is_empty() {
+                        self.info
+                            .readonly_match_arm_rebinds
+                            .insert((match_id, arm_idx), rebinds);
+                    }
+                }
                 for (bname, bty) in binds {
                     let vid = self.alloc_var_id();
-                    let broots = if bty.contains_slice(&self.info.structs, &self.info.enums) {
+                    self.move_states.insert(vid, MoveState::Live);
+                    let broots = if let Some(vk) = self.type_view_kind(&bty) {
                         arm_ctx
                             .active_slices
-                            .insert(vid, (bname.clone(), scrut_roots.clone()));
+                            .insert(vid, (bname.clone(), vk, scrut_roots.clone()));
                         scrut_roots.clone()
                     } else {
                         vec![]
@@ -4989,18 +6661,38 @@ impl Checker {
                 }
             }
 
+            let mut arm_diverges = false;
             if is_expr {
                 if let Some((bty, broots)) =
                     self.check_expr(&arm.body, &arm_env, &arm_ctx, expected)
                 {
+                    if let Some(vk) = self.type_view_kind(&bty) {
+                        if broots.iter().any(|(_, _, d)| *d > ctx.scope_depth) {
+                            match vk {
+                                ViewKind::StateView => {
+                                    let sk = self
+                                        .extract_first_state_view_key(&bty)
+                                        .unwrap_or_default();
+                                    self.emit_state_view_escape(&sk, arm.body.span);
+                                }
+                                ViewKind::Slice => self.emit_slice_escape(arm.body.span),
+                            }
+                        }
+                    }
                     if bty != Ty::Never {
                         all_arms_return = false;
                         all_arms_diverge = false;
                         if let Some(ex) = expected {
                             self.check_assignable(ex, &bty, &arm.body, arm.span, "match arm");
                         }
+                    } else {
+                        arm_diverges = true;
                     }
-                    all_roots.extend(broots);
+                    all_roots.extend(
+                        broots
+                            .into_iter()
+                            .filter(|(_, _, d)| *d <= ctx.scope_depth),
+                    );
                     arm_ty_acc = Some(match arm_ty_acc {
                         None => bty,
                         Some(prev) => self.unify_branch_tys(&prev, &bty, arm.span, "match arm"),
@@ -5023,10 +6715,18 @@ impl Checker {
                             self.sync_env_active_slices(&arm_env, &mut tail_ctx.active_slices);
                             match self.check_expr(t, &arm_env, &tail_ctx, None) {
                                 Some((ty, roots)) => {
-                                    if ty.contains_slice(&self.info.structs, &self.info.enums)
-                                        && roots.iter().any(|(_, _, d)| *d > ctx.scope_depth)
-                                    {
-                                        self.emit_slice_escape(blk.span);
+                                    if let Some(vk) = self.type_view_kind(&ty) {
+                                        if roots.iter().any(|(_, _, d)| *d > ctx.scope_depth) {
+                                            match vk {
+                                                ViewKind::StateView => {
+                                                    let sk = self
+                                                        .extract_first_state_view_key(&ty)
+                                                        .unwrap_or_default();
+                                                    self.emit_state_view_escape(&sk, blk.span);
+                                                }
+                                                ViewKind::Slice => self.emit_slice_escape(blk.span),
+                                            }
+                                        }
                                     }
                                     let is_n = ty == Ty::Never;
                                     (Some(ty), is_n, is_n)
@@ -5043,6 +6743,8 @@ impl Checker {
                         }
                         if !(div || tail_diverges) {
                             all_arms_diverge = false;
+                        } else {
+                            arm_diverges = true;
                         }
                         if let Some(ty) = arm_ty {
                             arm_ty_acc = Some(match arm_ty_acc {
@@ -5059,6 +6761,8 @@ impl Checker {
                             if ty != Ty::Never {
                                 all_arms_return = false;
                                 all_arms_diverge = false;
+                            } else {
+                                arm_diverges = true;
                             }
                             arm_ty_acc = Some(match arm_ty_acc {
                                 None => ty,
@@ -5073,6 +6777,16 @@ impl Checker {
                     }
                 }
             }
+            if !arm_diverges {
+                surviving_arm_moves.push(self.move_states.clone());
+            }
+        }
+
+        if let Some(first) = surviving_arm_moves.into_iter().reduce(|acc, m| merge_move_maps(&acc, &m))
+        {
+            self.move_states = first;
+        } else {
+            self.move_states = pre_arm_moves;
         }
 
         // 穷尽性检验
@@ -5080,11 +6794,10 @@ impl Checker {
             &matrix,
             &[NormPat::Wild],
             std::slice::from_ref(&scrut_ty),
-            &self.info.structs,
-            &self.info.enums,
+            self.tables(),
         );
         if still_missing {
-            let missing = witness_missing(&matrix, &scrut_ty, &self.info.structs, &self.info.enums);
+            let missing = witness_missing(&matrix, &scrut_ty, self.tables());
             self.diags.push(
                 Diagnostic::error_key(
                     "E_MATCH_NON_EXHAUSTIVE",
@@ -5092,14 +6805,12 @@ impl Checker {
                     &self.file,
                     span,
                 )
-                .with_arg("ty", scrut_ty.to_string())
+                .with_arg("ty", self.fmt_ty(&scrut_ty))
                 .with_arg("missing", &missing)
                 .with_hint_key("E_MATCH_NON_EXHAUSTIVE.hint"),
             );
             all_arms_return = false;
-        } else if scrut_ty.contains_refinement(&self.info.structs, &self.info.enums)
-            && !has_top_wildcard
-        {
+        } else if scrut_ty.contains_refinement(self.tables()) && !has_top_wildcard {
             self.info.refined_match_needs_fallback.insert(match_id);
         }
 
@@ -5140,7 +6851,7 @@ impl Checker {
                         b.span,
                     )
                     .with_arg("context", "match pattern")
-                    .with_arg("expected", base_ty.to_string())
+                    .with_arg("expected", self.fmt_ty(&base_ty))
                     .with_arg("found", b.to_string()),
                 );
                 None
@@ -5180,7 +6891,7 @@ impl Checker {
                             pat.span,
                         )
                         .with_arg("context", "match pattern")
-                        .with_arg("expected", base_ty.to_string())
+                        .with_arg("expected", self.fmt_ty(base_ty))
                         .with_arg("found", "Bool"),
                     );
                     return NormPat::Wild;
@@ -5214,46 +6925,52 @@ impl Checker {
                 }
                 NormPat::Range(lo, hi)
             }
-            PatternKind::VariantUnit { enum_name, variant } => {
-                if enum_name == "Option" && variant == "None" {
+            PatternKind::VariantUnit { path } => {
+                if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
                     if !matches!(base_ty, Ty::Option(_)) {
                         self.emit_pat_mismatch(base_ty, "Option::None", pat.span);
                         return NormPat::Wild;
                     }
                     return NormPat::Ctor("Option::None".to_string(), vec![]);
                 }
-                if let Ty::Enum(ename) = base_ty {
-                    if ename == enum_name {
-                        if let Some(ed) = self.info.enums.get(ename) {
-                            if let Some(v) = ed.variants.iter().find(|v| &v.name == variant) {
-                                if matches!(v.kind, EnumVariantDefKind::Unit) {
-                                    return NormPat::Ctor(format!("{ename}::{variant}"), vec![]);
+                if (path.len() == 2 || path.len() == 3) && matches!(base_ty, Ty::Enum(_)) {
+                    let Ty::Enum(ename) = base_ty else {
+                        unreachable!();
+                    };
+                    let head = &path[..path.len() - 1];
+                    let variant = path.last().unwrap().as_str();
+                    let before = self.diags.len();
+                    if let Some((key, SymKind::Enum)) = self.resolve_symbol_head(head, pat.span) {
+                        if &key == ename {
+                            if let Some(ed) = self.info.enums.get(ename) {
+                                if let Some(v) = ed.variants.iter().find(|v| v.name == variant) {
+                                    if matches!(v.kind, EnumVariantDefKind::Unit) {
+                                        return NormPat::Ctor(format!("{ename}::{variant}"), vec![]);
+                                    }
+                                } else {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_UNKNOWN_VARIANT",
+                                            "E_UNKNOWN_VARIANT.msg",
+                                            &self.file,
+                                            pat.span,
+                                        )
+                                        .with_arg("enum_name", self.display_key(ename))
+                                        .with_arg("variant", variant),
+                                    );
+                                    return NormPat::Wild;
                                 }
-                            } else {
-                                self.diags.push(
-                                    Diagnostic::error_key(
-                                        "E_UNKNOWN_VARIANT",
-                                        "E_UNKNOWN_VARIANT.msg",
-                                        &self.file,
-                                        pat.span,
-                                    )
-                                    .with_arg("enum_name", ename)
-                                    .with_arg("variant", variant),
-                                );
-                                return NormPat::Wild;
                             }
                         }
+                    } else if self.diags.len() > before {
+                        return NormPat::Wild;
                     }
                 }
-                self.emit_pat_mismatch(base_ty, &format!("{enum_name}::{variant}"), pat.span);
+                self.emit_pat_mismatch(base_ty, &path.join("::"), pat.span);
                 NormPat::Wild
             }
-            PatternKind::VariantTuple {
-                enum_name,
-                variant,
-                pats,
-            } => {
-                if enum_name == "Option" && variant == "Some" {
+            PatternKind::VariantTuple { path, pats } => {
+                if path.len() == 2 && path[0] == "Option" && path[1] == "Some" {
                     if let Ty::Option(inner) = base_ty {
                         if pats.len() != 1 {
                             self.diags.push(
@@ -5275,7 +6992,8 @@ impl Checker {
                     self.emit_pat_mismatch(base_ty, "Option::Some(...)", pat.span);
                     return NormPat::Wild;
                 }
-                if enum_name == "Result" && (variant == "Ok" || variant == "Err") {
+                if path.len() == 2 && path[0] == "Result" && (path[1] == "Ok" || path[1] == "Err") {
+                    let variant = path[1].as_str();
                     if let Ty::Result(ok, err) = base_ty {
                         if pats.len() != 1 {
                             self.diags.push(
@@ -5298,91 +7016,323 @@ impl Checker {
                     self.emit_pat_mismatch(base_ty, &format!("Result::{variant}(...)"), pat.span);
                     return NormPat::Wild;
                 }
-                if let Ty::Enum(ename) = base_ty {
-                    if ename == enum_name {
-                        if let Some(ed) = self.info.enums.get(ename).cloned() {
-                            if let Some(v) = ed.variants.iter().find(|v| &v.name == variant) {
-                                if let EnumVariantDefKind::Tuple(ref ftys) = v.kind {
-                                    if pats.len() != ftys.len() {
-                                        self.diags.push(
-                                            Diagnostic::error_key(
-                                                "E_ARG_COUNT",
-                                                "E_ARG_COUNT.fn.msg",
-                                                &self.file,
-                                                pat.span,
-                                            )
-                                            .with_arg("callee", format!("{ename}::{variant}"))
-                                            .with_arg("expected", ftys.len().to_string())
-                                            .with_arg("found", pats.len().to_string()),
-                                        );
-                                        return NormPat::Wild;
+                if (path.len() == 2 || path.len() == 3) && matches!(base_ty, Ty::Enum(_)) {
+                    let Ty::Enum(ename) = base_ty else {
+                        unreachable!();
+                    };
+                    let head = &path[..path.len() - 1];
+                    let variant = path.last().unwrap().as_str();
+                    let before = self.diags.len();
+                    if let Some((key, SymKind::Enum)) = self.resolve_symbol_head(head, pat.span) {
+                        if &key == ename {
+                            if let Some(ed) = self.info.enums.get(ename).cloned() {
+                                if let Some(v) = ed.variants.iter().find(|v| v.name == variant) {
+                                    if let EnumVariantDefKind::Tuple(ref ftys) = v.kind {
+                                        if pats.len() != ftys.len() {
+                                            self.diags.push(
+                                                Diagnostic::error_key(
+                                                    "E_ARG_COUNT",
+                                                    "E_ARG_COUNT.fn.msg",
+                                                    &self.file,
+                                                    pat.span,
+                                                )
+                                                .with_arg(
+                                                    "callee",
+                                                    format!("{}::{variant}", self.display_key(ename)),
+                                                )
+                                                .with_arg("expected", ftys.len().to_string())
+                                                .with_arg("found", pats.len().to_string()),
+                                            );
+                                            return NormPat::Wild;
+                                        }
+                                        let subs: Vec<NormPat> = pats
+                                            .iter()
+                                            .zip(ftys.iter())
+                                            .map(|(p, t)| self.check_pattern(p, t, binds))
+                                            .collect();
+                                        return NormPat::Ctor(format!("{ename}::{variant}"), subs);
                                     }
-                                    let subs: Vec<NormPat> = pats
-                                        .iter()
-                                        .zip(ftys.iter())
-                                        .map(|(p, t)| self.check_pattern(p, t, binds))
-                                        .collect();
-                                    return NormPat::Ctor(format!("{ename}::{variant}"), subs);
+                                } else {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_UNKNOWN_VARIANT",
+                                            "E_UNKNOWN_VARIANT.msg",
+                                            &self.file,
+                                            pat.span,
+                                        )
+                                        .with_arg("enum_name", self.display_key(ename))
+                                        .with_arg("variant", variant),
+                                    );
+                                    return NormPat::Wild;
                                 }
-                            } else {
-                                self.diags.push(
-                                    Diagnostic::error_key(
-                                        "E_UNKNOWN_VARIANT",
-                                        "E_UNKNOWN_VARIANT.msg",
-                                        &self.file,
-                                        pat.span,
-                                    )
-                                    .with_arg("enum_name", ename)
-                                    .with_arg("variant", variant),
-                                );
-                                return NormPat::Wild;
                             }
                         }
+                    } else if self.diags.len() > before {
+                        return NormPat::Wild;
                     }
                 }
-                self.emit_pat_mismatch(base_ty, &format!("{enum_name}::{variant}(...)"), pat.span);
+                self.emit_pat_mismatch(base_ty, &format!("{}(...)", path.join("::")), pat.span);
                 NormPat::Wild
             }
             PatternKind::VariantStruct {
-                enum_name,
-                variant,
+                path,
                 fields,
                 has_rest,
             } => {
-                if let Ty::Enum(ename) = base_ty {
-                    if ename == enum_name {
-                        if let Some(ed) = self.info.enums.get(ename).cloned() {
-                            if let Some(v) = ed.variants.iter().find(|v| &v.name == variant) {
-                                if let EnumVariantDefKind::Struct(ref decl_fields) = v.kind {
+                // 1. 2 段模块限定结构体 / 冷态块模式：`alias::Point { ... }` / `alias::Book { ... }`
+                if path.len() == 2 && self.scope.imported_mods.contains_key(&path[0]) {
+                    let before = self.diags.len();
+                    if let Some((key, kind)) = self.resolve_symbol_head(path, pat.span) {
+                        match (kind, base_ty) {
+                            (SymKind::Struct, Ty::Struct(sname)) if &key == sname => {
+                                if let Some(sd) = self.info.structs.get(sname).cloned() {
+                                    let dn = self.display_key(sname);
                                     let subs = self.check_struct_pat_fields(
-                                        &format!("{ename}::{variant}"),
-                                        decl_fields,
+                                        &dn,
+                                        &sd.fields,
+                                        Some((sname.as_str(), &sd.field_vis)),
                                         fields,
                                         *has_rest,
                                         pat.span,
                                         binds,
                                     );
-                                    return NormPat::Ctor(format!("{ename}::{variant}"), subs);
+                                    return NormPat::Ctor(sname.clone(), subs);
                                 }
-                            } else {
-                                self.diags.push(
-                                    Diagnostic::error_key(
-                                        "E_UNKNOWN_VARIANT",
-                                        "E_UNKNOWN_VARIANT.msg",
-                                        &self.file,
-                                        pat.span,
-                                    )
-                                    .with_arg("enum_name", ename)
-                                    .with_arg("variant", variant),
-                                );
-                                return NormPat::Wild;
                             }
+                            (SymKind::StateBlock, Ty::StateBlock(sname)) if &key == sname => {
+                                if let Some(sb) = self.info.state_blocks.get(sname).cloned() {
+                                    let dn = self.display_key(sname);
+                                    let subs = self.check_struct_pat_fields(
+                                        &dn,
+                                        &sb.fields,
+                                        Some((sname.as_str(), &sb.field_vis)),
+                                        fields,
+                                        *has_rest,
+                                        pat.span,
+                                        binds,
+                                    );
+                                    return NormPat::Ctor(sname.clone(), subs);
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if self.diags.len() > before {
+                        return NormPat::Wild;
+                    }
+                }
+
+                // 2. 枚举结构体变体模式（2~3 段）
+                if let Ty::Enum(ename) = base_ty {
+                    if path.len() == 2 || path.len() == 3 {
+                        let head = &path[..path.len() - 1];
+                        let variant = path.last().unwrap().as_str();
+                        let before = self.diags.len();
+                        if let Some((key, SymKind::Enum)) = self.resolve_symbol_head(head, pat.span)
+                        {
+                            if &key == ename {
+                                if let Some(ed) = self.info.enums.get(ename).cloned() {
+                                    if let Some(v) = ed.variants.iter().find(|v| v.name == variant)
+                                    {
+                                        if let EnumVariantDefKind::Struct(ref decl_fields) = v.kind
+                                        {
+                                            let owner =
+                                                format!("{}::{variant}", self.display_key(ename));
+                                            let subs = self.check_struct_pat_fields(
+                                                &owner,
+                                                decl_fields,
+                                                None,
+                                                fields,
+                                                *has_rest,
+                                                pat.span,
+                                                binds,
+                                            );
+                                            return NormPat::Ctor(
+                                                format!("{ename}::{variant}"),
+                                                subs,
+                                            );
+                                        }
+                                    } else {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_UNKNOWN_VARIANT",
+                                                "E_UNKNOWN_VARIANT.msg",
+                                                &self.file,
+                                                pat.span,
+                                            )
+                                            .with_arg("enum_name", self.display_key(ename))
+                                            .with_arg("variant", variant),
+                                        );
+                                        return NormPat::Wild;
+                                    }
+                                }
+                            }
+                        } else if self.diags.len() > before {
+                            return NormPat::Wild;
                         }
                     }
                 }
+
+                // 3. 一等状态机状态模式（2~3 段 `Order::Pending { ... }` / `alias::Order::Pending { ... }`）
+                if let Ty::StateMachine(sm_key) = base_ty {
+                    if path.len() == 2 || path.len() == 3 {
+                        let head = &path[..path.len() - 1];
+                        let st_name = path.last().unwrap().as_str();
+                        let before = self.diags.len();
+                        if let Some((key, SymKind::StateMachine)) =
+                            self.resolve_symbol_head(head, pat.span)
+                        {
+                            if &key == sm_key {
+                                if let Some(sm) = self.info.state_machines.get(sm_key).cloned() {
+                                    if let Some((_, decl_fields, _)) =
+                                        sm.states.iter().find(|(n, _, _)| n == st_name)
+                                    {
+                                        let owner =
+                                            format!("{}::{st_name}", self.display_key(sm_key));
+                                        let subs = self.check_struct_pat_fields(
+                                            &owner,
+                                            decl_fields,
+                                            None,
+                                            fields,
+                                            *has_rest,
+                                            pat.span,
+                                            binds,
+                                        );
+                                        return NormPat::Ctor(format!("{sm_key}::{st_name}"), subs);
+                                    } else {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_SM_UNKNOWN_STATE",
+                                                "E_SM_UNKNOWN_STATE.from.msg",
+                                                &self.file,
+                                                pat.span,
+                                            )
+                                            .with_arg("sm", self.display_key(sm_key))
+                                            .with_arg("state", st_name),
+                                        );
+                                        return NormPat::Wild;
+                                    }
+                                }
+                            }
+                        } else if self.diags.len() > before {
+                            return NormPat::Wild;
+                        }
+                    }
+                }
+
+                // 4. 一等状态机事件模式（3~4 段 `Order::Event::Fill { ... }`）
+                if let Ty::StateMachineEvent(sm_key) = base_ty {
+                    if (path.len() == 3 && path[1] == "Event")
+                        || (path.len() == 4 && path[2] == "Event")
+                    {
+                        let head = &path[..path.len() - 2];
+                        let ev_name = path.last().unwrap().as_str();
+                        let before = self.diags.len();
+                        if let Some((key, SymKind::StateMachine)) =
+                            self.resolve_symbol_head(head, pat.span)
+                        {
+                            if &key == sm_key {
+                                if let Some(sm) = self.info.state_machines.get(sm_key).cloned() {
+                                    if let Some((_, decl_fields)) =
+                                        sm.events.iter().find(|(n, _)| n == ev_name)
+                                    {
+                                        let owner = format!(
+                                            "{}::Event::{ev_name}",
+                                            self.display_key(sm_key)
+                                        );
+                                        let subs = self.check_struct_pat_fields(
+                                            &owner,
+                                            decl_fields,
+                                            None,
+                                            fields,
+                                            *has_rest,
+                                            pat.span,
+                                            binds,
+                                        );
+                                        return NormPat::Ctor(
+                                            format!("{sm_key}::Event::{ev_name}"),
+                                            subs,
+                                        );
+                                    } else {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_SM_UNKNOWN_EVENT",
+                                                "E_SM_UNKNOWN_EVENT.on.msg",
+                                                &self.file,
+                                                pat.span,
+                                            )
+                                            .with_arg("sm", self.display_key(sm_key))
+                                            .with_arg("event", ev_name),
+                                        );
+                                        return NormPat::Wild;
+                                    }
+                                }
+                            }
+                        } else if self.diags.len() > before {
+                            return NormPat::Wild;
+                        }
+                    }
+                }
+
+                // 5. 一等状态机错误模式（3~4 段 `Order::Error::Denied { ... }`）
+                if let Ty::StateMachineError(sm_key) = base_ty {
+                    if (path.len() == 3 && path[1] == "Error")
+                        || (path.len() == 4 && path[2] == "Error")
+                    {
+                        let head = &path[..path.len() - 2];
+                        let err_name = path.last().unwrap().as_str();
+                        let before = self.diags.len();
+                        if let Some((key, SymKind::StateMachine)) =
+                            self.resolve_symbol_head(head, pat.span)
+                        {
+                            if &key == sm_key {
+                                let decl_fields: Vec<(String, Ty)> = match err_name {
+                                    "Denied" | "NoMatchingGuard" => vec![
+                                        ("state".to_string(), Ty::Str),
+                                        ("event".to_string(), Ty::Str),
+                                    ],
+                                    "TerminalState" => vec![("state".to_string(), Ty::Str)],
+                                    _ => {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_UNKNOWN_VARIANT",
+                                                "E_UNKNOWN_VARIANT.msg",
+                                                &self.file,
+                                                pat.span,
+                                            )
+                                            .with_arg(
+                                                "enum_name",
+                                                format!("{}::Error", self.display_key(sm_key)),
+                                            )
+                                            .with_arg("variant", err_name),
+                                        );
+                                        return NormPat::Wild;
+                                    }
+                                };
+                                let owner =
+                                    format!("{}::Error::{err_name}", self.display_key(sm_key));
+                                let subs = self.check_struct_pat_fields(
+                                    &owner,
+                                    &decl_fields,
+                                    None,
+                                    fields,
+                                    *has_rest,
+                                    pat.span,
+                                    binds,
+                                );
+                                return NormPat::Ctor(
+                                    format!("{sm_key}::Error::{err_name}"),
+                                    subs,
+                                );
+                            }
+                        } else if self.diags.len() > before {
+                            return NormPat::Wild;
+                        }
+                    }
+                }
+
                 self.emit_pat_mismatch(
                     base_ty,
-                    &format!("{enum_name}::{variant} {{ ... }}"),
+                    &format!("{} {{ ... }}", path.join("::")),
                     pat.span,
                 );
                 NormPat::Wild
@@ -5392,20 +7342,45 @@ impl Checker {
                 fields,
                 has_rest,
             } => {
-                if let Ty::Struct(sname) = base_ty {
-                    if sname == struct_name {
-                        if let Some(sd) = self.info.structs.get(sname).cloned() {
-                            let subs = self.check_struct_pat_fields(
-                                sname,
-                                &sd.fields,
-                                fields,
-                                *has_rest,
-                                pat.span,
-                                binds,
-                            );
-                            return NormPat::Ctor(sname.clone(), subs);
+                let before = self.diags.len();
+                if let Some((key, kind)) =
+                    self.resolve_symbol_head(std::slice::from_ref(struct_name), pat.span)
+                {
+                    match (kind, base_ty) {
+                        (SymKind::Struct, Ty::Struct(sname)) if &key == sname => {
+                            if let Some(sd) = self.info.structs.get(sname).cloned() {
+                                let dn = self.display_key(sname);
+                                let subs = self.check_struct_pat_fields(
+                                    &dn,
+                                    &sd.fields,
+                                    Some((sname.as_str(), &sd.field_vis)),
+                                    fields,
+                                    *has_rest,
+                                    pat.span,
+                                    binds,
+                                );
+                                return NormPat::Ctor(sname.clone(), subs);
+                            }
                         }
+                        (SymKind::StateBlock, Ty::StateBlock(sname)) if &key == sname => {
+                            if let Some(sb) = self.info.state_blocks.get(sname).cloned() {
+                                let dn = self.display_key(sname);
+                                let subs = self.check_struct_pat_fields(
+                                    &dn,
+                                    &sb.fields,
+                                    Some((sname.as_str(), &sb.field_vis)),
+                                    fields,
+                                    *has_rest,
+                                    pat.span,
+                                    binds,
+                                );
+                                return NormPat::Ctor(sname.clone(), subs);
+                            }
+                        }
+                        _ => {}
                     }
+                } else if self.diags.len() > before {
+                    return NormPat::Wild;
                 }
                 self.emit_pat_mismatch(base_ty, &format!("{struct_name} {{ ... }}"), pat.span);
                 NormPat::Wild
@@ -5413,18 +7388,29 @@ impl Checker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_struct_pat_fields(
         &mut self,
         owner: &str,
         decl_fields: &[(String, Ty)],
+        field_vis_owner: Option<(&str, &[Visibility])>,
         pat_fields: &[(String, Pattern, Span)],
         has_rest: bool,
         span: Span,
         binds: &mut BTreeMap<String, Ty>,
     ) -> Vec<NormPat> {
-        let mut by_name: HashMap<&str, &Pattern> = HashMap::new();
+        let mut by_name: HashMap<&str, (&Pattern, Span)> = HashMap::new();
         for (fname, fpat, fspan) in pat_fields {
-            if !decl_fields.iter().any(|(dn, _)| dn == fname) {
+            if let Some((idx, _)) = decl_fields
+                .iter()
+                .enumerate()
+                .find(|(_, (dn, _))| dn == fname)
+            {
+                if let Some((owner_key, vis_slice)) = field_vis_owner {
+                    let fvis = vis_slice.get(idx).copied().unwrap_or(Visibility::Pub);
+                    self.check_field_visibility(owner_key, fname, fvis, *fspan);
+                }
+            } else {
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_PAT_UNKNOWN_FIELD",
@@ -5437,7 +7423,7 @@ impl Checker {
                 );
                 continue;
             }
-            if by_name.insert(fname.as_str(), fpat).is_some() {
+            if by_name.insert(fname.as_str(), (fpat, *fspan)).is_some() {
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_PAT_DUP_BINDING",
@@ -5451,7 +7437,7 @@ impl Checker {
         }
         let mut subs = Vec::with_capacity(decl_fields.len());
         for (dname, dty) in decl_fields {
-            if let Some(fpat) = by_name.get(dname.as_str()) {
+            if let Some(&(fpat, _)) = by_name.get(dname.as_str()) {
                 subs.push(self.check_pattern(fpat, dty, binds));
             } else {
                 if !has_rest {
@@ -5481,12 +7467,13 @@ impl Checker {
                 span,
             )
             .with_arg("context", "match pattern")
-            .with_arg("expected", expected.to_string())
+            .with_arg("expected", self.fmt_ty(expected))
             .with_arg("found", found),
         );
     }
 
     fn check_state_machine(&mut self, sm: &StateMachineDecl) {
+        let sm_key = self.scope.canonicalize_local(&sm.name);
         let mut states: HashMap<String, (&StateDecl, HashMap<String, Ty>)> = HashMap::new();
         let mut initial_states = Vec::new();
         for s in &sm.states {
@@ -5506,10 +7493,7 @@ impl Checker {
             }
             let mut flds = HashMap::new();
             for f in &s.fields {
-                if let Some(ty) = self.resolve_type(&f.ty, f.span, true) {
-                    if ty.contains_slice(&self.info.structs, &self.info.enums) {
-                        self.emit_slice_escape(f.span);
-                    }
+                if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
                     if flds.insert(f.name.clone(), ty).is_some() {
                         self.diags.push(
                             Diagnostic::error_key(
@@ -5526,7 +7510,7 @@ impl Checker {
             }
             self.info
                 .sm_state_fields
-                .insert((sm.name.clone(), s.name.clone()), flds.clone());
+                .insert((sm_key.clone(), s.name.clone()), flds.clone());
             if states.insert(s.name.clone(), (s, flds)).is_some() {
                 self.diags.push(
                     Diagnostic::error_key("E_SM_DUP_STATE", "E_SM_DUP_STATE.msg", &self.file, s.span)
@@ -5554,10 +7538,7 @@ impl Checker {
         for ev in &sm.events {
             let mut flds = HashMap::new();
             for f in &ev.fields {
-                if let Some(ty) = self.resolve_type(&f.ty, f.span, true) {
-                    if ty.contains_slice(&self.info.structs, &self.info.enums) {
-                        self.emit_slice_escape(f.span);
-                    }
+                if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
                     if flds.insert(f.name.clone(), ty).is_some() {
                         self.diags.push(
                             Diagnostic::error_key(
@@ -5574,7 +7555,7 @@ impl Checker {
             }
             self.info
                 .sm_event_fields
-                .insert((sm.name.clone(), ev.name.clone()), flds.clone());
+                .insert((sm_key.clone(), ev.name.clone()), flds.clone());
             if events.insert(ev.name.clone(), flds).is_some() {
                 self.diags.push(
                     Diagnostic::error_key(
@@ -5685,11 +7666,29 @@ impl Checker {
                         .or_default()
                         .push(to_state.clone());
 
-                    let sm_ctx = CheckCtx {
+                    let prev_moves = std::mem::take(&mut self.move_states);
+                    let mut state_field_vids = HashMap::new();
+                    for fnm in from_fields.keys() {
+                        let vid = self.alloc_var_id();
+                        self.move_states.insert(vid, MoveState::Live);
+                        state_field_vids.insert(fnm.clone(), vid);
+                    }
+                    let mut event_field_vids = HashMap::new();
+                    for fnm in ev_fields.keys() {
+                        let vid = self.alloc_var_id();
+                        self.move_states.insert(vid, MoveState::Live);
+                        event_field_vids.insert(fnm.clone(), vid);
+                    }
+
+                    let mut sm_ctx = CheckCtx {
                         fn_name: format!("{}.{from_state}+{event}", sm.name),
                         ret_ty: Ty::Unit,
                         allowed_effects: HashSet::new(),
+                        allowed_reads: HashSet::new(),
                         in_pure_predicate: true,
+                        in_contract: false,
+                        in_sm_guard: true,
+                        ensures_param_vids: Vec::new(),
                         loop_depth: 0,
                         scope_depth: 0,
                         future_reads: HashSet::new(),
@@ -5698,6 +7697,8 @@ impl Checker {
                         temp_frozen_roots: Vec::new(),
                         state_fields: Some((from_state.as_str(), from_fields)),
                         event_fields: Some((event.as_str(), ev_fields)),
+                        state_field_vids: Some(&state_field_vids),
+                        event_field_vids: Some(&event_field_vids),
                     };
 
                     if let Some(g) = guard {
@@ -5712,12 +7713,14 @@ impl Checker {
                                         &self.file,
                                         g.span,
                                     )
-                                    .with_expected_found("Bool", gty.to_string()),
+                                    .with_expected_found("Bool", self.fmt_ty(&gty)),
                                 );
                             }
                         }
                     }
 
+                    // 守卫求值结束，进入目标状态字段构造（允许单次 Move 消耗 state/event 字段）
+                    sm_ctx.in_sm_guard = false;
                     let mut initialized = HashSet::new();
                     for (fname, fexpr, fspan) in field_inits {
                         if !initialized.insert(fname.clone()) {
@@ -5753,6 +7756,8 @@ impl Checker {
                             self.check_assignable(expected_ty, &vty, fexpr, *fspan, &sm_ctx.fn_name);
                         }
                     }
+                    self.move_states = prev_moves;
+
                     for req_field in to_fields.keys() {
                         if !initialized.contains(req_field) {
                             self.diags.push(

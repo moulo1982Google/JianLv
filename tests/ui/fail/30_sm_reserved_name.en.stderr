@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/30_sm_reserved_name.jian:2:5: error [E_SM_RESERVED_NAME]: state or event name 'Event' is reserved in state machine 'M'

@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/12_range_violation.jian:2:12: error [E_RANGE_VIOLATION]: literal 150 is outside refinement range `0..=100` (expected: Bps<0..=100>, found: 150)
+  hint: provide a value between 0 and 100 inclusive

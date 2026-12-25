@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/39_move_while_borrowed_ro_match.jian:11:43: 错误 [E_MOVE_WHILE_BORROWED]: 变量 'm' 正处于活跃只读借用（`Slice`/`StateView`/`for`/方法接收者/只读 `match`）期间，禁止移动

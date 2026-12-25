@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/15_manifest_forbidden_hook/Jian.toml:4:15: 错误 [E_MANIFEST_FORBIDDEN_HOOK]: 禁止在 `Jian.toml` 中声明构建或安装脚本钩子 'postinstall'

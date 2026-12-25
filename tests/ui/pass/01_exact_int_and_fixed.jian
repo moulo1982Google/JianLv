@@ -1,0 +1,10 @@
+unit Tick = Fixed<scale = 4> suffix tk;
+pub fn calc(px: Price, qty: Qty) -> Notional uses [] {
+    let t: Tick = 1.25_tk;
+    let a: I32 = 10_i32;
+    let b: I64 = I64::from(a) + t.raw();
+    if b > 0 {
+        return px * qty;
+    }
+    return 0;
+}

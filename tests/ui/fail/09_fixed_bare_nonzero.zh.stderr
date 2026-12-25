@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/09_fixed_bare_nonzero.jian:2:12: 错误 [E_FIXED_LITERAL_REQUIRED]: 定点单位 'Price' 禁止使用非零裸整数字面量 '100'
+  修复建议：请显式带定点后缀（如 `3500_px` / `3500.00_px`）或使用 `Price::from_raw(...)`

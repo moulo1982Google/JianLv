@@ -1,0 +1,4 @@
+fn f() -> RingBuf<I32, 2> uses [] {
+    let a: Array<RingBuf<I32, 2>, 1> = [RingBuf<I32, 2>::new(); 1];
+    return a[0_u64];
+}

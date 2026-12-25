@@ -1,0 +1,7 @@
+pub fn positive_div(a: I64, b: I64) -> Option<I64> uses []
+    requires b > 0
+{
+    let x: Option<I64> = a.checked_div(b);
+    let v: I64 = x?;
+    return Option::Some(v);
+}

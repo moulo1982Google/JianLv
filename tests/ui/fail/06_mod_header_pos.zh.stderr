@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/06_mod_header_pos.jian:2:1: 错误 [E_MOD_HEADER_POSITION]: 模块头 `state module;` / `hotfix module;` 仅允许出现在文件首条且不可重复

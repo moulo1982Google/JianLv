@@ -1,0 +1,3 @@
+hotfix module;
+import pkg::cold::Book;
+pub fn steal(b: Book) -> I64 uses [] { return b.cash; }

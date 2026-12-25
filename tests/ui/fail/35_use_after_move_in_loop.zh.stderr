@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/35_use_after_move_in_loop.jian:5:5: 错误 [E_USE_AFTER_MOVE_IN_LOOP]: 循环体内移动了外层变量 'b' 且在回边或 `continue` 前未无条件重新赋值

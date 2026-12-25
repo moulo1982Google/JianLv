@@ -1,0 +1,2 @@
+import ghost::run;
+fn main() -> Int uses [] { return run(); }

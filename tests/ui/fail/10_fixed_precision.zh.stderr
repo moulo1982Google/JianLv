@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/10_fixed_precision.jian:3:12: 错误 [E_FIXED_PRECISION]: 定点字面量 '1.234_tk' 的小数位数超出目标单位精度 scale=2

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/31_sm_non_initial_ctor.jian:8:12: 错误 [E_SM_NON_INITIAL_CONSTRUCT]: 禁止直接构造状态机 'M' 的非初始状态 'B'（仅允许构造唯一 `initial state`）

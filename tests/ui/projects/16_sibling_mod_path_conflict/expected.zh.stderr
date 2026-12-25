@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/16_sibling_mod_path_conflict/src/a.jian:1:5: 错误 [E_MOD_PATH_CONFLICT]: 模块路径或同级符号命名冲突：'a::b'

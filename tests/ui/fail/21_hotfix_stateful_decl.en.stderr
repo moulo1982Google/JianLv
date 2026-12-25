@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/21_hotfix_stateful_decl.jian:2:1: error [E_HOTFIX_STATEFUL]: hotfix module cannot declare cold state block or state machine 'Bad'

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/39_move_while_borrowed_ro_match.jian:11:43: error [E_MOVE_WHILE_BORROWED]: cannot move 'm' while actively borrowed by `Slice`/`StateView`/`for`/method receiver/read-only `match`

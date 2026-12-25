@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/10_diamond_cross_major_clash/src/main.jian:3:41: error [E_TYPE_MISMATCH]: type mismatch in 'use_t': expected a@2.0.0::Tok, found a@1.0.0::Tok (expected: a@2.0.0::Tok, found: a@1.0.0::Tok)

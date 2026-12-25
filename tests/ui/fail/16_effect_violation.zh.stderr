@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/16_effect_violation.jian:2:12: 错误 [E_EFFECT_VIOLATION]: 副作用越权：'f' 调用了 `Console.println`，却未在 `uses [...]` 中声明 `Console`（期望：uses [..., Console]，实际：Console）
+  修复建议：请在 'f' 的 `uses [...]` 中加入 `Console`，或移除该副作用调用

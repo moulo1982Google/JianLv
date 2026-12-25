@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/38_move_in_array_repeat.jian:3:12: 错误 [E_MOVE_IN_ARRAY_REPEAT]: 数组重复初始化 `[expr; N]`（N >= 2）禁止使用 Move 类型表达式 'RingBuf<I32, 2>'

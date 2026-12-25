@@ -1,0 +1,6 @@
+[package]
+name = "app"
+version = "0.1.0"
+kind = "app"
+[dependencies]
+evil = { path = "evil", version = "^1.0.0", allow_effects = ["broker_api::BrokerIo"] }

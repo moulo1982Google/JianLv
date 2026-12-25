@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/01_lex_bare_float.jian:2:18: 错误 [E_LEX_FLOAT_FORBIDDEN]: 禁止无定点后缀的裸浮点字面量 '3.14'
+  修复建议：简律禁用二进制浮点数，请使用显式定点后缀（如 `3.14_px` 或 `3.14_qty`）

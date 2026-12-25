@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/02_lex_invalid_number.jian:2:18: error [E_LEX_INVALID_NUMBER]: invalid numeric literal '10_bad'
+  hint: use single underscores between digits and prefix suffixes with `_` (e.g. `42_u32`, `3500.50_px`)

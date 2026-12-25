@@ -1,0 +1,12 @@
+enum Sig { Flat, Long(I64), Short { qty: I64 } }
+pub fn score(s: Sig, b: Bool) -> I64 uses [] {
+    let base: I64 = match s {
+        Sig::Flat => 0,
+        Sig::Long(n) => n,
+        Sig::Short { qty } => -qty,
+    };
+    return match b {
+        true => base + 1,
+        false => base,
+    };
+}

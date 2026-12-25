@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/16_sibling_mod_path_conflict/src/a.jian:1:5: error [E_MOD_PATH_CONFLICT]: module path or sibling symbol collision: 'a::b'

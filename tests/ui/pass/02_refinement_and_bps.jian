@@ -1,0 +1,8 @@
+pub fn fee(px: Price, rate: Bps<0..=500>) -> Price uses [] {
+    let neg: Bps<-500..=0> = -rate;
+    let x: I32<1..=10> = 5_i32;
+    if neg <= 0 && x >= 1_i32 {
+        return px * rate;
+    }
+    return 0;
+}

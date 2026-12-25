@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/25_state_view_non_state.jian:2:41: error [E_STATE_VIEW_NON_STATE]: `StateView` and `reads [...]` require a `state <Name>` type, found 'Plain'
+<UI_ROOT>/fail/25_state_view_non_state.jian:2:9: error [E_STATE_VIEW_NON_STATE]: `StateView` and `reads [...]` require a `state <Name>` type, found 'Plain'

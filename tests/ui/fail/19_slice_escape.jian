@@ -1,0 +1,3 @@
+fn f(s: Slice<I64>) -> Slice<I64> uses [] {
+    return s;
+}

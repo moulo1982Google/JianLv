@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/16_effect_violation.jian:2:12: error [E_EFFECT_VIOLATION]: effect violation: 'f' invokes `Console.println` but does not declare `Console` in `uses [...]` (expected: uses [..., Console], found: Console)
+  hint: add `Console` to `f`'s `uses [...]` clause, or remove the side-effect call

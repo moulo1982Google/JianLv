@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/15_type_too_large.jian:2:24: 错误 [E_TYPE_TOO_LARGE]: 类型 'Array<I64, 40000>' 静态栈尺寸估算为 320000 字节，超出 262144 字节硬上限
+<UI_ROOT>/fail/15_type_too_large.jian:2:33: 错误 [E_TYPE_TOO_LARGE]: 类型 'Array<I64, 40000>' 静态栈尺寸估算为 320000 字节，超出 262144 字节硬上限

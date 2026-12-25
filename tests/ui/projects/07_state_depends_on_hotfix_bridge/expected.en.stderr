@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/07_state_depends_on_hotfix_bridge/src/lib.jian:2:1: error [E_STATE_DEPENDS_ON_HOTFIX]: cold state layer '<UI_ROOT>/projects/07_state_depends_on_hotfix_bridge/src/lib.jian' cannot depend directly or transitively on hotfix layer '<UI_ROOT>/projects/07_state_depends_on_hotfix_bridge/src/hot.jian'

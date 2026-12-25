@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/37_move_out_of_container.jian:3:12: 错误 [E_MOVE_OUT_OF_CONTAINER]: 禁止从容器直接按值移出或隐式克隆 Move 类型元素 'RingBuf<I32, 2>'

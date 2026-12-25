@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/30_sm_reserved_name.jian:2:5: 错误 [E_SM_RESERVED_NAME]: 状态机 'M' 内禁止将状态或事件命名为保留名 'Event'

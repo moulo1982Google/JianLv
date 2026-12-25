@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/17_match_non_exhaustive.jian:3:12: error [E_MATCH_NON_EXHAUSTIVE]: non-exhaustive `match` on 'E' (missing pattern example: `E::B`)
+  hint: cover all remaining cases or add a wildcard arm `_ => ...`

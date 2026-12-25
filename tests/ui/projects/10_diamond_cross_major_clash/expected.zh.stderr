@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/10_diamond_cross_major_clash/src/main.jian:3:41: 错误 [E_TYPE_MISMATCH]: 类型不匹配（位于 'use_t'）：期望 a@2.0.0::Tok，实际为 a@1.0.0::Tok（期望：a@2.0.0::Tok，实际：a@1.0.0::Tok）

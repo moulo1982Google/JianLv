@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/14_recursive_type.jian:1:1: 错误 [E_RECURSIVE_TYPE]: 类型 'Node' 存在直接或间接无限尺寸递归包含

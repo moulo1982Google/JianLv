@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/09_hotfix_aliased_fs_effect/src/lib.jian:3:27: 错误 [E_HOTFIX_FORBIDDEN_EFFECT]: 热更模块禁止声明或直接/间接调用高危系统效应 'Fs'
+<UI_ROOT>/projects/09_hotfix_aliased_fs_effect/src/lib.jian:3:44: 错误 [E_HOTFIX_FORBIDDEN_EFFECT]: 热更模块禁止声明或直接/间接调用高危系统效应 'Fs'

@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/15_manifest_forbidden_hook/Jian.toml:4:15: error [E_MANIFEST_FORBIDDEN_HOOK]: build or install script hook 'postinstall' is forbidden in `Jian.toml`

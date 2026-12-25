@@ -1,0 +1,6 @@
+[package]
+name = "b"
+version = "1.0.0"
+kind = "lib"
+[dependencies]
+ledger = { path = "../s1", version = "^1.0.0" }

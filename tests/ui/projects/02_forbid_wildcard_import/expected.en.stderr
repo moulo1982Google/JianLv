@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/02_forbid_wildcard_import/src/lib.jian:1:19: error [E_IMPORT_WILDCARD_FORBIDDEN]: wildcard import `import ...::*` is forbidden
+  hint: import explicit symbols or a module alias instead

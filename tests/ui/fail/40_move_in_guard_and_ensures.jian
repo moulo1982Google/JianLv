@@ -1,0 +1,18 @@
+state Book { pub x: I64 }
+fn sink(b: Book) -> Bool uses [] { return b.x > 0; }
+fn bad_ens(b: Book) -> Bool uses []
+    ensures b.x > 0
+{
+    return sink(b);
+}
+fn bad_req(b: Book) -> I64 uses []
+    requires sink(b)
+{
+    return b.x;
+}
+state machine M {
+    initial state A { b: Book }
+    terminal state B { b: Book }
+    event Go {}
+    on A + Go when sink(state.b) -> B { b: state.b }
+}

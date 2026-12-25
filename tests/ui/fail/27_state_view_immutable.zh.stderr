@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/27_state_view_immutable.jian:3:5: 错误 [E_STATE_VIEW_IMMUTABLE]: 禁止通过只读视图 `StateView` 修改、变更或按值移出 'v.x'

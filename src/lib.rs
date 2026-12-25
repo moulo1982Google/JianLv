@@ -2,16 +2,25 @@
 
 pub mod ast;
 pub mod checker;
+mod checker_move;
 pub mod checker_pat;
+pub mod checker_scope;
 pub mod codegen;
 pub mod diag;
 pub mod i18n;
 pub mod lexer;
 pub mod lsp;
+pub mod manifest;
 pub mod parser;
+pub mod pkg;
+pub mod project_check;
+pub mod sha256;
 pub mod types;
 
-use diag::{Diagnostic, Severity};
+use diag::{Diagnostic, Severity, Span};
+use pkg::{ResolveOptions, ResolvedGraph};
+use project_check::ProjectCheckOutput;
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct CheckOutput {
@@ -100,21 +109,20 @@ pub fn compile_to_rust_bin(
         _ => None,
     });
     let Some(main_fn) = main_fn else {
-        return Err(vec![diag::Diagnostic::error_key(
+        return Err(vec![Diagnostic::error_key(
             "E_NO_MAIN",
             "E_NO_MAIN.msg",
             file,
-            diag::Span::new(1, 1, 1),
+            Span::new(1, 1, 1),
         )
         .with_hint_key("E_NO_MAIN.hint")]);
     };
-    // 同时接受 `Int` 与无精化 `I64` 作为 `main` 返回类型（`Int` 为 `I64` 严格别名）。
     let main_ret_ok = info
         .fn_sigs
         .get("main")
         .is_some_and(|(params, ret_ty, _)| params.is_empty() && *ret_ty == types::Ty::i64());
     if !main_ret_ok {
-        return Err(vec![diag::Diagnostic::error_key(
+        return Err(vec![Diagnostic::error_key(
             "E_INVALID_MAIN",
             "E_INVALID_MAIN.msg",
             file,
@@ -122,21 +130,179 @@ pub fn compile_to_rust_bin(
         )]);
     }
     let mut call_args = Vec::new();
-    for (eff, esp) in &main_fn.effects {
-        if eff == "Console" {
+    for (eff_path, esp) in &main_fn.effects {
+        let raw = eff_path.join("::");
+        if raw == "Console" {
             call_args.push("&__JianStdConsole");
         } else {
-            return Err(vec![diag::Diagnostic::error_key(
+            return Err(vec![Diagnostic::error_key(
                 "E_UNSUPPORTED_MAIN_EFFECT",
                 "E_UNSUPPORTED_MAIN_EFFECT.msg",
                 file,
                 *esp,
             )
-            .with_arg("effect", eff)]);
+            .with_arg("effect", &raw)]);
         }
     }
 
     let mut rust_code = codegen::generate_rust(&prog, &info);
+    append_bin_main_harness(&mut rust_code, &call_args);
+    Ok((rust_code, out.diagnostics))
+}
+
+/// 检查多文件包或工作区（接受工程目录或 `Jian.toml` 路径）。
+pub fn check_project(
+    input: &Path,
+    opts: &ResolveOptions,
+) -> Result<ProjectCheckOutput, Vec<Diagnostic>> {
+    let manifest_path = pkg::resolve_manifest_path(input).ok_or_else(|| {
+        let disp = pkg::normalize_display_path(input);
+        vec![Diagnostic::error_key(
+            "E_MANIFEST_INVALID_PATH",
+            "E_MANIFEST_INVALID_PATH.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("path", &disp)]
+    })?;
+    let graph = pkg::resolve_package_graph(&manifest_path, opts)?;
+    Ok(project_check::check_project_graph(graph, opts))
+}
+
+/// 仅解析包图并返回结构（供 `jian tree` / `jian vendor` 复用）。
+pub fn resolve_project_graph(
+    input: &Path,
+    opts: &ResolveOptions,
+) -> Result<ResolvedGraph, Vec<Diagnostic>> {
+    let manifest_path = pkg::resolve_manifest_path(input).ok_or_else(|| {
+        let disp = pkg::normalize_display_path(input);
+        vec![Diagnostic::error_key(
+            "E_MANIFEST_INVALID_PATH",
+            "E_MANIFEST_INVALID_PATH.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("path", &disp)]
+    })?;
+    pkg::resolve_package_graph(&manifest_path, opts)
+}
+
+/// 将多文件包 / 工作区编译为完整安全 Rust 源码。
+pub fn compile_project_to_rust(
+    input: &Path,
+    opts: &ResolveOptions,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let out = check_project(input, opts)?;
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
+    // 虚拟工作区、显式 `-p` 或含 `app` 包时统一经 `select_target_app` 裁决目标入口（单 `lib` 包无 `-p` 时编译库本身）
+    let app_count = out
+        .graph
+        .workspace_member_ids
+        .iter()
+        .filter(|&&id| out.graph.packages[id].kind == manifest::PkgKind::App)
+        .count();
+    let entry_main_key = if out.graph.is_virtual_workspace
+        || opts.target_package.is_some()
+        || app_count >= 1
+    {
+        let app_id = pkg::select_target_app(&out.graph, opts.target_package.as_deref())?;
+        out.modules
+            .iter()
+            .find(|m| m.pkg_id == app_id && m.is_entry_main)
+            .map(|m| format!("{}main", m.key_prefix))
+    } else {
+        None
+    };
+
+    let rust_code = codegen::generate_project_rust(&out.modules, &out.info, entry_main_key.as_deref());
+    Ok((rust_code, out.diagnostics))
+}
+
+/// 将多文件包 / 工作区编译为可执行 Rust 源码（含唯一目标 `app` 的 `fn main()` 装配）。
+pub fn compile_project_to_rust_bin(
+    input: &Path,
+    opts: &ResolveOptions,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let out = check_project(input, opts)?;
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
+    let app_id = pkg::select_target_app(&out.graph, opts.target_package.as_deref())?;
+    let entry_mod = out
+        .modules
+        .iter()
+        .find(|m| m.pkg_id == app_id && m.is_entry_main)
+        .ok_or_else(|| {
+            vec![Diagnostic::error_key(
+                "E_NO_MAIN",
+                "E_NO_MAIN.msg",
+                &out.graph.packages[app_id].manifest_display,
+                Span::new(1, 1, 1),
+            )
+            .with_hint_key("E_NO_MAIN.hint")]
+        })?;
+
+    let main_fn = entry_mod.program.items.iter().find_map(|item| match item {
+        ast::Item::Fn(f) if f.name == "main" => Some(f),
+        _ => None,
+    });
+    let Some(main_fn) = main_fn else {
+        return Err(vec![Diagnostic::error_key(
+            "E_NO_MAIN",
+            "E_NO_MAIN.msg",
+            &entry_mod.display_path,
+            Span::new(1, 1, 1),
+        )
+        .with_hint_key("E_NO_MAIN.hint")]);
+    };
+
+    let main_key = format!("{}main", entry_mod.key_prefix);
+    let main_sig = out.info.fn_sigs.get(&main_key);
+    let main_ret_ok =
+        main_sig.is_some_and(|(params, ret_ty, _)| params.is_empty() && *ret_ty == types::Ty::i64());
+    if !main_ret_ok {
+        return Err(vec![Diagnostic::error_key(
+            "E_INVALID_MAIN",
+            "E_INVALID_MAIN.msg",
+            &entry_mod.display_path,
+            main_fn.span,
+        )]);
+    }
+
+    let mut call_args = Vec::new();
+    let effs = main_sig.map(|(_, _, e)| e.as_slice()).unwrap_or(&[]);
+    for (idx, eff_key) in effs.iter().enumerate() {
+        if eff_key == "Console" {
+            call_args.push("&__JianStdConsole");
+        } else {
+            let esp = main_fn
+                .effects
+                .get(idx)
+                .map_or(main_fn.span, |(_, s)| *s);
+            let disp = out
+                .info
+                .type_display
+                .get(eff_key)
+                .cloned()
+                .unwrap_or_else(|| eff_key.clone());
+            return Err(vec![Diagnostic::error_key(
+                "E_UNSUPPORTED_MAIN_EFFECT",
+                "E_UNSUPPORTED_MAIN_EFFECT.msg",
+                &entry_mod.display_path,
+                esp,
+            )
+            .with_arg("effect", &disp)]);
+        }
+    }
+
+    let mut rust_code = codegen::generate_project_rust(&out.modules, &out.info, Some(&main_key));
+    append_bin_main_harness(&mut rust_code, &call_args);
+    Ok((rust_code, out.diagnostics))
+}
+
+fn append_bin_main_harness(rust_code: &mut String, call_args: &[&str]) {
     rust_code.push_str(&format!(
         r#"
 struct __JianStdConsole;
@@ -158,5 +324,4 @@ fn main() {{
 "#,
         call_args.join(", ")
     ));
-    Ok((rust_code, out.diagnostics))
 }

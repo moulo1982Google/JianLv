@@ -1,0 +1,16 @@
+state machine M {
+    initial state A { n: I64 }
+    terminal state B {}
+    event Go {}
+    on A + Go -> B {}
+}
+fn f() -> I64 uses [] {
+    let m: M = M::A { n: 1 };
+    return match m {
+        M::A { n } => {
+            let _r: Result<M, M::Error> = m.step(M::Event::Go {});
+            n
+        },
+        M::B {} => 0,
+    };
+}

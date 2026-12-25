@@ -1,0 +1,10 @@
+state machine Pipeline {
+    initial state Stage1 { buf: RingBuf<I32, 2> }
+    terminal state Stage2 { buf: RingBuf<I32, 2> }
+    event Next {}
+    on Stage1 + Next when state.buf.len() >= 0_u64 -> Stage2 { buf: state.buf }
+}
+pub fn drive() -> Bool uses [] {
+    let p: Pipeline = Pipeline::Stage1 { buf: RingBuf<I32, 2>::new() };
+    return p.step(Pipeline::Event::Next {}).is_ok();
+}

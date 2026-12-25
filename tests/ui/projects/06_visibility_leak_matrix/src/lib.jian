@@ -1,0 +1,6 @@
+struct PrivS { x: I64 }
+unit PrivU = Fixed<scale = 2> suffix pu;
+state PrivSt { pub x: I64 }
+effect PrivE { fn ping() -> I64; }
+pub fn leak1(a: PrivS) -> PrivU uses [PrivE] { return PrivU::from_raw(a.x); }
+pub fn leak2(v: StateView<PrivSt>) -> I64 reads [PrivSt] uses [] { return v.x; }

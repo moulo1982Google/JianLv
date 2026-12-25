@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/09_fixed_bare_nonzero.jian:2:12: error [E_FIXED_LITERAL_REQUIRED]: non-zero bare integer '100' cannot be implicitly assigned to fixed unit 'Price'
+  hint: use an explicit fixed suffix (e.g. `3500_px` / `3500.00_px`) or `Price::from_raw(...)`

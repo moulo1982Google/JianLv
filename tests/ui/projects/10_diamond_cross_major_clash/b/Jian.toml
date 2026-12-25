@@ -1,0 +1,6 @@
+[package]
+name = "b"
+version = "1.0.0"
+kind = "lib"
+[dependencies]
+a = { path = "../a1", version = "^1.0.0" }

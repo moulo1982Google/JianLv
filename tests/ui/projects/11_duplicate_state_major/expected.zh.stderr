@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/11_duplicate_state_major/Jian.toml:1:1: 错误 [E_PKG_DUPLICATE_STATE_MAJOR]: 冷状态包 'ledger' 禁止跨兼容版本共存（检测到 1.0.0, 2.0.0）
+  修复建议：含 `state module` 的冷状态账本全仓只允许单一主版本，请统一升级或通过根 `[override]` 收敛

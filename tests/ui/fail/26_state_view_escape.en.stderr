@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/26_state_view_escape.jian:2:1: error [E_STATE_VIEW_ESCAPE]: non-escaping `StateView<Book>` cannot escape via return types, fields, containers, `Option`/`Result`, or inner scopes
+  hint: keep `StateView<S>` as a function parameter or local read-only binding within the source state's scope

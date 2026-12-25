@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/21_hotfix_stateful_decl.jian:2:1: 错误 [E_HOTFIX_STATEFUL]: 热更模块禁止声明冷状态块或状态机 'Bad'

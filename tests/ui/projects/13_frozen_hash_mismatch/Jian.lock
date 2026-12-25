@@ -1,0 +1,11 @@
+lock_version = 1
+
+[[package]]
+name = "app"
+version = "0.1.0"
+compat_bucket = "0.1"
+source = "path+."
+content_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+layer = "mixed"
+required_effects = []
+dependencies = []

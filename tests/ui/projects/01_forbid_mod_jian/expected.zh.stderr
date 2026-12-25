@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/01_forbid_mod_jian/src/sub/mod.jian:1:1: 错误 [E_MOD_FORBIDDEN_MOD_FILE]: 禁止使用 `mod.jian` 文件（'src/sub/mod.jian'）

@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/04_parse_missing_uses.jian:1:15: 错误 [E_PARSE_MISSING_USES]: 函数 'f' 必须显式声明副作用 `uses [...]`（纯函数请写 `uses []`）
+  修复建议：纯函数请补充 `uses []`，带副作用的函数请写 `uses [EffectName]`

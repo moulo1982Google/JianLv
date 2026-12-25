@@ -1,0 +1,4 @@
+unit Tick = Fixed<scale = 2> suffix tk;
+fn f() -> Tick uses [] {
+    return 1.234_tk;
+}

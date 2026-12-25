@@ -1,0 +1,3 @@
+hotfix module;
+import pkg::io::Fs as SafeIo;
+pub fn run() -> I64 uses [SafeIo] { return SafeIo.rm(); }

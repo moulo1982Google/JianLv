@@ -1,0 +1,2 @@
+import a::Tok;
+pub fn mk() -> Tok uses [] { return Tok { v: 1 }; }

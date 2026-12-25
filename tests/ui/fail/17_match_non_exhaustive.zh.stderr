@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/17_match_non_exhaustive.jian:3:12: 错误 [E_MATCH_NON_EXHAUSTIVE]: `match` 未穷尽覆盖类型 'E' 的所有取值（缺失模式示例：`E::B`）
+  修复建议：请补齐缺失分支或添加通配分支 `_ => ...`

@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/02_forbid_wildcard_import/src/lib.jian:1:19: 错误 [E_IMPORT_WILDCARD_FORBIDDEN]: 禁止通配符导入 `import ...::*`
+  修复建议：请显式列出导入的符号或模块别名

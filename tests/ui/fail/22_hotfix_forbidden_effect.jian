@@ -1,0 +1,5 @@
+hotfix module;
+effect Fs { fn rm() -> I64; }
+fn f() -> I64 uses [Fs] {
+    return Fs.rm();
+}

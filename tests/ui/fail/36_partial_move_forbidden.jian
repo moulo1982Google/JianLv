@@ -1,0 +1,10 @@
+state machine M {
+    initial state A {}
+    terminal state B {}
+    event Go {}
+    on A + Go -> B {}
+}
+struct Wrap { pub m: M }
+fn f(w: Wrap) -> M uses [] {
+    return w.m;
+}

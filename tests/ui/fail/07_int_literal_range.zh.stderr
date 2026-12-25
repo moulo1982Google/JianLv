@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/07_int_literal_range.jian:2:12: 错误 [E_INT_LITERAL_RANGE]: 整数字面量 '200' 超出目标类型 'I8' 的合法值域

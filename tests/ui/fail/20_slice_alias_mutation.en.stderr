@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/20_slice_alias_mutation.jian:4:21: error [E_SLICE_ALIAS_MUTATION]: cannot mutate 'a' while active view 's' borrows it

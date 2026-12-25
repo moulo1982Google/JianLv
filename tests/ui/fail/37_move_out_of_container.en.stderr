@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/37_move_out_of_container.jian:3:12: error [E_MOVE_OUT_OF_CONTAINER]: cannot move or implicitly clone Move-typed element 'RingBuf<I32, 2>' out of a container

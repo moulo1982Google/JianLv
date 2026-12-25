@@ -1,6 +1,6 @@
-//! 简律 (Jian) Step 1A 词法分析器。
+//! 简律 (Jian) Step 1B 词法分析器。
 //!
-//! 支持 28 个硬保留关键字、上下文敏感词（`scale`/`suffix` 保持为标识符）、
+//! 支持 33 个硬保留关键字、上下文敏感词（`scale`/`suffix`/`pkg`/`reads` 保持为标识符）、
 //! 严格下划线数字状态机 `DIGIT ("_" DIGIT)*`、`u128` 无符号整数字面量、
 //! 强制后缀定点十进制字面量与裸浮点静态拦截。
 
@@ -39,6 +39,13 @@ pub enum TokenKind {
     In,
     Break,
     Continue,
+
+    // Step 1B 新增 5 个硬保留关键字
+    Pub,
+    Import,
+    As,
+    Module,
+    Hotfix,
 
     // 标识符、通配符与字面量
     Ident(String),
@@ -418,6 +425,11 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "in" => TokenKind::In,
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
+                    "pub" => TokenKind::Pub,
+                    "import" => TokenKind::Import,
+                    "as" => TokenKind::As,
+                    "module" => TokenKind::Module,
+                    "hotfix" => TokenKind::Hotfix,
                     _ => TokenKind::Ident(word.to_string()),
                 };
                 tokens.push(Token {

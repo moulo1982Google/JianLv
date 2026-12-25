@@ -1,0 +1,2 @@
+import pkg::hot::h;
+pub fn m() -> I64 uses [] { return h(); }

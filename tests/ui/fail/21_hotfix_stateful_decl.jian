@@ -1,0 +1,2 @@
+hotfix module;
+state Bad { pub x: I64 }

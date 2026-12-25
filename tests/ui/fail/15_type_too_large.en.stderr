@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/15_type_too_large.jian:2:24: error [E_TYPE_TOO_LARGE]: static stack size of 'Array<I64, 40000>' (320000 bytes) exceeds the 262144-byte limit
+<UI_ROOT>/fail/15_type_too_large.jian:2:33: error [E_TYPE_TOO_LARGE]: static stack size of 'Array<I64, 40000>' (320000 bytes) exceeds the 262144-byte limit

@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/05_visibility_item_and_field/src/lib.jian:1:22: error [E_VISIBILITY_ITEM]: symbol 'pkg::inner::secret_fn' is not accessible from the current module
+<UI_ROOT>/projects/05_visibility_item_and_field/src/lib.jian:4:12: error [E_VISIBILITY_FIELD]: field 'secret' of 'Boxed' is not accessible from the current module

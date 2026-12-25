@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/28_state_view_alias_mutation.jian:5:5: error [E_STATE_VIEW_ALIAS_MUTATION]: cannot mutate source cold state 'b' while active `StateView` 'v' borrows it

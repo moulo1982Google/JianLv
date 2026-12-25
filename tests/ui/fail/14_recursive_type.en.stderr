@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/14_recursive_type.jian:1:1: error [E_RECURSIVE_TYPE]: type 'Node' has infinite size due to direct or indirect unboxed recursion

@@ -1,0 +1,2 @@
+import pkg::a::fa;
+pub fn fb() -> I64 uses [] { return fa(); }

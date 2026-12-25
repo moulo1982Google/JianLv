@@ -1,0 +1,5 @@
+import pkg::inner::{ secret_fn, mk, Boxed };
+pub fn f() -> I64 uses [] {
+    let b: Boxed = mk();
+    return b.secret;
+}

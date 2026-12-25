@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/23_state_non_cold_str.jian:2:17: 错误 [E_STATE_NON_COLD_FIELD]: 冷状态块 'Bad' 的字段 'name' 包含非零堆分配或视图类型 'Str'

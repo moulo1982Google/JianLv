@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/20_slice_alias_mutation.jian:4:21: 错误 [E_SLICE_ALIAS_MUTATION]: 禁止在局部视图 's' 仍处于活跃期时修改源变量 'a'

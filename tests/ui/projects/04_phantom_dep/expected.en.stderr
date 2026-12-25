@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/04_phantom_dep/src/main.jian:1:1: error [E_IMPORT_UNDECLARED_DEP]: cannot import package 'ghost' not listed in `Jian.toml` `[dependencies]` (phantom dependency)
+<UI_ROOT>/projects/04_phantom_dep/src/main.jian:2:35: error [E_UNKNOWN_FN]: undefined function 'run'

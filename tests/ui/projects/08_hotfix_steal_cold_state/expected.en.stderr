@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/08_hotfix_steal_cold_state/src/lib.jian:3:14: error [E_HOTFIX_STATEFUL]: hotfix module cannot accept, hold, or return cold state or state machine value 'Book' (use `StateView<S>`)

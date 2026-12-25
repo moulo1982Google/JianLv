@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/08_hotfix_steal_cold_state/src/lib.jian:3:14: 错误 [E_HOTFIX_STATEFUL]: 热更模块禁止按值接收、持有或返回冷状态/状态机类型 'Book'（请改用 `StateView<S>`）

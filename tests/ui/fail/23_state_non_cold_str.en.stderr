@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/23_state_non_cold_str.jian:2:17: error [E_STATE_NON_COLD_FIELD]: field 'name' of cold state block 'Bad' contains non-cold heap or view type 'Str'

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/24_state_non_cold_sm_penetration.jian:8:17: error [E_STATE_NON_COLD_FIELD]: field 'm' of cold state block 'Bad' contains non-cold heap or view type 'M'

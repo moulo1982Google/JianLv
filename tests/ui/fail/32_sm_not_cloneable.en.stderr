@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/32_sm_not_cloneable.jian:9:12: error [E_SM_NOT_CLONEABLE]: linear type 'M' (containing `state machine`) does not support `.clone()`

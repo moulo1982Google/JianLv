@@ -1,0 +1,3 @@
+fn f() -> I8 uses [] {
+    return 200_i8;
+}

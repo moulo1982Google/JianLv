@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/07_state_depends_on_hotfix_bridge/src/lib.jian:2:1: 错误 [E_STATE_DEPENDS_ON_HOTFIX]: 冷状态层 '<UI_ROOT>/projects/07_state_depends_on_hotfix_bridge/src/lib.jian' 禁止直接或间接依赖热更层 '<UI_ROOT>/projects/07_state_depends_on_hotfix_bridge/src/hot.jian'

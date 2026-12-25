@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/13_div_by_zero.jian:2:16: error [E_DIV_BY_ZERO]: compile-time division by zero
+  hint: divisor must be non-zero

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/33_sm_in_container.jian:7:6: error [E_SM_IN_CONTAINER_FORBIDDEN]: linear type 'M' (containing `state machine`) cannot be stored in `Array`/`Slice`/`RingBuf`

@@ -1,0 +1,9 @@
+state machine M {
+    initial state A {}
+    terminal state B {}
+    event Go {}
+    on A + Go -> B {}
+}
+fn f() -> M uses [] {
+    return M::B {};
+}

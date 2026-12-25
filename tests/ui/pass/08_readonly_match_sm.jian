@@ -1,0 +1,14 @@
+state machine Job {
+    initial state Active { tag: Str, n: I64 }
+    terminal state Done {}
+    event Stop {}
+    on Active + Stop -> Done {}
+}
+pub fn inspect_and_stop() -> Bool uses [] {
+    let j: Job = Job::Active { tag: "run", n: 7 };
+    let ok: Bool = match j {
+        Job::Active { tag, n } => tag == "run" && n == 7,
+        Job::Done {} => false,
+    };
+    return ok && j.step(Job::Event::Stop {}).is_ok();
+}

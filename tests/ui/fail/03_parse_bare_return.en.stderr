@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/03_parse_bare_return.jian:2:11: error [E_PARSE_EXPECTED]: `return` requires an explicit value expression (use `return ();` for `Unit` functions) (expected: expr (or `()` for Unit), found: `;`)
+  hint: write `return ();` explicitly when returning `Unit`

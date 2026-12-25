@@ -1,0 +1,49 @@
+state Book {
+    pub cash: I64,
+}
+
+fn make_book() -> Book uses [] {
+    return Book { cash: 1 };
+}
+
+fn read_book(v: StateView<Book>) -> I64 reads [Book] uses [] {
+    return v.cash;
+}
+
+fn sum_sl(s: Slice<I64>) -> I64 uses [] {
+    return 0;
+}
+
+fn esc_sv(opt_b: Option<Book>) -> I64 reads [Book] uses [] {
+    return read_book(match opt_b {
+        Option::Some(b) => b.as_view(),
+        Option::None => { return 0; },
+    });
+}
+
+fn esc_sv_blk(opt_b: Option<Book>) -> I64 reads [Book] uses [] {
+    return read_book(match opt_b {
+        Option::Some(b) => { b.as_view() },
+        Option::None => { return 0; },
+    });
+}
+
+fn esc_sl(opt_a: Option<Array<I64, 2>>) -> I64 uses [] {
+    return sum_sl(match opt_a {
+        Option::Some(a) => a.as_slice(),
+        Option::None => { return 0; },
+    });
+}
+
+fn esc_temp_arm(flag: Bool) -> I64 reads [Book] uses [] {
+    let outer: Book = Book { cash: 2 };
+    let a: I64 = read_book(match flag {
+        true => make_book().as_view(),
+        false => outer.as_view(),
+    });
+    let s: Slice<I64> = match flag {
+        true => [1, 2].as_slice(),
+        false => [3, 4].as_slice(),
+    };
+    return a + s[0];
+}

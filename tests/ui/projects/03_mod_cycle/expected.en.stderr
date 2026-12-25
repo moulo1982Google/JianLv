@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/03_mod_cycle/src/b.jian:1:1: error [E_MOD_CYCLE]: cyclic module import detected: a -> b -> a

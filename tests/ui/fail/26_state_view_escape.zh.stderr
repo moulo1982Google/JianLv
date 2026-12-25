@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/26_state_view_escape.jian:2:1: 错误 [E_STATE_VIEW_ESCAPE]: 非逃逸冷态视图 `StateView<Book>` 禁止出现在返回值、复合字段、容器、`Option`/`Result` 或越出源作用域
+  修复建议：`StateView<S>` 仅允许作为函数形参或短于源冷态作用域的局部只读绑定使用

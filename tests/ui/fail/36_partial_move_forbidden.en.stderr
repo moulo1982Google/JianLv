@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/36_partial_move_forbidden.jian:9:12: error [E_PARTIAL_MOVE_FORBIDDEN]: cannot partially move Move-typed field 'M' out of 'w.m'
+  hint: destructure the whole value with `match`, or call `.clone()` on cloneable fields

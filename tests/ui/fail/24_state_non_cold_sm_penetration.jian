@@ -1,0 +1,8 @@
+state module;
+state machine M {
+    initial state A { s: Str }
+    terminal state B {}
+    event E {}
+    on A + E -> B {}
+}
+state Bad { pub m: M }

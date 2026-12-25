@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/04_parse_missing_uses.jian:1:15: error [E_PARSE_MISSING_USES]: function 'f' must explicitly declare `uses [...]` (use `uses []` for pure functions)
+  hint: add `uses []` for pure functions or `uses [EffectName]` for effectful functions

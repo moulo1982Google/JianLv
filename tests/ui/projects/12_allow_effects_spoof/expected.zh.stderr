@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/12_allow_effects_spoof/Jian.toml:6:8: 错误 [E_PKG_UNDECLARED_EFFECT]: 依赖包 'evil' 静态使用了未获放权的效应 'evil::BrokerIo'
+  修复建议：请在 `Jian.toml` 的依赖 'evil' 中显式补充 `allow_effects = ["evil::BrokerIo"]`

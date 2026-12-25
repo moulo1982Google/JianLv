@@ -111,9 +111,10 @@ fn main() {
     let s0 = FuturesOrderState::PendingNew { intent_seq: 1, qty: Qty::new(5) };
     assert!(!s0.is_terminal());
 
-    // Denied event on PendingNew
-    let denied = s0.clone().step(FuturesOrderEvent::RequestCancel {});
-    assert_eq!(denied, Err(FuturesOrderError::Denied { state: "PendingNew", event: "RequestCancel" }));
+    // Denied event on PendingNew (线性状态机不实现 Clone，构造独立实例验证)
+    let s0_denied = FuturesOrderState::PendingNew { intent_seq: 1, qty: Qty::new(5) };
+    let denied = s0_denied.step(FuturesOrderEvent::RequestCancel {});
+    assert_eq!(denied, Err(FuturesOrderError::Denied { state: "PendingNew".to_string(), event: "RequestCancel".to_string() }));
 
     // BrokerAck -> Accepted
     let s1 = s0.step(FuturesOrderEvent::BrokerAck { order_sys_id: "  225880".to_string() }).unwrap();
@@ -135,7 +136,7 @@ fn main() {
 
     // Terminal rejects all subsequent events
     let after_done = s5.step(FuturesOrderEvent::CancelAck { reason: "late".to_string() });
-    assert_eq!(after_done, Err(FuturesOrderError::TerminalState { state: "Filled" }));
+    assert_eq!(after_done, Err(FuturesOrderError::TerminalState { state: "Filled".to_string() }));
 }
 "#;
 

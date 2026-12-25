@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/03_parse_bare_return.jian:2:11: 错误 [E_PARSE_EXPECTED]: `return` 必须显式携带返回值表达式（`Unit` 函数请写 `return ();`）（期望：expr (or `()` for Unit)，实际：`;`）
+  修复建议：若函数返回 `Unit`，请显式写作 `return ();`

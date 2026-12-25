@@ -1,0 +1,7 @@
+state Book { pub x: I64 }
+fn f() -> I64 uses [] {
+    let mut b: Book = Book { x: 1 };
+    let v: StateView<Book> = b.as_view();
+    b.x = 2;
+    return v.x;
+}

@@ -1,0 +1,4 @@
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:5:5: error [E_VISIBILITY_LEAK]: public item 'leak1' leaks less-visible symbol 'PrivS' in its signature
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:5:5: error [E_VISIBILITY_LEAK]: public item 'leak1' leaks less-visible symbol 'PrivU' in its signature
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:5:5: error [E_VISIBILITY_LEAK]: public item 'leak1' leaks less-visible symbol 'PrivE' in its signature
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:6:5: error [E_VISIBILITY_LEAK]: public item 'leak2' leaks less-visible symbol 'PrivSt' in its signature

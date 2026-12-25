@@ -1,0 +1,1 @@
+<UI_ROOT>/projects/14_workspace_ambiguous_target/Jian.toml:1:1: error [E_WORKSPACE_AMBIGUOUS_TARGET]: workspace target is ambiguous or member not found: app1, app2

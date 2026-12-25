@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/34_use_after_move.jian:6:12: 错误 [E_USE_AFTER_MOVE]: 变量 'b' 已在第 5 行被移动，禁止再次使用
+  修复建议：若需保留副本且类型允许克隆，请在移动前显式调用 `.clone()`；若为 `let mut` 变量可整体重新赋值后再使用

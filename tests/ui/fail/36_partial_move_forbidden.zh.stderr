@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/36_partial_move_forbidden.jian:9:12: 错误 [E_PARTIAL_MOVE_FORBIDDEN]: 禁止从复合路径 'w.m' 部分移出 Move 类型字段 'M'
+  修复建议：请通过 `match` 整体解构，或对可克隆字段显式调用 `.clone()`

@@ -1,0 +1,4 @@
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:5:5: 错误 [E_VISIBILITY_LEAK]: 公开项 'leak1' 的签名泄露了可见性更窄的符号 'PrivS'
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:5:5: 错误 [E_VISIBILITY_LEAK]: 公开项 'leak1' 的签名泄露了可见性更窄的符号 'PrivU'
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:5:5: 错误 [E_VISIBILITY_LEAK]: 公开项 'leak1' 的签名泄露了可见性更窄的符号 'PrivE'
+<UI_ROOT>/projects/06_visibility_leak_matrix/src/lib.jian:6:5: 错误 [E_VISIBILITY_LEAK]: 公开项 'leak2' 的签名泄露了可见性更窄的符号 'PrivSt'

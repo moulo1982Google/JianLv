@@ -1,0 +1,2 @@
+hotfix module;
+pub fn h() -> I64 uses [] { return 1; }

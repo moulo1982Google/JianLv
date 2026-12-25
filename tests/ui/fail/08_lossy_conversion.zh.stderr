@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/08_lossy_conversion.jian:2:12: 错误 [E_LOSSY_CONVERSION]: `I64 -> I32` 存在潜在精度损失或符号越界，禁止调用 `from`
+  修复建议：请改用安全检查转换 `I32::try_from(...)` 并处理返回的 `Option<I32>`

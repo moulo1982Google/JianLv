@@ -1,0 +1,12 @@
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:19:28: 错误 [E_STATE_VIEW_ESCAPE]: 非逃逸冷态视图 `StateView<Book>` 禁止出现在返回值、复合字段、容器、`Option`/`Result` 或越出源作用域
+  修复建议：`StateView<S>` 仅允许作为函数形参或短于源冷态作用域的局部只读绑定使用
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:26:28: 错误 [E_STATE_VIEW_ESCAPE]: 非逃逸冷态视图 `StateView<Book>` 禁止出现在返回值、复合字段、容器、`Option`/`Result` 或越出源作用域
+  修复建议：`StateView<S>` 仅允许作为函数形参或短于源冷态作用域的局部只读绑定使用
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:33:28: 错误 [E_SLICE_ESCAPE]: 非逃逸视图 `Slice<T>` 非法逃逸（禁止出现在返回值、字段、容器、非法嵌套或越出源变量词法作用域）
+  修复建议：`Slice<T>` 仅允许作为函数形参或短于源数组作用域的局部只读视图使用
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:41:17: 错误 [E_STATE_VIEW_ESCAPE]: 非逃逸冷态视图 `StateView<Book>` 禁止出现在返回值、复合字段、容器、`Option`/`Result` 或越出源作用域
+  修复建议：`StateView<S>` 仅允许作为函数形参或短于源冷态作用域的局部只读绑定使用
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:45:17: 错误 [E_SLICE_ESCAPE]: 非逃逸视图 `Slice<T>` 非法逃逸（禁止出现在返回值、字段、容器、非法嵌套或越出源变量词法作用域）
+  修复建议：`Slice<T>` 仅允许作为函数形参或短于源数组作用域的局部只读视图使用
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:46:18: 错误 [E_SLICE_ESCAPE]: 非逃逸视图 `Slice<T>` 非法逃逸（禁止出现在返回值、字段、容器、非法嵌套或越出源变量词法作用域）
+  修复建议：`Slice<T>` 仅允许作为函数形参或短于源数组作用域的局部只读视图使用

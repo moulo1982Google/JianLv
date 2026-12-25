@@ -1,0 +1,3 @@
+import b::mk;
+import c::use_t;
+fn main() -> Int uses [] { return use_t(mk()); }

@@ -1,0 +1,6 @@
+state machine M {
+    initial state Event {}
+    terminal state Done {}
+    event Go {}
+    on Event + Go -> Done {}
+}

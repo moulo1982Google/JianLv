@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/05_parse_invalid_vis.jian:1:1: 错误 [E_PARSE_INVALID_VISIBILITY]: 此处禁止使用可见性修饰符 `pub` / `pub(pkg)`

@@ -1,0 +1,2 @@
+<UI_ROOT>/projects/09_hotfix_aliased_fs_effect/src/lib.jian:3:27: error [E_HOTFIX_FORBIDDEN_EFFECT]: hotfix module cannot declare or directly/transitively use privileged host effect 'Fs'
+<UI_ROOT>/projects/09_hotfix_aliased_fs_effect/src/lib.jian:3:44: error [E_HOTFIX_FORBIDDEN_EFFECT]: hotfix module cannot declare or directly/transitively use privileged host effect 'Fs'

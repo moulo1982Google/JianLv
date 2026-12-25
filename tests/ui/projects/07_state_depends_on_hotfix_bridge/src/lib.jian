@@ -1,0 +1,3 @@
+state module;
+import pkg::mid::m;
+pub fn s() -> I64 uses [] { return m(); }

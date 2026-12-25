@@ -1,21 +1,48 @@
-//! 简律 (Jian) Step 1A 语义类型系统与检查产物 (`TypeInfo`)。
-//!
-//! 本模块由 `checker` 构建并交由 `codegen` 直接消费，确保前后端类型推导、
-//! 常量折叠与安全门禁 100% 单一真源，杜绝重复推导引发的漂移。
+//! 简律 (Jian) Step 1B 静态类型系统、精确位宽整数、定点单位、冷热块、一等状态机与三档所有权分类。
 
+use crate::ast::Visibility;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-/// 静态栈值/容器总尺寸硬上限（256 KB，防止 Windows 1MB 默认线程栈溢出）。
-pub const MAX_STACK_TYPE_BYTES: usize = 262_144;
-/// `Array<T, N>` 与 `RingBuf<T, N>` 单层元素数量上限。
+/// 硬上限：任何单一类型（含嵌套数组/结构体/冷态块）静态栈字节估算不得超过 256 KB。
+pub const MAX_STACK_TYPE_BYTES: usize = 256 * 1024;
+/// 硬上限：数组/环形缓冲最大元素容量（防止编译期溢出与超大栈帧）。
 pub const MAX_CONTAINER_CAP: usize = 65_536;
-/// `FixedStr<N>` 字节容量上限。
+/// 硬上限：定长栈字符串最大字节容量。
 pub const MAX_FIXED_STR_CAP: usize = 4_096;
-/// `Fixed<scale = S>` 允许的最大十进制小数位。
+/// 硬上限：定点小数精度最大支持 `scale = 12`（默认内置 `Price`/`Qty`/`Notional` 为 `8`）。
 pub const MAX_FIXED_SCALE: u8 = 12;
 
-/// 精确位宽整数枚举（`Int` 为 `I64` 的严格别名）。
+/// 简律三档所有权分类（独立于 Rust 后端 `is_rust_copy()`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OwnershipKind {
+    /// 透明按值拷贝（含标量、`Str`、`FixedStr`、`Slice`、`StateView`、`Order::Error` 及纯值 `Array<T, N>`）。
+    ValueCopy,
+    /// 默认 Move，允许显式 `.clone()`（`RingBuf`、`StateBlock`、含 Move 元素复合类型）。
+    MoveCloneable,
+    /// 严格线性不可克隆（`StateMachine` 及任意包含 `StateMachine` 的复合类型）。
+    MoveLinear,
+}
+
+impl OwnershipKind {
+    pub const fn is_move(self) -> bool {
+        !matches!(self, Self::ValueCopy)
+    }
+
+    pub const fn is_linear(self) -> bool {
+        matches!(self, Self::MoveLinear)
+    }
+
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::MoveLinear, _) | (_, Self::MoveLinear) => Self::MoveLinear,
+            (Self::MoveCloneable, _) | (_, Self::MoveCloneable) => Self::MoveCloneable,
+            (Self::ValueCopy, Self::ValueCopy) => Self::ValueCopy,
+        }
+    }
+}
+
+/// 精确位宽整数族（`Int` 为 `I64` 的严格类型别名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntWidth {
     I8,
@@ -119,28 +146,25 @@ impl IntWidth {
         }
     }
 
-    /// 校验 `src -> self` 是否为数学上 100% 无损扩宽。
+    /// 精确无损扩宽白名单（`Dst::from(src)` 仅在值域完全包含时放行）。
     pub const fn is_lossless_from(self, src: Self) -> bool {
-        if self as u8 == src as u8 {
+        if matches!(
+            (self, src),
+            (Self::I8, Self::I8)
+                | (Self::I16, Self::I16)
+                | (Self::I32, Self::I32)
+                | (Self::I64, Self::I64)
+                | (Self::I128, Self::I128)
+                | (Self::U8, Self::U8)
+                | (Self::U16, Self::U16)
+                | (Self::U32, Self::U32)
+                | (Self::U64, Self::U64)
+        ) {
             return true;
         }
-        matches!(
-            (src, self),
-            (Self::I8, Self::I16 | Self::I32 | Self::I64 | Self::I128)
-                | (Self::I16, Self::I32 | Self::I64 | Self::I128)
-                | (Self::I32, Self::I64 | Self::I128)
-                | (Self::I64, Self::I128)
-                | (
-                    Self::U8,
-                    Self::U16 | Self::U32 | Self::U64 | Self::I16 | Self::I32 | Self::I64 | Self::I128
-                )
-                | (
-                    Self::U16,
-                    Self::U32 | Self::U64 | Self::I32 | Self::I64 | Self::I128
-                )
-                | (Self::U32, Self::U64 | Self::I64 | Self::I128)
-                | (Self::U64, Self::I128)
-        )
+        let (smin, smax) = src.bounds_i128();
+        let (dmin, dmax) = self.bounds_i128();
+        smin >= dmin && smax <= dmax
     }
 }
 
@@ -163,6 +187,14 @@ impl UnitDef {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
+    pub field_vis: Vec<Visibility>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateBlockDef {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+    pub field_vis: Vec<Visibility>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +216,21 @@ pub enum EnumVariantDefKind {
     Struct(Vec<(String, Ty)>),
 }
 
-/// 已解析语义类型。
+pub type SmStateEntry = (String, Vec<(String, Ty)>, bool);
+pub type SmEventEntry = (String, Vec<(String, Ty)>);
+
+/// 一等状态机语义定义（包含唯一初态、全部状态及终态标记、全部事件）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateMachineDef {
+    pub name: String,
+    pub initial_state: String,
+    /// `(state_name, fields, is_terminal)`
+    pub states: Vec<SmStateEntry>,
+    /// `(event_name, fields)`
+    pub events: Vec<SmEventEntry>,
+}
+
+/// 已解析语义类型（多模块/多包模式下 `String` 键为规范全局唯一键，单文件模式下保持裸名兼容）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ty {
     Unit,
@@ -205,6 +251,11 @@ pub enum Ty {
     },
     Struct(String),
     Enum(String),
+    StateBlock(String),
+    StateView(String),
+    StateMachine(String),
+    StateMachineEvent(String),
+    StateMachineError(String),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Array(Box<Ty>, usize),
@@ -212,6 +263,15 @@ pub enum Ty {
     FixedStr(usize),
     RingBuf(Box<Ty>, usize),
     Never,
+}
+
+/// 打包类型表引用，简化递归类型谓词签名。
+#[derive(Clone, Copy)]
+pub struct TypeTables<'a> {
+    pub structs: &'a HashMap<String, StructDef>,
+    pub enums: &'a HashMap<String, EnumDef>,
+    pub state_blocks: &'a HashMap<String, StateBlockDef>,
+    pub state_machines: &'a HashMap<String, StateMachineDef>,
 }
 
 impl Ty {
@@ -253,7 +313,7 @@ impl Ty {
         }
     }
 
-    /// 剥离精化区间，返回对应基类型（用于二元运算与 `match` 模式字面量期望类型传播）。
+    /// 剥离精化区间，保留基础类型。
     pub fn strip_refinement(&self) -> Self {
         match self {
             Self::Int { width, .. } => Self::Int {
@@ -274,209 +334,747 @@ impl Ty {
     }
 
     pub fn is_refined(&self) -> bool {
-        matches!(
-            self,
-            Self::Int { range: Some(_), .. }
-                | Self::Fixed { range: Some(_), .. }
-                | Self::Bps { .. }
-        )
+        match self {
+            Self::Int { range, .. } | Self::Fixed { range, .. } => range.is_some(),
+            Self::Bps { min, max } => *min != i64::MIN || *max != i64::MAX,
+            _ => false,
+        }
     }
 
-    /// 判定类型是否支持 `< <= > >=` 序比较（仅限精确整数、同单位 `Fixed`、`Bps`）。
+    /// 是否支持有序比较（`<`/`<=`/`>`/`>=`）。
     pub fn is_ordered_scalar(&self) -> bool {
         matches!(self, Self::Int { .. } | Self::Fixed { .. } | Self::Bps { .. })
     }
 
-    /// 归纳谓词：判断类型（含嵌套于 `Option`/`Result`/`Struct`/`Enum` 内）是否包含精化区间。
-    pub fn contains_refinement(
-        &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
-    ) -> bool {
-        self.contains_refinement_inner(structs, enums, &mut HashSet::new(), &mut HashMap::new())
+    /// 递归检查类型自身或其嵌套结构/枚举/容器/状态机是否包含任何精化区间。
+    pub fn contains_refinement(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_refinement_inner(tables, &mut HashSet::new(), &mut HashMap::new())
     }
 
     fn contains_refinement_inner(
         &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
+        tables: TypeTables<'_>,
         visiting: &mut HashSet<String>,
         memo: &mut HashMap<String, bool>,
     ) -> bool {
         match self {
-            Self::Int { range: Some(_), .. }
-            | Self::Fixed { range: Some(_), .. }
-            | Self::Bps { .. } => true,
-            Self::Option(inner) | Self::Array(inner, _) | Self::RingBuf(inner, _) => {
-                inner.contains_refinement_inner(structs, enums, visiting, memo)
-            }
+            Self::Int { range, .. } | Self::Fixed { range, .. } => range.is_some(),
+            Self::Bps { min, max } => *min != i64::MIN || *max != i64::MAX,
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::Slice(inner)
+            | Self::RingBuf(inner, _) => inner.contains_refinement_inner(tables, visiting, memo),
             Self::Result(ok, err) => {
-                ok.contains_refinement_inner(structs, enums, visiting, memo)
-                    || err.contains_refinement_inner(structs, enums, visiting, memo)
+                ok.contains_refinement_inner(tables, visiting, memo)
+                    || err.contains_refinement_inner(tables, visiting, memo)
             }
             Self::Struct(name) => {
                 let key = format!("S:{name}");
-                if let Some(&cached) = memo.get(&key) {
-                    return cached;
+                if let Some(&v) = memo.get(&key) {
+                    return v;
                 }
                 if !visiting.insert(key.clone()) {
                     return false;
                 }
-                let hit = structs.get(name).is_some_and(|sd| {
+                let res = tables.structs.get(name).is_some_and(|sd| {
                     sd.fields
                         .iter()
-                        .any(|(_, fty)| fty.contains_refinement_inner(structs, enums, visiting, memo))
+                        .any(|(_, t)| t.contains_refinement_inner(tables, visiting, memo))
                 });
                 visiting.remove(&key);
-                memo.insert(key, hit);
-                hit
+                memo.insert(key, res);
+                res
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_blocks.get(name).is_some_and(|sb| {
+                    sb.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_refinement_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
             }
             Self::Enum(name) => {
                 let key = format!("E:{name}");
-                if let Some(&cached) = memo.get(&key) {
-                    return cached;
+                if let Some(&v) = memo.get(&key) {
+                    return v;
                 }
                 if !visiting.insert(key.clone()) {
                     return false;
                 }
-                let hit = enums.get(name).is_some_and(|ed| {
+                let res = tables.enums.get(name).is_some_and(|ed| {
                     ed.variants.iter().any(|v| match &v.kind {
                         EnumVariantDefKind::Unit => false,
                         EnumVariantDefKind::Tuple(ts) => ts
                             .iter()
-                            .any(|t| t.contains_refinement_inner(structs, enums, visiting, memo)),
-                        EnumVariantDefKind::Struct(fs) => fs.iter().any(|(_, t)| {
-                            t.contains_refinement_inner(structs, enums, visiting, memo)
-                        }),
+                            .any(|t| t.contains_refinement_inner(tables, visiting, memo)),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .any(|(_, t)| t.contains_refinement_inner(tables, visiting, memo)),
                     })
                 });
                 visiting.remove(&key);
-                memo.insert(key, hit);
-                hit
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachine(name) => {
+                let key = format!("SM:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.states.iter().any(|(_, fs, _)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_refinement_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.events.iter().any(|(_, fs)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_refinement_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
             }
             _ => false,
         }
     }
 
-    /// 归纳谓词：判断类型是否直接或间接包含非逃逸视图 `Slice<T>`（带记忆化，严格 `O(V + E)`）。
-    pub fn contains_slice(
-        &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
-    ) -> bool {
-        self.contains_slice_inner(structs, enums, &mut HashSet::new(), &mut HashMap::new())
+    /// 递归检查类型内部是否包含非逃逸视图 `Slice<T>`（带记忆化，严格 `O(V + E)`）。
+    pub fn contains_slice(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_slice_inner(tables, &mut HashSet::new(), &mut HashMap::new())
     }
 
     fn contains_slice_inner(
         &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
+        tables: TypeTables<'_>,
         visiting: &mut HashSet<String>,
         memo: &mut HashMap<String, bool>,
     ) -> bool {
         match self {
             Self::Slice(_) => true,
             Self::Option(inner) | Self::Array(inner, _) | Self::RingBuf(inner, _) => {
-                inner.contains_slice_inner(structs, enums, visiting, memo)
+                inner.contains_slice_inner(tables, visiting, memo)
             }
             Self::Result(ok, err) => {
-                ok.contains_slice_inner(structs, enums, visiting, memo)
-                    || err.contains_slice_inner(structs, enums, visiting, memo)
+                ok.contains_slice_inner(tables, visiting, memo)
+                    || err.contains_slice_inner(tables, visiting, memo)
             }
             Self::Struct(name) => {
                 let key = format!("S:{name}");
-                if let Some(&cached) = memo.get(&key) {
-                    return cached;
+                if let Some(&v) = memo.get(&key) {
+                    return v;
                 }
                 if !visiting.insert(key.clone()) {
                     return false;
                 }
-                let hit = structs.get(name).is_some_and(|sd| {
+                let res = tables.structs.get(name).is_some_and(|sd| {
                     sd.fields
                         .iter()
-                        .any(|(_, fty)| fty.contains_slice_inner(structs, enums, visiting, memo))
+                        .any(|(_, t)| t.contains_slice_inner(tables, visiting, memo))
                 });
                 visiting.remove(&key);
-                memo.insert(key, hit);
-                hit
+                memo.insert(key, res);
+                res
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_blocks.get(name).is_some_and(|sb| {
+                    sb.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_slice_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
             }
             Self::Enum(name) => {
                 let key = format!("E:{name}");
-                if let Some(&cached) = memo.get(&key) {
-                    return cached;
+                if let Some(&v) = memo.get(&key) {
+                    return v;
                 }
                 if !visiting.insert(key.clone()) {
                     return false;
                 }
-                let hit = enums.get(name).is_some_and(|ed| {
+                let res = tables.enums.get(name).is_some_and(|ed| {
                     ed.variants.iter().any(|v| match &v.kind {
                         EnumVariantDefKind::Unit => false,
                         EnumVariantDefKind::Tuple(ts) => ts
                             .iter()
-                            .any(|t| t.contains_slice_inner(structs, enums, visiting, memo)),
+                            .any(|t| t.contains_slice_inner(tables, visiting, memo)),
                         EnumVariantDefKind::Struct(fs) => fs
                             .iter()
-                            .any(|(_, t)| t.contains_slice_inner(structs, enums, visiting, memo)),
+                            .any(|(_, t)| t.contains_slice_inner(tables, visiting, memo)),
                     })
                 });
                 visiting.remove(&key);
-                memo.insert(key, hit);
-                hit
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachine(name) => {
+                let key = format!("SM:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.states.iter().any(|(_, fs, _)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_slice_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.events.iter().any(|(_, fs)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_slice_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
             }
             _ => false,
         }
     }
 
-    /// 归纳谓词：判断类型是否直接或通过结构体字段间接包含 `Array<T, N>`（用于识别可派生 `Slice<T>` 的底层数组根）。
-    pub fn contains_array(&self, structs: &HashMap<String, StructDef>) -> bool {
-        self.contains_array_inner(structs, &mut HashSet::new(), &mut HashMap::new())
+    /// 递归检查类型内部是否包含非逃逸视图 `StateView<S>`。
+    pub fn contains_state_view(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_state_view_inner(tables, &mut HashSet::new(), &mut HashMap::new())
     }
 
-    fn contains_array_inner(
+    fn contains_state_view_inner(
         &self,
-        structs: &HashMap<String, StructDef>,
+        tables: TypeTables<'_>,
         visiting: &mut HashSet<String>,
         memo: &mut HashMap<String, bool>,
     ) -> bool {
         match self {
-            Self::Array(_, _) => true,
+            Self::StateView(_) => true,
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::Slice(inner)
+            | Self::RingBuf(inner, _) => inner.contains_state_view_inner(tables, visiting, memo),
+            Self::Result(ok, err) => {
+                ok.contains_state_view_inner(tables, visiting, memo)
+                    || err.contains_state_view_inner(tables, visiting, memo)
+            }
             Self::Struct(name) => {
-                if let Some(&cached) = memo.get(name) {
-                    return cached;
+                let key = format!("S:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
                 }
-                if !visiting.insert(name.clone()) {
+                if !visiting.insert(key.clone()) {
                     return false;
                 }
-                let hit = structs.get(name).is_some_and(|sd| {
+                let res = tables.structs.get(name).is_some_and(|sd| {
                     sd.fields
                         .iter()
-                        .any(|(_, fty)| fty.contains_array_inner(structs, visiting, memo))
+                        .any(|(_, t)| t.contains_state_view_inner(tables, visiting, memo))
                 });
-                visiting.remove(name);
-                memo.insert(name.clone(), hit);
-                hit
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_blocks.get(name).is_some_and(|sb| {
+                    sb.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_state_view_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::Enum(name) => {
+                let key = format!("E:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.enums.get(name).is_some_and(|ed| {
+                    ed.variants.iter().any(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => false,
+                        EnumVariantDefKind::Tuple(ts) => ts
+                            .iter()
+                            .any(|t| t.contains_state_view_inner(tables, visiting, memo)),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .any(|(_, t)| t.contains_state_view_inner(tables, visiting, memo)),
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachine(name) => {
+                let key = format!("SM:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.states.iter().any(|(_, fs, _)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_state_view_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.events.iter().any(|(_, fs)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_state_view_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
             }
             _ => false,
         }
     }
 
-    /// 判断类型是否为局部绑定/形参允许的视图形态（仅裸 `Slice<T>` 或单层 `Option<Slice<T>>`，且内层 `T` 不含 `Slice`）。
-    pub fn is_valid_local_slice_type(
+    /// 递归检查类型是否直接或间接包含冷状态块 `StateBlock` 或状态机 `StateMachine`（供 `hotfix` 按值防火墙使用）。
+    pub fn contains_state_or_sm(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_state_or_sm_inner(tables, &mut HashSet::new(), &mut HashMap::new())
+    }
+
+    fn contains_state_or_sm_inner(
         &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
+        tables: TypeTables<'_>,
+        visiting: &mut HashSet<String>,
+        memo: &mut HashMap<String, bool>,
     ) -> bool {
         match self {
-            Self::Slice(inner) => !inner.contains_slice(structs, enums),
-            Self::Option(inner) => match inner.as_ref() {
-                Self::Slice(elem) => !elem.contains_slice(structs, enums),
-                _ => !self.contains_slice(structs, enums),
-            },
-            _ => !self.contains_slice(structs, enums),
+            Self::StateBlock(_) | Self::StateMachine(_) => true,
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::Slice(inner)
+            | Self::RingBuf(inner, _) => inner.contains_state_or_sm_inner(tables, visiting, memo),
+            Self::Result(ok, err) => {
+                ok.contains_state_or_sm_inner(tables, visiting, memo)
+                    || err.contains_state_or_sm_inner(tables, visiting, memo)
+            }
+            Self::Struct(name) => {
+                let key = format!("S:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.structs.get(name).is_some_and(|sd| {
+                    sd.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_state_or_sm_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::Enum(name) => {
+                let key = format!("E:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.enums.get(name).is_some_and(|ed| {
+                    ed.variants.iter().any(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => false,
+                        EnumVariantDefKind::Tuple(ts) => ts
+                            .iter()
+                            .any(|t| t.contains_state_or_sm_inner(tables, visiting, memo)),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .any(|(_, t)| t.contains_state_or_sm_inner(tables, visiting, memo)),
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.events.iter().any(|(_, fs)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_state_or_sm_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            _ => false,
         }
     }
 
-    /// 判断类型在生成的 Rust 代码中是否实现了 `Copy`（无需在读取处额外插入 `.clone()`）。
+    /// 递归穿透全部复合载体（含 `StateMachine` 全部状态字段），检测冷状态块 `state <Name>` 中严禁出现的堆/视图类型（`Str`/`Slice`/`StateView`）。
+    pub fn contains_non_cold_heap_or_view(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_non_cold_inner(tables, &mut HashSet::new(), &mut HashMap::new())
+    }
+
+    fn contains_non_cold_inner(
+        &self,
+        tables: TypeTables<'_>,
+        visiting: &mut HashSet<String>,
+        memo: &mut HashMap<String, bool>,
+    ) -> bool {
+        match self {
+            Self::Str | Self::Slice(_) | Self::StateView(_) | Self::StateMachineError(_) => true,
+            Self::Option(inner) | Self::Array(inner, _) | Self::RingBuf(inner, _) => {
+                inner.contains_non_cold_inner(tables, visiting, memo)
+            }
+            Self::Result(ok, err) => {
+                ok.contains_non_cold_inner(tables, visiting, memo)
+                    || err.contains_non_cold_inner(tables, visiting, memo)
+            }
+            Self::Struct(name) => {
+                let key = format!("S:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.structs.get(name).is_some_and(|sd| {
+                    sd.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_non_cold_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_blocks.get(name).is_some_and(|sb| {
+                    sb.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_non_cold_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::Enum(name) => {
+                let key = format!("E:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.enums.get(name).is_some_and(|ed| {
+                    ed.variants.iter().any(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => false,
+                        EnumVariantDefKind::Tuple(ts) => ts
+                            .iter()
+                            .any(|t| t.contains_non_cold_inner(tables, visiting, memo)),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .any(|(_, t)| t.contains_non_cold_inner(tables, visiting, memo)),
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachine(name) => {
+                let key = format!("SM:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.states.iter().any(|(_, fs, _)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_non_cold_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.events.iter().any(|(_, fs)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_non_cold_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            _ => false,
+        }
+    }
+
+    /// 计算简律三档所有权分类（带记忆化，严格 `O(V + E)`）。
+    pub fn ownership_kind(&self, tables: TypeTables<'_>) -> OwnershipKind {
+        self.ownership_kind_inner(tables, &mut HashSet::new(), &mut HashMap::new())
+    }
+
+    fn ownership_kind_inner(
+        &self,
+        tables: TypeTables<'_>,
+        visiting: &mut HashSet<String>,
+        memo: &mut HashMap<String, OwnershipKind>,
+    ) -> OwnershipKind {
+        match self {
+            Self::Unit
+            | Self::Bool
+            | Self::Str
+            | Self::Int { .. }
+            | Self::Fixed { .. }
+            | Self::Bps { .. }
+            | Self::Slice(_)
+            | Self::StateView(_)
+            | Self::FixedStr(_)
+            | Self::StateMachineError(_)
+            | Self::Never => OwnershipKind::ValueCopy,
+            Self::StateMachine(_) => OwnershipKind::MoveLinear,
+            Self::RingBuf(elem, _) => {
+                let ek = elem.ownership_kind_inner(tables, visiting, memo);
+                OwnershipKind::MoveCloneable.combine(ek)
+            }
+            // 定长 `Array<T, N>` 忠实对齐 Rust `[T; N]`：纯 ValueCopy 元素保持 ValueCopy，Move 元素自动升级
+            Self::Array(elem, _) | Self::Option(elem) => {
+                elem.ownership_kind_inner(tables, visiting, memo)
+            }
+            Self::Result(ok, err) => ok
+                .ownership_kind_inner(tables, visiting, memo)
+                .combine(err.ownership_kind_inner(tables, visiting, memo)),
+            Self::Struct(name) => {
+                let key = format!("S:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return OwnershipKind::ValueCopy;
+                }
+                let res = tables.structs.get(name).map_or(OwnershipKind::ValueCopy, |sd| {
+                    sd.fields.iter().fold(OwnershipKind::ValueCopy, |acc, (_, t)| {
+                        acc.combine(t.ownership_kind_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return OwnershipKind::MoveCloneable;
+                }
+                let res = tables
+                    .state_blocks
+                    .get(name)
+                    .map_or(OwnershipKind::MoveCloneable, |sb| {
+                        sb.fields
+                            .iter()
+                            .fold(OwnershipKind::MoveCloneable, |acc, (_, t)| {
+                                acc.combine(t.ownership_kind_inner(tables, visiting, memo))
+                            })
+                    });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::Enum(name) => {
+                let key = format!("E:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return OwnershipKind::ValueCopy;
+                }
+                let res = tables.enums.get(name).map_or(OwnershipKind::ValueCopy, |ed| {
+                    ed.variants.iter().fold(OwnershipKind::ValueCopy, |acc, v| match &v.kind {
+                        EnumVariantDefKind::Unit => acc,
+                        EnumVariantDefKind::Tuple(ts) => ts.iter().fold(acc, |a, t| {
+                            a.combine(t.ownership_kind_inner(tables, visiting, memo))
+                        }),
+                        EnumVariantDefKind::Struct(fs) => fs.iter().fold(acc, |a, (_, t)| {
+                            a.combine(t.ownership_kind_inner(tables, visiting, memo))
+                        }),
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return OwnershipKind::ValueCopy;
+                }
+                let res = tables
+                    .state_machines
+                    .get(name)
+                    .map_or(OwnershipKind::ValueCopy, |sm| {
+                        sm.events.iter().fold(OwnershipKind::ValueCopy, |acc, (_, fs)| {
+                            fs.iter().fold(acc, |a, (_, t)| {
+                                a.combine(t.ownership_kind_inner(tables, visiting, memo))
+                            })
+                        })
+                    });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+        }
+    }
+
+    /// 递归检查类型是否直接或间接包含数组或冷状态块（用于 `for` 循环借用重绑源传播）。
+    pub fn contains_array_or_state(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_array_or_state_inner(tables, &mut HashSet::new())
+    }
+
+    fn contains_array_or_state_inner(
+        &self,
+        tables: TypeTables<'_>,
+        visiting: &mut HashSet<String>,
+    ) -> bool {
+        match self {
+            Self::Array(_, _) | Self::StateBlock(_) => true,
+            Self::Struct(name) => {
+                let key = format!("S:{name}");
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.structs.get(name).is_some_and(|sd| {
+                    sd.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_array_or_state_inner(tables, visiting))
+                });
+                visiting.remove(&key);
+                res
+            }
+            _ => false,
+        }
+    }
+
+    /// 检查 `Slice<T>` 是否仅以合法局部形式出现（允许裸 `Slice<T>` 或单层 `Option<Slice<T>>`，不含 `StateView`）。
+    pub fn is_valid_local_slice_type(&self, tables: TypeTables<'_>) -> bool {
+        if self.contains_state_view(tables) {
+            return false;
+        }
+        match self {
+            Self::Slice(inner) => !inner.contains_slice(tables),
+            Self::Option(inner) => match inner.as_ref() {
+                Self::Slice(elem) => !elem.contains_slice(tables),
+                other => !other.contains_slice(tables),
+            },
+            _ => !self.contains_slice(tables),
+        }
+    }
+
+    /// 检查 `StateView<S>` 是否仅以合法形式出现（仅允许裸 `StateView<S>`，严禁 `Option<StateView<S>>` 或任何嵌套）。
+    pub fn is_valid_local_state_view_type(&self, tables: TypeTables<'_>) -> bool {
+        match self {
+            Self::StateView(_) => true,
+            _ => !self.contains_state_view(tables),
+        }
+    }
+
+    /// 判断类型在生成的 Rust 代码中是否实现了 `Copy`（独立于 Jian `OwnershipKind`）。
     pub fn is_rust_copy(&self) -> bool {
         matches!(
             self,
@@ -486,18 +1084,15 @@ impl Ty {
                 | Self::Fixed { .. }
                 | Self::Bps { .. }
                 | Self::Slice(_)
+                | Self::StateView(_)
                 | Self::FixedStr(_)
                 | Self::Never
         )
     }
 
-    /// 按保守 `(size, align)` 对齐规则估算静态栈字节占用（带记忆化，严格 `O(V + E)`，防菱形 DAG 卡死与对齐低估）。
-    pub fn static_size_bytes(
-        &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
-    ) -> usize {
-        self.static_layout_inner(structs, enums, &mut HashSet::new(), &mut HashMap::new())
+    /// 按保守 `(size, align)` 对齐规则估算静态栈字节占用（带记忆化，严格 `O(V + E)`）。
+    pub fn static_size_bytes(&self, tables: TypeTables<'_>) -> usize {
+        self.static_layout_inner(tables, &mut HashSet::new(), &mut HashMap::new())
             .0
     }
 
@@ -511,10 +1106,25 @@ impl Ty {
         }
     }
 
+    fn layout_fields(
+        fields: &[(String, Ty)],
+        tables: TypeTables<'_>,
+        visiting: &mut HashSet<String>,
+        memo: &mut HashMap<String, (usize, usize)>,
+    ) -> (usize, usize) {
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        for (_, t) in fields {
+            let (fsz, fal) = t.static_layout_inner(tables, visiting, memo);
+            max_align = max_align.max(fal);
+            offset = Self::align_up(offset, fal).saturating_add(fsz);
+        }
+        (Self::align_up(offset, max_align), max_align)
+    }
+
     fn static_layout_inner(
         &self,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
+        tables: TypeTables<'_>,
         visiting: &mut HashSet<String>,
         memo: &mut HashMap<String, (usize, usize)>,
     ) -> (usize, usize) {
@@ -526,32 +1136,32 @@ impl Ty {
                 let sz = width.byte_size();
                 (sz, sz)
             }
-            Self::Fixed { .. } | Self::Bps { .. } => (8, 8),
+            Self::Fixed { .. } | Self::Bps { .. } | Self::StateView(_) => (8, 8),
             Self::Slice(_) => (16, 8),
+            Self::StateMachineError(_) => (56, 8),
             Self::FixedStr(n) => (Self::align_up(n.saturating_add(8), 8), 8),
             Self::Option(inner) => {
-                let (isz, ialign) = inner.static_layout_inner(structs, enums, visiting, memo);
+                let (isz, ialign) = inner.static_layout_inner(tables, visiting, memo);
                 let align = ialign.max(1);
                 let tag_padded = Self::align_up(1, align);
                 (Self::align_up(tag_padded.saturating_add(isz), align), align)
             }
             Self::Result(ok, err) => {
-                let (osz, oal) = ok.static_layout_inner(structs, enums, visiting, memo);
-                let (esz, eal) = err.static_layout_inner(structs, enums, visiting, memo);
+                let (osz, oal) = ok.static_layout_inner(tables, visiting, memo);
+                let (esz, eal) = err.static_layout_inner(tables, visiting, memo);
                 let align = oal.max(eal).max(1);
                 let tag_padded = Self::align_up(1, align);
                 let payload = osz.max(esz);
                 (Self::align_up(tag_padded.saturating_add(payload), align), align)
             }
             Self::Array(elem, n) => {
-                let (esz, eal) = elem.static_layout_inner(structs, enums, visiting, memo);
+                let (esz, eal) = elem.static_layout_inner(tables, visiting, memo);
                 let stride = Self::align_up(esz, eal);
                 (stride.saturating_mul(*n), eal)
             }
             Self::RingBuf(elem, n) => {
-                // 底层为 `[Option<T>; N]` + `head: usize` + `len: usize`
                 let (osz, oal) =
-                    Self::Option(elem.clone()).static_layout_inner(structs, enums, visiting, memo);
+                    Self::Option(elem.clone()).static_layout_inner(tables, visiting, memo);
                 let align = oal.max(8);
                 let buf_sz = Self::align_up(osz, oal).saturating_mul(*n);
                 let total = Self::align_up(buf_sz, 8).saturating_add(16);
@@ -565,16 +1175,26 @@ impl Ty {
                 if !visiting.insert(key.clone()) {
                     return (0, 1);
                 }
-                let layout = structs.get(name).map_or((0, 1), |sd| {
-                    let mut offset = 0usize;
-                    let mut max_align = 1usize;
-                    for (_, t) in &sd.fields {
-                        let (fsz, fal) = t.static_layout_inner(structs, enums, visiting, memo);
-                        max_align = max_align.max(fal);
-                        offset = Self::align_up(offset, fal).saturating_add(fsz);
-                    }
-                    (Self::align_up(offset, max_align), max_align)
-                });
+                let layout = tables
+                    .structs
+                    .get(name)
+                    .map_or((0, 1), |sd| Self::layout_fields(&sd.fields, tables, visiting, memo));
+                visiting.remove(&key);
+                memo.insert(key, layout);
+                layout
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&cached) = memo.get(&key) {
+                    return cached;
+                }
+                if !visiting.insert(key.clone()) {
+                    return (0, 1);
+                }
+                let layout = tables
+                    .state_blocks
+                    .get(name)
+                    .map_or((0, 1), |sb| Self::layout_fields(&sb.fields, tables, visiting, memo));
                 visiting.remove(&key);
                 memo.insert(key, layout);
                 layout
@@ -587,7 +1207,7 @@ impl Ty {
                 if !visiting.insert(key.clone()) {
                     return (0, 1);
                 }
-                let layout = enums.get(name).map_or((0, 1), |ed| {
+                let layout = tables.enums.get(name).map_or((0, 1), |ed| {
                     let mut max_payload = 0usize;
                     let mut max_align = 1usize;
                     for v in &ed.variants {
@@ -597,23 +1217,14 @@ impl Ty {
                                 let mut off = 0usize;
                                 let mut ma = 1usize;
                                 for t in ts {
-                                    let (fsz, fal) =
-                                        t.static_layout_inner(structs, enums, visiting, memo);
+                                    let (fsz, fal) = t.static_layout_inner(tables, visiting, memo);
                                     ma = ma.max(fal);
                                     off = Self::align_up(off, fal).saturating_add(fsz);
                                 }
                                 (Self::align_up(off, ma), ma)
                             }
                             EnumVariantDefKind::Struct(fs) => {
-                                let mut off = 0usize;
-                                let mut ma = 1usize;
-                                for (_, t) in fs {
-                                    let (fsz, fal) =
-                                        t.static_layout_inner(structs, enums, visiting, memo);
-                                    ma = ma.max(fal);
-                                    off = Self::align_up(off, fal).saturating_add(fsz);
-                                }
-                                (Self::align_up(off, ma), ma)
+                                Self::layout_fields(fs, tables, visiting, memo)
                             }
                         };
                         max_payload = max_payload.max(vsz);
@@ -627,40 +1238,102 @@ impl Ty {
                 memo.insert(key, layout);
                 layout
             }
+            Self::StateMachine(name) => {
+                let key = format!("SM:{name}");
+                if let Some(&cached) = memo.get(&key) {
+                    return cached;
+                }
+                if !visiting.insert(key.clone()) {
+                    return (0, 1);
+                }
+                let layout = tables.state_machines.get(name).map_or((0, 1), |sm| {
+                    let mut max_payload = 0usize;
+                    let mut max_align = 1usize;
+                    for (_, fs, _) in &sm.states {
+                        let (vsz, val) = Self::layout_fields(fs, tables, visiting, memo);
+                        max_payload = max_payload.max(vsz);
+                        max_align = max_align.max(val);
+                    }
+                    let tag_sz = if sm.states.len() <= 1 { 0 } else { 1 };
+                    let total = Self::align_up(tag_sz, max_align).saturating_add(max_payload);
+                    (Self::align_up(total, max_align), max_align)
+                });
+                visiting.remove(&key);
+                memo.insert(key, layout);
+                layout
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&cached) = memo.get(&key) {
+                    return cached;
+                }
+                if !visiting.insert(key.clone()) {
+                    return (0, 1);
+                }
+                let layout = tables.state_machines.get(name).map_or((0, 1), |sm| {
+                    let mut max_payload = 0usize;
+                    let mut max_align = 1usize;
+                    for (_, fs) in &sm.events {
+                        let (vsz, val) = Self::layout_fields(fs, tables, visiting, memo);
+                        max_payload = max_payload.max(vsz);
+                        max_align = max_align.max(val);
+                    }
+                    let tag_sz = if sm.events.len() <= 1 { 0 } else { 1 };
+                    let total = Self::align_up(tag_sz, max_align).saturating_add(max_payload);
+                    (Self::align_up(total, max_align), max_align)
+                });
+                visiting.remove(&key);
+                memo.insert(key, layout);
+                layout
+            }
+        }
+    }
+
+    /// 带显示名映射的诊断格式化（支持跨兼容桶冲突时自动展示 `pkg@ver::Type`）。
+    pub fn display_with(&self, display_map: &HashMap<String, String>) -> String {
+        let map_name = |k: &str| display_map.get(k).cloned().unwrap_or_else(|| k.to_string());
+        match self {
+            Self::Unit => "Unit".to_string(),
+            Self::Bool => "Bool".to_string(),
+            Self::Str => "Str".to_string(),
+            Self::Int { width, range } => match range {
+                Some((min, max)) => format!("{}<{min}..={max}>", width.jian_name()),
+                None => width.jian_name().to_string(),
+            },
+            Self::Fixed { name, range, .. } => {
+                let dn = map_name(name);
+                match range {
+                    Some((min, max)) => format!("{dn}<{min}..={max}>"),
+                    None => dn,
+                }
+            }
+            Self::Bps { min, max } => format!("Bps<{min}..={max}>"),
+            Self::Struct(k) | Self::Enum(k) | Self::StateBlock(k) | Self::StateMachine(k) => {
+                map_name(k)
+            }
+            Self::StateView(k) => format!("StateView<{}>", map_name(k)),
+            Self::StateMachineEvent(k) => format!("{}::Event", map_name(k)),
+            Self::StateMachineError(k) => format!("{}::Error", map_name(k)),
+            Self::Option(inner) => format!("Option<{}>", inner.display_with(display_map)),
+            Self::Result(ok, err) => format!(
+                "Result<{}, {}>",
+                ok.display_with(display_map),
+                err.display_with(display_map)
+            ),
+            Self::Array(elem, cap) => format!("Array<{}, {cap}>", elem.display_with(display_map)),
+            Self::Slice(elem) => format!("Slice<{}>", elem.display_with(display_map)),
+            Self::FixedStr(cap) => format!("FixedStr<{cap}>"),
+            Self::RingBuf(elem, cap) => {
+                format!("RingBuf<{}, {cap}>", elem.display_with(display_map))
+            }
+            Self::Never => "Never".to_string(),
         }
     }
 }
 
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unit => write!(f, "Unit"),
-            Self::Bool => write!(f, "Bool"),
-            Self::Str => write!(f, "Str"),
-            Self::Int { width, range } => {
-                write!(f, "{}", width.jian_name())?;
-                if let Some((min, max)) = range {
-                    write!(f, "<{min}..={max}>")?;
-                }
-                Ok(())
-            }
-            Self::Fixed { name, range, .. } => {
-                write!(f, "{name}")?;
-                if let Some((min, max)) = range {
-                    write!(f, "<{min}..={max}>")?;
-                }
-                Ok(())
-            }
-            Self::Bps { min, max } => write!(f, "Bps<{min}..={max}>"),
-            Self::Struct(n) | Self::Enum(n) => write!(f, "{n}"),
-            Self::Option(inner) => write!(f, "Option<{inner}>"),
-            Self::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
-            Self::Array(elem, cap) => write!(f, "Array<{elem}, {cap}>"),
-            Self::Slice(elem) => write!(f, "Slice<{elem}>"),
-            Self::FixedStr(cap) => write!(f, "FixedStr<{cap}>"),
-            Self::RingBuf(elem, cap) => write!(f, "RingBuf<{elem}, {cap}>"),
-            Self::Never => write!(f, "Never"),
-        }
+        write!(f, "{}", self.display_with(&HashMap::new()))
     }
 }
 
@@ -672,6 +1345,19 @@ pub enum FoldedConst {
     Bps(i64),
 }
 
+/// 静态解析后的限定路径目标（供 `codegen` 零歧义生成多包/一等状态机代码）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedPathTarget {
+    StructCtor(String),
+    StateBlockCtor(String),
+    EnumVariant(String, String),
+    StateMachineInit(String, String),
+    StateMachineEventCtor(String, String),
+    StateMachineErrorCtor(String, String),
+    FnCall(String),
+    BuiltinAssoc(String, String),
+}
+
 /// 静态检查收集的完整语义表，供 `codegen` 零歧义消费。
 #[derive(Clone, Debug, Default)]
 pub struct TypeInfo {
@@ -679,17 +1365,51 @@ pub struct TypeInfo {
     pub unit_suffixes: HashMap<String, String>,
     pub structs: HashMap<String, StructDef>,
     pub enums: HashMap<String, EnumDef>,
+    pub state_blocks: HashMap<String, StateBlockDef>,
+    pub state_machines: HashMap<String, StateMachineDef>,
     pub fn_sigs: HashMap<String, (Vec<Ty>, Ty, Vec<String>)>,
+    pub fn_reads: HashMap<String, Vec<String>>,
     pub effect_sigs: HashMap<String, HashMap<String, (Vec<Ty>, Ty)>>,
     pub expr_tys: HashMap<usize, Ty>,
     pub folded_consts: HashMap<usize, FoldedConst>,
-    /// 标记哪几个 `ExprKind::MethodCall` 的 `expr.id` 实际为 `Effect.method(...)` 调用。
+    /// 标记哪几个 `ExprKind::MethodCall` 的 `expr.id` 实际为 `Effect.method(...)` 调用，并记录规范 `EffectId`。
     pub effect_calls: HashSet<usize>,
+    pub resolved_effect_calls: HashMap<usize, String>,
+    /// 记录表达式路径/调用/结构体字面量的规范目标，彻底消除多模块/状态机代码生成歧义。
+    pub resolved_paths: HashMap<usize, ResolvedPathTarget>,
     /// 标记哪几个 `Match`（表达式 `expr.id` 或语句 `stmt.id`）作用于精化类型且无通配分支，需要生成 `_ => unreachable!`。
     pub refined_match_needs_fallback: HashSet<usize>,
+    /// 标记哪几个 `Match`（表达式 `expr.id` 或语句 `stmt.id`）是作用于 Move 值的只读借用匹配（需发射 Edition 无关 `&(<pat>) + ref`）。
+    pub readonly_matches: HashSet<usize>,
+    /// 记录只读 `Match` 每个分支需要从 `&T` 重绑为值类型 `T` 的变量表 `(match_id, arm_idx) -> [(var_name, ty)]`。
+    pub readonly_match_arm_rebinds: HashMap<(usize, usize), Vec<(String, Ty)>>,
+    /// 标记 `let _: MoveTy = expr;` 对应的 `expr.id`，使后端发射全限定 `std::mem::drop::<T>(expr);`。
+    pub move_drop_exprs: HashSet<usize>,
+    /// 标记处于消费位的 Move 变量/状态字段/事件字段表达式 `expr.id`，后端不插 `.clone()`。
+    pub move_consume_exprs: HashSet<usize>,
+    /// 标记哪几个 `ExprKind::Binary` (`==`/`!=`) 作用于 Move 两侧，后端发射 `(&lhs) == (&rhs)`。
+    pub move_eq_exprs: HashSet<usize>,
     /// 记录每个 `state machine` 解析后的状态字段与事件字段类型。
     pub sm_state_fields: HashMap<(String, String), HashMap<String, Ty>>,
     pub sm_event_fields: HashMap<(String, String), HashMap<String, Ty>>,
+    /// 多模块/多包展示名与 Rust 零碰撞标识符映射（单文件模式下为空，沿用原生名称）。
+    pub type_display: HashMap<String, String>,
+    pub type_rust_names: HashMap<String, String>,
+    pub sm_rust_names: HashMap<String, (String, String, String)>,
+    pub fn_rust_names: HashMap<String, String>,
+    pub effect_rust_names: HashMap<String, String>,
+    pub effect_param_names: HashMap<String, String>,
+}
+
+impl TypeInfo {
+    pub fn tables(&self) -> TypeTables<'_> {
+        TypeTables {
+            structs: &self.structs,
+            enums: &self.enums,
+            state_blocks: &self.state_blocks,
+            state_machines: &self.state_machines,
+        }
+    }
 }
 
 /// 安全将 `(-)? u128` 折叠为 `i128`（完整支持 `i128::MIN = -(2^127)` 而绝不溢出）。

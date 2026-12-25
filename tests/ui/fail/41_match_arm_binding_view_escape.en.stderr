@@ -1,0 +1,12 @@
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:19:28: error [E_STATE_VIEW_ESCAPE]: non-escaping `StateView<Book>` cannot escape via return types, fields, containers, `Option`/`Result`, or inner scopes
+  hint: keep `StateView<S>` as a function parameter or local read-only binding within the source state's scope
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:26:28: error [E_STATE_VIEW_ESCAPE]: non-escaping `StateView<Book>` cannot escape via return types, fields, containers, `Option`/`Result`, or inner scopes
+  hint: keep `StateView<S>` as a function parameter or local read-only binding within the source state's scope
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:33:28: error [E_SLICE_ESCAPE]: non-escaping view `Slice<T>` cannot escape via return types, fields, containers, invalid nesting, or inner lexical scopes
+  hint: keep `Slice<T>` as a function parameter or local view whose source outlives it
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:41:17: error [E_STATE_VIEW_ESCAPE]: non-escaping `StateView<Book>` cannot escape via return types, fields, containers, `Option`/`Result`, or inner scopes
+  hint: keep `StateView<S>` as a function parameter or local read-only binding within the source state's scope
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:45:17: error [E_SLICE_ESCAPE]: non-escaping view `Slice<T>` cannot escape via return types, fields, containers, invalid nesting, or inner lexical scopes
+  hint: keep `Slice<T>` as a function parameter or local view whose source outlives it
+<UI_ROOT>/fail/41_match_arm_binding_view_escape.jian:46:18: error [E_SLICE_ESCAPE]: non-escaping view `Slice<T>` cannot escape via return types, fields, containers, invalid nesting, or inner lexical scopes
+  hint: keep `Slice<T>` as a function parameter or local view whose source outlives it

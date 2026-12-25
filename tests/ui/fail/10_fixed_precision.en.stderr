@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/10_fixed_precision.jian:3:12: error [E_FIXED_PRECISION]: decimal literal '1.234_tk' exceeds fractional scale=2

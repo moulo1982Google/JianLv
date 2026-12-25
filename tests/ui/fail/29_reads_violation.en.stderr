@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/29_reads_violation.jian:2:6: error [E_READS_VIOLATION]: function 'f' accepts `StateView<Book>` without declaring `reads [Book]`
+  hint: add `reads [Book]` between the return type and `uses [...]`

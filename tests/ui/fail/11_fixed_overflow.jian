@@ -1,0 +1,3 @@
+fn f() -> Price uses [] {
+    return 999999999999.0_px;
+}

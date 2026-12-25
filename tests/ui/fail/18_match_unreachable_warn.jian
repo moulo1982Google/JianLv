@@ -1,0 +1,7 @@
+fn f(b: Bool) -> I64 uses [] {
+    return match b {
+        true => 1,
+        false => 2,
+        _ => 3,
+    };
+}

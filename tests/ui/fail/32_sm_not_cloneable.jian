@@ -1,0 +1,10 @@
+state machine M {
+    initial state A {}
+    terminal state B {}
+    event Go {}
+    on A + Go -> B {}
+}
+fn f() -> M uses [] {
+    let m: M = M::A {};
+    return m.clone();
+}

@@ -1,0 +1,3 @@
+fn secret_fn() -> I64 uses [] { return 1; }
+pub struct Boxed { secret: I64 }
+pub fn mk() -> Boxed uses [] { return Boxed { secret: 1 }; }

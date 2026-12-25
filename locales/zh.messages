@@ -7,7 +7,9 @@ ui.expected_found = （期望：{expected}，实际：{found}）
 ui.fix_hint = 修复建议：{hint}
 ui.check_ok = 通过：{file} 已完成全部静态检查。
 ui.compiled = 已编译：{file} -> {out}
-ui.usage = 简律 (Jian) v0.1.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian>\n  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] <文件.jian> [-o <输出.rs>]\n  jian run [--lang zh|en] [--locale-file <配置表>] <文件.jian>\n  jian lsp [--lang zh|en] [--locale-file <配置表>]
+ui.lock_written = 已生成确定性锁文件：{path}
+ui.vendor_written = 已离线打包外部依赖至：{path}
+ui.usage = 简律 (Jian) v0.2.0 — AI-First 编译器\n用法:\n  jian check [--lang zh|en] [--locale-file <配置表>] [--format json|text] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml>\n  jian compile [--lang zh|en] [--locale-file <配置表>] [--format json|text] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml> [-o <输出.rs>]\n  jian run [--lang zh|en] [--locale-file <配置表>] [-p <成员包>] [--offline] [--frozen] <文件.jian|工程目录|Jian.toml>\n  jian lock [--offline] [工程目录|Jian.toml]\n  jian tree [--duplicates] [--offline] [--frozen] [工程目录|Jian.toml]\n  jian audit [--offline] [--frozen] [工程目录|Jian.toml]\n  jian vendor [--offline] [--frozen] [工程目录|Jian.toml]\n  jian lsp [--lang zh|en] [--locale-file <配置表>]
 
 # 词法诊断
 E_LEX_ESCAPE.msg = 不支持的转义字符 '\{ch}'
@@ -162,3 +164,82 @@ E_NO_MAIN.msg = 缺少入口函数，无法运行程序（需要 `fn main() -> I
 E_NO_MAIN.hint = 请定义 `fn main() -> Int uses [Console] { ... return 0; }`
 E_INVALID_MAIN.msg = `main` 函数签名必须为 `fn main() -> Int uses [...]`
 E_UNSUPPORTED_MAIN_EFFECT.msg = `jian run` 当前仅自动装配内置 `Console` 副作用（检测到 `{effect}`）
+
+# 清单、工作区与包图诊断
+E_MANIFEST_PARSE.msg = 清单或锁文件语法错误：{detail}
+E_MANIFEST_UNKNOWN_KEY.msg = 清单包含未知节或未知字段 '{key}'
+E_MANIFEST_FORBIDDEN_HOOK.msg = 禁止在 `Jian.toml` 中声明构建或安装脚本钩子 '{key}'
+E_MANIFEST_FORBIDDEN_HOOK.hint = 简律严禁拉包/构建期静默执行脚本，请移除 '{key}'
+E_MANIFEST_INVALID_PATH.msg = 非法、越界、缺失或包含符号链接的路径 '{path}'
+E_MANIFEST_INVALID_DEP.msg = 依赖 '{dep}' 声明非法（须恰选 `path` 或 `git` 之一且目标包名一致）
+E_MANIFEST_INVALID_VERSION.msg = 非法版本号或版本约束 '{ver}'
+E_MANIFEST_INVALID_GIT_URL.msg = 非法或不安全的 Git 地址/引用 '{url}'（禁止 `-` 开头、明文 `http://` 或空白字符）
+E_MANIFEST_GIT_UNPINNED.msg = Git 依赖 '{dep}' 未锁定精确 `tag` 或 `rev`
+E_MANIFEST_GIT_UNPINNED.hint = 请为 Git 依赖补充 `tag = "..."` 或 `rev = "..."` 以保证构建可复现
+E_WORKSPACE_AMBIGUOUS_TARGET.msg = 工作区目标不唯一或未找到成员：{detail}
+E_WORKSPACE_AMBIGUOUS_TARGET.hint = 请使用 `-p <成员包名>` 明确指定目标应用包
+E_PKG_CYCLE.msg = 检测到包间循环依赖：{cycle}
+E_PKG_VERSION_CONFLICT.msg = 包 '{pkg}' 版本或内容哈希冲突：{detail}
+E_PKG_DUPLICATE_MAJOR.msg = 已开启 `deny_duplicate_majors`，禁止包 '{pkg}' 跨兼容版本共存（{versions}）
+E_PKG_DUPLICATE_STATE_MAJOR.msg = 冷状态包 '{pkg}' 禁止跨兼容版本共存（检测到 {versions}）
+E_PKG_DUPLICATE_STATE_MAJOR.hint = 含 `state module` 的冷状态账本全仓只允许单一主版本，请统一升级或通过根 `[override]` 收敛
+E_PKG_UNDECLARED_EFFECT.msg = 依赖包 '{dep}' 静态使用了未获放权的效应 '{effect}'
+E_PKG_UNDECLARED_EFFECT.hint = 请在 `Jian.toml` 的依赖 '{dep}' 中显式补充 `allow_effects = ["{effect}"]`
+E_PKG_OFFLINE_MISSING.msg = 离线模式 `--offline` 下缺少本地缓存或 `vendor/` 依赖 '{dep}'
+E_LOCK_OUTDATED.msg = 冻结模式 `--frozen` 下 `Jian.lock` 缺失或已过期：{detail}
+E_LOCK_OUTDATED.hint = 请先执行 `jian lock` 刷新并核对 `Jian.lock`
+E_LOCK_HASH_MISMATCH.msg = 冻结模式 `--frozen` 下包 '{pkg}' 的内容哈希、Git 提交或效应摘要与 `Jian.lock` 不一致
+
+# 模块防火墙、路径与可见性诊断
+E_MOD_FORBIDDEN_MOD_FILE.msg = 禁止使用 `mod.jian` 文件（'{path}'）
+E_MOD_FORBIDDEN_MOD_FILE.hint = 简律采用“目录路径即模块名”，请直接将模块命名为 `<目录名>.jian` 或 `<子模块名>.jian`
+E_MOD_INVALID_NAME.msg = 非法包名或模块路径段 '{name}'（须满足 `[a-z][a-z0-9_]*` 且不得为保留字或 `src/lib`/`src/main` 子目录）
+E_MOD_PATH_CONFLICT.msg = 模块路径或同级符号命名冲突：'{path}'
+E_MOD_HEADER_POSITION.msg = 模块头 `state module;` / `hotfix module;` 仅允许出现在文件首条且不可重复
+E_MOD_CYCLE.msg = 同包模块间存在循环导入：{cycle}
+E_PARSE_INVALID_VISIBILITY.msg = 此处禁止使用可见性修饰符 `pub` / `pub(pkg)`
+E_IMPORT_WILDCARD_FORBIDDEN.msg = 禁止通配符导入 `import ...::*`
+E_IMPORT_WILDCARD_FORBIDDEN.hint = 请显式列出导入的符号或模块别名
+E_IMPORT_UNDECLARED_DEP.msg = 禁止导入未在 `Jian.toml` `[dependencies]` 直接声明的包 '{pkg}'（幽灵依赖）
+E_IMPORT_UNKNOWN_MODULE.msg = 未找到模块路径 '{path}'
+E_IMPORT_UNKNOWN_SYMBOL.msg = 模块 '{module}' 中不存在符号 '{symbol}'
+E_IMPORT_NAME_CONFLICT.msg = 导入名称 '{name}' 与当前模块已有声明、其他导入或内置保留名冲突
+E_VISIBILITY_ITEM.msg = 符号 '{symbol}' 可见性不足，无法从当前模块访问
+E_VISIBILITY_FIELD.msg = 类型 '{owner}' 的字段 '{field}' 可见性不足，无法从当前模块访问
+E_VISIBILITY_LEAK.msg = 公开项 '{owner}' 的签名泄露了可见性更窄的符号 '{leaked}'
+
+# 冷热隔离与 StateView 诊断
+E_PKG_LAYER_MISMATCH.msg = 模块头 `{header}` 与包 `Jian.toml` 层级配置 `layer = "{layer}"` 冲突
+E_STATE_DEPENDS_ON_HOTFIX.msg = 冷状态层 '{state_owner}' 禁止直接或间接依赖热更层 '{hotfix_target}'
+E_HOTFIX_STATEFUL.decl.msg = 热更模块禁止声明冷状态块或状态机 '{name}'
+E_HOTFIX_STATEFUL.construct.msg = 热更模块禁止直接构造冷状态块或状态机初态 '{name}'
+E_HOTFIX_STATEFUL.direct_value.msg = 热更模块禁止按值接收、持有或返回冷状态/状态机类型 '{ty}'（请改用 `StateView<S>`）
+E_HOTFIX_STATEFUL.sm_step.msg = 热更模块禁止直接调用 `.step()` 推进状态机 '{ty}'（请返回纯值事件由冷核推进）
+E_HOTFIX_FORBIDDEN_EFFECT.msg = 热更模块禁止声明或直接/间接调用高危系统效应 '{effect}'
+E_STATE_NON_COLD_FIELD.msg = 冷状态块 '{state}' 的字段 '{field}' 包含非零堆分配或视图类型 '{ty}'
+E_STATE_VIEW_NON_STATE.msg = `StateView` 或 `reads [...]` 只能引用 `state <Name>` 冷状态类型，实际为 '{ty}'
+E_STATE_VIEW_ESCAPE.msg = 非逃逸冷态视图 `StateView<{state}>` 禁止出现在返回值、复合字段、容器、`Option`/`Result` 或越出源作用域
+E_STATE_VIEW_ESCAPE.hint = `StateView<S>` 仅允许作为函数形参或短于源冷态作用域的局部只读绑定使用
+E_STATE_VIEW_IMMUTABLE.msg = 禁止通过只读视图 `StateView` 修改、变更或按值移出 '{name}'
+E_STATE_VIEW_ALIAS_MUTATION.msg = 禁止在只读视图 '{view}' 活跃期间修改源冷态变量 '{name}'
+E_READS_VIOLATION.direct.msg = 函数 '{context}' 接受 `StateView<{state}>` 却未在签名声明 `reads [{state}]`
+E_READS_VIOLATION.transitive.msg = 函数 '{context}' 调用了需要 `reads [{state}]` 的函数 '{callee}'，却未在自身签名声明
+E_READS_VIOLATION.hint = 请在函数返回类型后、`uses [...]` 前补充 `reads [{state}]`
+E_DUP_READS_STATE.msg = 函数 '{fn_name}' 的 `reads [...]` 重复声明了冷状态 '{state}'
+
+# 一等状态机与默认 Move 诊断
+E_SM_RESERVED_NAME.msg = 状态机 '{sm}' 内禁止将状态或事件命名为保留名 '{name}'
+E_SM_NON_INITIAL_CONSTRUCT.msg = 禁止直接构造状态机 '{sm}' 的非初始状态 '{state}'（仅允许构造唯一 `initial state`）
+E_SM_NOT_CLONEABLE.msg = 线性类型 '{ty}'（含 `state machine`）禁止调用 `.clone()`
+E_SM_IN_CONTAINER_FORBIDDEN.msg = 禁止将线性类型 '{ty}'（含 `state machine`）放入 `Array`/`Slice`/`RingBuf` 容器
+E_USE_AFTER_MOVE.msg = 变量 '{name}' 已在第 {moved_line} 行被移动，禁止再次使用
+E_USE_AFTER_MOVE.hint = 若需保留副本且类型允许克隆，请在移动前显式调用 `.clone()`；若为 `let mut` 变量可整体重新赋值后再使用
+E_USE_AFTER_MOVE_IN_LOOP.msg = 循环体内移动了外层变量 '{name}' 且在回边或 `continue` 前未无条件重新赋值
+E_PARTIAL_MOVE_FORBIDDEN.msg = 禁止从复合路径 '{path}' 部分移出 Move 类型字段 '{ty}'
+E_PARTIAL_MOVE_FORBIDDEN.hint = 请通过 `match` 整体解构，或对可克隆字段显式调用 `.clone()`
+E_MOVE_OUT_OF_CONTAINER.msg = 禁止从容器直接按值移出或隐式克隆 Move 类型元素 '{ty}'
+E_MOVE_IN_ARRAY_REPEAT.msg = 数组重复初始化 `[expr; N]`（N >= 2）禁止使用 Move 类型表达式 '{ty}'
+E_MOVE_WHILE_BORROWED.msg = 变量 '{name}' 正处于活跃只读借用（`Slice`/`StateView`/`for`/方法接收者/只读 `match`）期间，禁止移动
+E_MOVE_IN_GUARD.msg = 状态机 `when` 守卫表达式禁止消费移动字段 '{name}'
+E_MOVE_IN_CONTRACT.msg = 纯契约 `requires` / `ensures` 禁止消费移动变量或形参 '{name}'
+E_ENSURES_MOVED_PARAM.msg = 后置契约 `ensures` 引用了在函数体执行路径中已被移动的形参 '{name}'

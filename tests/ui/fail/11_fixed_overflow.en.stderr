@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/11_fixed_overflow.jian:2:12: error [E_FIXED_OVERFLOW]: fixed-point literal '999999999999.0_px' overflows i64 for unit 'Price'

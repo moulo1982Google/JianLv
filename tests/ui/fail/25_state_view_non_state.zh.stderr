@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/25_state_view_non_state.jian:2:41: 错误 [E_STATE_VIEW_NON_STATE]: `StateView` 或 `reads [...]` 只能引用 `state <Name>` 冷状态类型，实际为 'Plain'
+<UI_ROOT>/fail/25_state_view_non_state.jian:2:9: 错误 [E_STATE_VIEW_NON_STATE]: `StateView` 或 `reads [...]` 只能引用 `state <Name>` 冷状态类型，实际为 'Plain'

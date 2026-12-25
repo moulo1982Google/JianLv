@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/34_use_after_move.jian:6:12: error [E_USE_AFTER_MOVE]: use of moved variable 'b' (moved at line 5)
+  hint: call `.clone()` before moving if the type is cloneable, or reassign a `let mut` binding as a whole
