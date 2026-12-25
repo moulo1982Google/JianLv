@@ -27,9 +27,12 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: 生成覆盖率报告并输出摘要
+      - name: 生成覆盖率报告并输出摘要（合并默认与 jit 双特性）
         run: |
-          cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --workspace --all-targets
+          cargo llvm-cov --no-report --workspace --all-targets --features jit
+          cargo llvm-cov report --lcov --output-path lcov.info
           echo "### 简律 (Jian) Rust 测试覆盖率摘要" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
