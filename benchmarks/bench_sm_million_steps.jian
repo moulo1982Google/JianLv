@@ -1,0 +1,154 @@
+// B2: 多分支一等状态机百万次 .step() 基准（5 态 6 事件带 when 守卫与 deny）
+
+state machine OrderTicket {
+    initial state Draft { qty: Qty }
+    state Active { target: Qty, filled: Qty }
+    state Canceling { target: Qty, filled: Qty }
+    terminal state Filled { total: Qty }
+    terminal state Canceled { filled: Qty }
+
+    event Submit {}
+    event PartialFill { q: Qty }
+    event FullFill { q: Qty }
+    event RequestCancel {}
+    event CancelRejected {}
+    event CancelAck {}
+
+    on Draft + Submit -> Active { target: state.qty, filled: 0 }
+    on Draft + CancelAck -> Canceled { filled: 0 }
+    deny Draft + PartialFill;
+    deny Draft + FullFill;
+    deny Draft + RequestCancel;
+    deny Draft + CancelRejected;
+
+    on Active + PartialFill when state.filled + event.q >= state.target -> Filled {
+        total: state.filled + event.q,
+    }
+    on Active + PartialFill when event.q > 0 -> Active {
+        target: state.target,
+        filled: state.filled + event.q,
+    }
+    on Active + FullFill when event.q > 0 -> Filled {
+        total: state.filled + event.q,
+    }
+    on Active + RequestCancel -> Canceling {
+        target: state.target,
+        filled: state.filled,
+    }
+    deny Active + Submit;
+    deny Active + CancelRejected;
+    deny Active + CancelAck;
+
+    on Canceling + CancelRejected -> Active {
+        target: state.target,
+        filled: state.filled,
+    }
+    on Canceling + CancelAck -> Canceled {
+        filled: state.filled,
+    }
+    on Canceling + FullFill when event.q > 0 -> Filled {
+        total: state.filled + event.q,
+    }
+    deny Canceling + Submit;
+    deny Canceling + PartialFill;
+    deny Canceling + RequestCancel;
+}
+
+fn print_digit(d: I64) -> Unit uses [Console] {
+    match d {
+        0 => { let _: I64 = Console.print("0"); },
+        1 => { let _: I64 = Console.print("1"); },
+        2 => { let _: I64 = Console.print("2"); },
+        3 => { let _: I64 = Console.print("3"); },
+        4 => { let _: I64 = Console.print("4"); },
+        5 => { let _: I64 = Console.print("5"); },
+        6 => { let _: I64 = Console.print("6"); },
+        7 => { let _: I64 = Console.print("7"); },
+        8 => { let _: I64 = Console.print("8"); },
+        _ => { let _: I64 = Console.print("9"); },
+    }
+    return ();
+}
+
+fn print_checksum(v: I64) -> Unit uses [Console] {
+    let _: I64 = Console.print("CHECKSUM=");
+    let mut x: I64 = v;
+    if x == 0 {
+        print_digit(0);
+        let _: I64 = Console.println("");
+        return ();
+    }
+    let mut buf: Array<I64, 20> = [0; 20];
+    let mut n: U64 = 0_u64;
+    for _ in 0..20 {
+        if x == 0 { break; }
+        buf[n] = x % 10;
+        x = x / 10;
+        n = n + 1_u64;
+    }
+    for k in 0_u64..n {
+        let idx: U64 = n - 1_u64 - k;
+        print_digit(buf[idx]);
+    }
+    let _: I64 = Console.println("");
+    return ();
+}
+
+fn run_sm_steps(iters: I64) -> I64 uses [] {
+    let mut seed: I64 = 987654321;
+    let mut ord: OrderTicket = OrderTicket::Draft { qty: 10.0_qty };
+    let mut filled_cnt: I64 = 0;
+    let mut canceled_cnt: I64 = 0;
+    let mut denied_cnt: I64 = 0;
+    let mut total_filled_raw: I64 = 0;
+
+    for _ in 0..iters {
+        if ord.is_terminal() {
+            ord = OrderTicket::Draft { qty: 10.0_qty };
+        }
+        seed = (seed * 48271) % 2147483647;
+        let kind: I64 = seed % 6;
+        let ev: OrderTicket::Event = if kind == 0 {
+            OrderTicket::Event::Submit {}
+        } else if kind == 1 {
+            OrderTicket::Event::PartialFill { q: 4.0_qty }
+        } else if kind == 2 {
+            OrderTicket::Event::RequestCancel {}
+        } else if kind == 3 {
+            OrderTicket::Event::CancelRejected {}
+        } else if kind == 4 {
+            OrderTicket::Event::CancelAck {}
+        } else {
+            OrderTicket::Event::FullFill { q: 6.0_qty }
+        };
+        let res: Result<OrderTicket, OrderTicket::Error> = ord.step(ev);
+        match res {
+            Result::Ok(next) => {
+                match next {
+                    OrderTicket::Filled { total } => {
+                        filled_cnt = filled_cnt + 1;
+                        total_filled_raw = (total_filled_raw + (total.raw() / 100_000_000)) % 1_000_000_007;
+                    },
+                    OrderTicket::Canceled { filled } => {
+                        canceled_cnt = canceled_cnt + 1;
+                        total_filled_raw = (total_filled_raw + (filled.raw() / 100_000_000)) % 1_000_000_007;
+                    },
+                    _ => {},
+                }
+                ord = next;
+            },
+            Result::Err(_) => {
+                denied_cnt = denied_cnt + 1;
+                ord = OrderTicket::Draft { qty: 10.0_qty };
+            },
+        }
+    }
+    let _: OrderTicket = ord;
+    return (filled_cnt * 1_000_003 + canceled_cnt * 1009 + denied_cnt * 37 + total_filled_raw) % 1_000_000_007;
+}
+
+fn main() -> I64 uses [Console] {
+    let checksum: I64 = run_sm_steps(1_000_000);
+    print_checksum(checksum);
+    return 0;
+}

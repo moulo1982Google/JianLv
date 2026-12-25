@@ -385,11 +385,226 @@ enum RawRet {
     I128(u64, u64),
 }
 
+// ==================== 预解码每函数快速元数据（一次性由 VerifiedModule 派生） ====================
+
+const META_LEAF_AGG_COPY: u8 = 0;
+const META_LEAF_U64_8B: u8 = 1;
+const META_LEAF_STR: u8 = 2;
+const META_LEAF_BOOL: u8 = 3;
+const META_LEAF_OTHER: u8 = 4;
+const META_LEAF_AGG_CONST_PTR: u8 = 12;
+
+/// 每个函数的预解码快速路径元数据（零 `.jbc` 格式改动，100% 源自已验证 `VerifiedModule`）。
+struct FastFuncMeta {
+    num_regs: usize,
+    pslots: usize,
+    frame_bytes: usize,
+    /// `0 = Void`, `1 = 单槽标量/指针/Slice`, `2 = I128 双槽`
+    ret_kind: u8,
+    /// 与 `code` 等长的每指令预解码 64 位侧表，消除热循环中对 `reg_types` / `layouts` / `variants` 的多重索引。
+    meta: Vec<u64>,
+}
+
+fn build_fast_fns(m: &JbcModule) -> Vec<FastFuncMeta> {
+    m.functions
+        .iter()
+        .map(|f| {
+            let ret_kind = match f.ret_reg_ty {
+                RegTy::Void => 0,
+                RegTy::I128Lo => 2,
+                _ => 1,
+            };
+            let mut meta = vec![0u64; f.code.len()];
+            for (pc, &ins) in f.code.iter().enumerate() {
+                let op = (ins >> 56) as u8;
+                match op {
+                    0x58 => {
+                        // FrameSlotPtr: 存 slot_offset
+                        let (_, _, slot_idx) = dec_ri(ins);
+                        if let Some(slot) = f.frame_slots.get(slot_idx as usize) {
+                            meta[pc] = slot.offset as u64;
+                        }
+                    }
+                    0x78 => {
+                        // ReadTag: low 8 bits = tag_bytes, bits 8..64 = variant_count
+                        let (_, _, a, _) = dec_rrr(ins);
+                        if let Some(lid) = f.reg_types.get(a as usize).and_then(|rt| rt.ptr_layout())
+                        {
+                            if let Some(lay) = m.layouts.get(lid as usize) {
+                                if let (Some(tb), Some(vcnt)) =
+                                    (lay.sum_tag_bytes(), lay.sum_variant_count())
+                                {
+                                    meta[pc] = (tb as u64) | ((vcnt as u64) << 8);
+                                }
+                            }
+                        }
+                    }
+                    0x79 => {
+                        // InitVariant: low 32 bits = lay.size, high 32 bits = tag_bytes
+                        let (_, dst, _) = dec_ri(ins);
+                        if let Some(lid) =
+                            f.reg_types.get(dst as usize).and_then(|rt| rt.ptr_layout())
+                        {
+                            if let Some(lay) = m.layouts.get(lid as usize) {
+                                if let Some(tb) = lay.sum_tag_bytes() {
+                                    meta[pc] = (lay.size as u64) | ((tb as u64) << 32);
+                                }
+                            }
+                        }
+                    }
+                    0x7A | 0x7B => {
+                        // VariantStoreField (0x7A) / VariantLoadField (0x7B):
+                        // bits 0..24: rel_off
+                        // bits 24..32: leaf_code
+                        // bits 32..56: fld_size
+                        // bit 56: tag_is_2_bytes
+                        // bit 57: valid_fast
+                        let (r0, base, var12, fld12) = dec_ptr_var(ins);
+                        if let Some(sum_lid) = f
+                            .reg_types
+                            .get(base as usize)
+                            .and_then(|rt| rt.ptr_layout())
+                        {
+                            if let Some(sum_lay) = m.layouts.get(sum_lid as usize) {
+                                if let (Some(tb), Some((rel_off, fld_lid))) = (
+                                    sum_lay.sum_tag_bytes(),
+                                    sum_lay.sum_variant_field(var12 as usize, fld12 as usize),
+                                ) {
+                                    if (tb == 1 || tb == 2) && rel_off < (1 << 24) {
+                                        if let Some(fld_lay) = m.layouts.get(fld_lid as usize) {
+                                            let dst_is_const_ptr = op == 0x7B
+                                                && matches!(
+                                                    f.reg_types.get(r0 as usize),
+                                                    Some(RegTy::ConstPtr(_))
+                                                );
+                                            let leaf_code = if fld_lay.is_leaf() {
+                                                match fld_lay.kind {
+                                                    LayoutKind::Int(IntWidth::I64)
+                                                    | LayoutKind::Int(IntWidth::U64)
+                                                    | LayoutKind::Fixed { .. }
+                                                    | LayoutKind::Bps => META_LEAF_U64_8B,
+                                                    LayoutKind::Str => META_LEAF_STR,
+                                                    LayoutKind::Bool => META_LEAF_BOOL,
+                                                    _ => META_LEAF_OTHER,
+                                                }
+                                            } else if dst_is_const_ptr {
+                                                META_LEAF_AGG_CONST_PTR
+                                            } else {
+                                                META_LEAF_AGG_COPY
+                                            };
+                                            let fsz = fld_lay.size as u64;
+                                            if fsz < (1 << 24) {
+                                                let tag2_bit = u64::from(tb == 2) << 56;
+                                                let valid_bit = 1u64 << 57;
+                                                meta[pc] = (rel_off as u64)
+                                                    | ((leaf_code as u64) << 24)
+                                                    | (fsz << 32)
+                                                    | tag2_bit
+                                                    | valid_bit;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    0x81 | 0x82 => {
+                        // ElemMutPtr / ElemConstPtr:
+                        // Slice: bits 0..32 = stride, bit 63 = 1
+                        // Array: bits 0..32 = stride, bits 32..63 = cap, bit 63 = 0
+                        let (_, _, a, _) = dec_rrr(ins);
+                        if let Some(&at) = f.reg_types.get(a as usize) {
+                            match at {
+                                RegTy::Slice(elid) => {
+                                    if let Some(el) = m.layouts.get(elid as usize) {
+                                        if let Some(stride) = align_up_usize(
+                                            el.size as usize,
+                                            (el.align as usize).max(1),
+                                        ) {
+                                            meta[pc] = (stride as u64) | (1u64 << 63);
+                                        }
+                                    }
+                                }
+                                RegTy::MutPtr(lid)
+                                | RegTy::ConstPtr(lid)
+                                | RegTy::StateView(lid) => {
+                                    if let Some(lay) = m.layouts.get(lid as usize) {
+                                        if let LayoutKind::Array { cap, stride, .. } = lay.kind {
+                                            meta[pc] = (stride as u64) | ((cap as u64) << 32);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            FastFuncMeta {
+                num_regs: f.reg_types.len(),
+                pslots: f.param_reg_slots as usize,
+                frame_bytes: f.frame_mem_bytes as usize,
+                ret_kind,
+                meta,
+            }
+        })
+        .collect()
+}
+
+#[inline(always)]
+fn signed_from_abs(mag: u64, neg: bool) -> Option<i64> {
+    if !neg {
+        if mag <= i64::MAX as u64 {
+            Some(mag as i64)
+        } else {
+            None
+        }
+    } else if mag == 0 {
+        Some(0)
+    } else if mag <= (i64::MAX as u64) + 1 {
+        Some((0u64.wrapping_sub(mag)) as i64)
+    } else {
+        None
+    }
+}
+
+/// 64 位定点乘法 `Price * Qty -> Notional` 零 `__divti3` 快速路径（数学上与 128 位实现 100% 位级等价）。
+#[inline(always)]
+fn fast_mul_price_qty(va: i64, vb: i64) -> Option<i64> {
+    let ua = va.unsigned_abs();
+    let ub = vb.unsigned_abs();
+    if ub <= 184_467_440_736 {
+        let qa = ua / 100_000_000;
+        let ra = ua % 100_000_000;
+        if let Some(hi_part) = qa.checked_mul(ub) {
+            let lo_part = (ra * ub) / 100_000_000;
+            if let Some(mag) = hi_part.checked_add(lo_part) {
+                return signed_from_abs(mag, (va < 0) ^ (vb < 0));
+            }
+        }
+    }
+    let scaled = ((va as i128) * (vb as i128)) / 100_000_000_i128;
+    i64::try_from(scaled).ok()
+}
+
+/// 64 位基点乘法 `Fixed * Bps` 零 `__divti3` 快速路径（无溢出时走单周期 64 位常量魔数除）。
+#[inline(always)]
+fn fast_mul_fixed_bps(va: i64, vb: i64) -> Option<i64> {
+    if let Some(prod) = va.checked_mul(vb) {
+        return Some(prod / 10_000);
+    }
+    let scaled = ((va as i128) * (vb as i128)) / 10_000_i128;
+    i64::try_from(scaled).ok()
+}
+
 // ==================== 纯 Rust 虚拟机实例 ====================
 
 /// `jian-vm` Tier-0 寄存器虚拟机实例。
 pub struct Vm {
     module: VerifiedModule,
+    /// 每函数预解码静态元数据（零运行时查表热路径支撑）。
+    fast_fns: Vec<FastFuncMeta>,
     config: VmConfig,
     /// 固定不重迁冷态内存区（宿主通过 `alloc_cold_state` 分配）。
     cold_mem: Vec<u8>,
@@ -438,6 +653,7 @@ impl Vm {
         }
 
         let m = module.module();
+        let fast_fns = build_fast_fns(m);
         let strings = m.string_pool.clone();
         let fn_cnt = m.functions.len();
         let mut cold_schema_by_layout = HashMap::with_capacity(m.cold_schemas.len());
@@ -454,6 +670,7 @@ impl Vm {
 
         Ok(Self {
             module,
+            fast_fns,
             config,
             cold_mem,
             cold_top: 0,
@@ -976,15 +1193,105 @@ impl Vm {
     ) -> Result<RawRet, VmTrapError> {
         let check_fuel = self.config.fuel_limit.is_some();
         let track_stats = self.config.track_stats;
-        match (check_fuel, track_stats) {
-            (false, false) => self.exec_fn_dispatch::<false, false>(fn_id, init_args, host),
-            (true, false) => self.exec_fn_dispatch::<true, false>(fn_id, init_args, host),
-            (false, true) => self.exec_fn_dispatch::<false, true>(fn_id, init_args, host),
-            (true, true) => self.exec_fn_dispatch::<true, true>(fn_id, init_args, host),
+        if track_stats {
+            self.exec_fn_dispatch_stats(fn_id, init_args, check_fuel, host)
+        } else if check_fuel {
+            self.exec_fn_dispatch::<true>(fn_id, init_args, host)
+        } else {
+            self.exec_fn_dispatch::<false>(fn_id, init_args, host)
         }
     }
 
-    fn exec_fn_dispatch<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+    fn exec_fn_dispatch_stats(
+        &mut self,
+        fn_id: u32,
+        init_args: &[u64],
+        check_fuel: bool,
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        if self.call_depth >= self.config.max_call_depth {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+        let f_idx = fn_id as usize;
+        let Some(fm) = self.fast_fns.get(f_idx) else {
+            return Err(VmTrapError {
+                trap: VmTrap::Unreachable,
+                backtrace: Vec::new(),
+            });
+        };
+        let num_regs = fm.num_regs;
+        let frame_bytes = fm.frame_bytes;
+        let saved_reg_top = self.reg_top;
+        let saved_stack_top = self.stack_top;
+        let new_reg_top = saved_reg_top
+            .checked_add(num_regs.max(1))
+            .ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+        if new_reg_top > self.config.max_regs_total
+            || saved_reg_top.saturating_add(256) > self.reg_stack.len()
+        {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+        let frame_base = if frame_bytes > 0 {
+            let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+            let new_stack_top = aligned
+                .checked_add(frame_bytes)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                })?;
+            if new_stack_top > self.stack_mem.len() {
+                return Err(VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                });
+            }
+            self.stack_mem[aligned..new_stack_top].fill(0);
+            self.stack_top = new_stack_top;
+            aligned
+        } else {
+            saved_stack_top
+        };
+        if !init_args.is_empty() {
+            self.reg_stack[saved_reg_top..saved_reg_top + init_args.len()]
+                .copy_from_slice(init_args);
+        }
+        if init_args.len() < num_regs {
+            self.reg_stack[saved_reg_top + init_args.len()..saved_reg_top + num_regs].fill(0);
+        }
+        self.reg_top = new_reg_top;
+        self.call_depth += 1;
+        if self.config.enable_hot_counters {
+            if let Some(c) = self.hot_counters.get_mut(f_idx) {
+                *c = c.saturating_add(1);
+            }
+        }
+        self.stats.calls_executed = self.stats.calls_executed.saturating_add(1);
+        if self.stack_top > self.stats.peak_stack_bytes {
+            self.stats.peak_stack_bytes = self.stack_top;
+        }
+        if self.call_depth > self.stats.peak_call_depth {
+            self.stats.peak_call_depth = self.call_depth;
+        }
+        let res = self.exec_frame_wide(f_idx, saved_reg_top, num_regs, frame_base, check_fuel, true, host);
+        self.call_depth -= 1;
+        self.reg_top = saved_reg_top;
+        self.stack_top = saved_stack_top;
+        res
+    }
+
+    fn exec_fn_dispatch<const CHECK_FUEL: bool>(
         &mut self,
         fn_id: u32,
         init_args: &[u64],
@@ -1070,29 +1377,17 @@ impl Vm {
                 *c = c.saturating_add(1);
             }
         }
-        if TRACK_STATS {
-            self.stats.calls_executed = self.stats.calls_executed.saturating_add(1);
-            if self.stack_top > self.stats.peak_stack_bytes {
-                self.stats.peak_stack_bytes = self.stack_top;
-            }
-            if self.call_depth > self.stats.peak_call_depth {
-                self.stats.peak_call_depth = self.call_depth;
-            }
-        }
 
         let res = if num_regs <= 256 {
-            self.exec_frame_fast::<CHECK_FUEL, TRACK_STATS>(
-                f_idx,
-                saved_reg_top,
-                frame_base,
-                host,
-            )
+            self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host)
         } else {
-            self.exec_frame_wide::<CHECK_FUEL, TRACK_STATS>(
+            self.exec_frame_wide(
                 f_idx,
                 saved_reg_top,
                 num_regs,
                 frame_base,
+                CHECK_FUEL,
+                false,
                 host,
             )
         };
@@ -1103,13 +1398,76 @@ impl Vm {
         res
     }
 
-    fn exec_frame_fast<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+    fn exec_frame_fast<const CHECK_FUEL: bool>(
         &mut self,
         f_idx: usize,
         reg_base: usize,
         frame_base: usize,
         host: &mut dyn HostHandler,
     ) -> Result<RawRet, VmTrapError> {
+        self.run_loop_fast_pinned::<CHECK_FUEL>(f_idx, reg_base, frame_base, host)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wrap_trap_at(&self, f_idx: usize, trap: VmTrap, pc: usize) -> VmTrapError {
+        let f = &self.module.module().functions[f_idx];
+        VmTrapError {
+            trap,
+            backtrace: vec![TrapFrame {
+                fn_name: f.name.clone(),
+                file: f.file.clone(),
+                line: f.lookup_line(pc),
+                pc,
+            }],
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_frame_at(&self, f_idx: usize, mut err: VmTrapError, pc: usize) -> VmTrapError {
+        let f = &self.module.module().functions[f_idx];
+        err.backtrace.push(TrapFrame {
+            fn_name: f.name.clone(),
+            file: f.file.clone(),
+            line: f.lookup_line(pc),
+            pc,
+        });
+        err
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn charge_fuel_at(
+        &mut self,
+        f_idx: usize,
+        since_safepoint: &mut u64,
+        pc: usize,
+    ) -> Result<(), VmTrapError> {
+        let cost = (*since_safepoint).max(1);
+        *since_safepoint = 0;
+        if self.fuel_remaining < cost {
+            self.fuel_remaining = 0;
+            return Err(self.wrap_trap_at(f_idx, VmTrap::OutOfFuel, pc));
+        }
+        self.fuel_remaining -= cost;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cold_op_at(
+        &mut self,
+        f_idx: usize,
+        reg_base: usize,
+        frame_base: usize,
+        host: &mut dyn HostHandler,
+        op: u8,
+        ins: u64,
+        pc: usize,
+    ) -> Result<(), VmTrapError> {
+        let num_regs = self.fast_fns[f_idx].num_regs;
         let mut ctx = FrameCtx {
             vm: self,
             f_idx,
@@ -1117,15 +1475,1121 @@ impl Vm {
             frame_base,
             host,
         };
-        ctx.run_loop_fast::<CHECK_FUEL, TRACK_STATS>()
+        ctx.exec_non_branch_op(op, ins, pc, num_regs)
     }
 
-    fn exec_frame_wide<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+    /// 极速安全分发循环（`<= 256` 寄存器函数）：
+    /// 将 `code` / `meta` / `regs: &mut [u64; 256]` / `stack_mem` / `cold_mem` 固定于寄存器切片，
+    /// 消除寄存器边界检查与元数据多次查表，并全内联 `VariantLoadField` / `VariantStoreField` / `CopyBytes`。
+    fn run_loop_fast_pinned<const CHECK_FUEL: bool>(
+        &mut self,
+        f_idx: usize,
+        reg_base: usize,
+        frame_base: usize,
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        let mut pc: usize = 0;
+        let mut since_safepoint: u64 = 0;
+
+        let mut code: &[u64] = &self.module.module().functions[f_idx].code;
+        let mut meta: &[u64] = &self.fast_fns[f_idx].meta;
+        let mut const64: &[u64] = &self.module.module().const64;
+        let mut jump_tables: &[Vec<u32>] = &self.module.module().jump_tables;
+        let mut cold_mem: &[u8] = &self.cold_mem;
+        let mut stack_mem: &mut [u8] = &mut self.stack_mem;
+        let mut regs: &mut [u64; 256] = (&mut self.reg_stack[reg_base..reg_base + 256])
+            .try_into()
+            .unwrap();
+        let mut strings_len: usize = self.strings.len();
+
+        loop {
+            let Some(&ins) = code.get(pc) else {
+                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+            };
+            if CHECK_FUEL {
+                since_safepoint = since_safepoint.saturating_add(1);
+            }
+
+            let op = (ins >> 56) as u8;
+            match op {
+                // ---- 超热 64 位整数与定点算术 ----
+                0x10 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    match va.checked_add(vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, i64_ovf_trap(aux), pc)),
+                    }
+                }
+                0x11 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    match va.checked_sub(vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, i64_ovf_trap(aux), pc)),
+                    }
+                }
+                0x12 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    match va.checked_mul(vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, i64_ovf_trap(aux), pc)),
+                    }
+                }
+                0x13 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    if vb == 0 {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::DivByZero, pc));
+                    }
+                    match va.checked_div(vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, i64_ovf_trap(aux), pc)),
+                    }
+                }
+                0x14 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    if vb == 0 {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::DivByZero, pc));
+                    }
+                    match va.checked_rem(vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, i64_ovf_trap(aux), pc)),
+                    }
+                }
+                0x15 => {
+                    let (aux, dst, a, _) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    match va.checked_neg() {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, i64_ovf_trap(aux), pc)),
+                    }
+                }
+                0x16 => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    match regs[(a as u8) as usize].checked_add(regs[(b as u8) as usize]) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, VmTrap::IntOverflow, pc)),
+                    }
+                }
+                0x17 => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    match regs[(a as u8) as usize].checked_sub(regs[(b as u8) as usize]) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, VmTrap::IntOverflow, pc)),
+                    }
+                }
+                0x18 => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    match regs[(a as u8) as usize].checked_mul(regs[(b as u8) as usize]) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, VmTrap::IntOverflow, pc)),
+                    }
+                }
+                0x19 => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let vb = regs[(b as u8) as usize];
+                    if vb == 0 {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::DivByZero, pc));
+                    }
+                    regs[(dst as u8) as usize] = regs[(a as u8) as usize] / vb;
+                    pc += 1;
+                }
+                0x1A => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let vb = regs[(b as u8) as usize];
+                    if vb == 0 {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::DivByZero, pc));
+                    }
+                    regs[(dst as u8) as usize] = regs[(a as u8) as usize] % vb;
+                    pc += 1;
+                }
+                0x1B => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    match fast_mul_price_qty(va, vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, VmTrap::FixedOverflow, pc)),
+                    }
+                }
+                0x1C => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    match fast_mul_fixed_bps(va, vb) {
+                        Some(r) => {
+                            regs[(dst as u8) as usize] = r as u64;
+                            pc += 1;
+                        }
+                        None => return Err(self.wrap_trap_at(f_idx, VmTrap::FixedOverflow, pc)),
+                    }
+                }
+
+                // ---- 寄存器搬运、常量与只读视图透传 ----
+                0x01 | 0x09 | 0x0A => {
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    regs[(dst as u8) as usize] = regs[(a as u8) as usize];
+                    pc += 1;
+                }
+                0x03 | 0x05 => {
+                    let (_, dst, imm) = dec_ri(ins);
+                    regs[(dst as u8) as usize] = imm as u64;
+                    pc += 1;
+                }
+                0x08 => {
+                    let (_, dst, idx) = dec_ri(ins);
+                    if (idx as usize) >= strings_len {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    regs[(dst as u8) as usize] = idx as u64;
+                    pc += 1;
+                }
+                0x04 => {
+                    let (_, dst, imm) = dec_ri(ins);
+                    regs[(dst as u8) as usize] = ((imm as i32) as i64) as u64;
+                    pc += 1;
+                }
+                0x06 => {
+                    let (_, dst, idx) = dec_ri(ins);
+                    let Some(&v) = const64.get(idx as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    regs[(dst as u8) as usize] = v;
+                    pc += 1;
+                }
+
+                // ---- 比较与控制流 ----
+                0x32 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let res = eval_cmp_i64(
+                        aux,
+                        regs[(a as u8) as usize] as i64,
+                        regs[(b as u8) as usize] as i64,
+                    );
+                    regs[(dst as u8) as usize] = u64::from(res);
+                    pc += 1;
+                }
+                0x33 => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let res = eval_cmp_u64(
+                        aux,
+                        regs[(a as u8) as usize],
+                        regs[(b as u8) as usize],
+                    );
+                    regs[(dst as u8) as usize] = u64::from(res);
+                    pc += 1;
+                }
+                0x40 => {
+                    let (_, _, imm) = dec_ri(ins);
+                    let Some(target) = rel_target(pc, imm as i32) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if CHECK_FUEL && target <= pc {
+                        self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                        code = &self.module.module().functions[f_idx].code;
+                        meta = &self.fast_fns[f_idx].meta;
+                        const64 = &self.module.module().const64;
+                        jump_tables = &self.module.module().jump_tables;
+                        cold_mem = &self.cold_mem;
+                        stack_mem = &mut self.stack_mem;
+                        regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                            .try_into()
+                            .unwrap();
+                    }
+                    pc = target;
+                }
+                0x41 => {
+                    let (rel, a, _) = dec_br(ins);
+                    if regs[(a as u8) as usize] != 0 {
+                        let Some(target) = rel_target(pc, rel) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                            code = &self.module.module().functions[f_idx].code;
+                            meta = &self.fast_fns[f_idx].meta;
+                            const64 = &self.module.module().const64;
+                            jump_tables = &self.module.module().jump_tables;
+                            cold_mem = &self.cold_mem;
+                            stack_mem = &mut self.stack_mem;
+                            regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                                .try_into()
+                                .unwrap();
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x42 => {
+                    let (rel, a, _) = dec_br(ins);
+                    if regs[(a as u8) as usize] == 0 {
+                        let Some(target) = rel_target(pc, rel) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                            code = &self.module.module().functions[f_idx].code;
+                            meta = &self.fast_fns[f_idx].meta;
+                            const64 = &self.module.module().const64;
+                            jump_tables = &self.module.module().jump_tables;
+                            cold_mem = &self.cold_mem;
+                            stack_mem = &mut self.stack_mem;
+                            regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                                .try_into()
+                                .unwrap();
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x43..=0x48 => {
+                    let (rel, a, b) = dec_br(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    if eval_cmp_i64(op - 0x43, va, vb) {
+                        let Some(target) = rel_target(pc, rel) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                            code = &self.module.module().functions[f_idx].code;
+                            meta = &self.fast_fns[f_idx].meta;
+                            const64 = &self.module.module().const64;
+                            jump_tables = &self.module.module().jump_tables;
+                            cold_mem = &self.cold_mem;
+                            stack_mem = &mut self.stack_mem;
+                            regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                                .try_into()
+                                .unwrap();
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x49..=0x4E => {
+                    let (rel, a, b) = dec_br(ins);
+                    let va = regs[(a as u8) as usize];
+                    let vb = regs[(b as u8) as usize];
+                    if eval_cmp_u64(op - 0x49, va, vb) {
+                        let Some(target) = rel_target(pc, rel) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if CHECK_FUEL && target <= pc {
+                            self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                            code = &self.module.module().functions[f_idx].code;
+                            meta = &self.fast_fns[f_idx].meta;
+                            const64 = &self.module.module().const64;
+                            jump_tables = &self.module.module().jump_tables;
+                            cold_mem = &self.cold_mem;
+                            stack_mem = &mut self.stack_mem;
+                            regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                                .try_into()
+                                .unwrap();
+                        }
+                        pc = target;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                0x4F => {
+                    // LoopIncLtI64（先判 va < vb 再安全 +1，I64::MAX 零溢出）
+                    let (rel, a, b) = dec_br(ins);
+                    let va = regs[(a as u8) as usize] as i64;
+                    let vb = regs[(b as u8) as usize] as i64;
+                    if va < vb {
+                        let next = va.wrapping_add(1);
+                        regs[(a as u8) as usize] = next as u64;
+                        if next < vb {
+                            let Some(target) = rel_target(pc, rel) else {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            };
+                            if CHECK_FUEL && target <= pc {
+                                self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                                code = &self.module.module().functions[f_idx].code;
+                                meta = &self.fast_fns[f_idx].meta;
+                                const64 = &self.module.module().const64;
+                                jump_tables = &self.module.module().jump_tables;
+                                cold_mem = &self.cold_mem;
+                                stack_mem = &mut self.stack_mem;
+                                regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                                    .try_into()
+                                    .unwrap();
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
+                    pc += 1;
+                }
+                0x50 => {
+                    // LoopIncLtU64（先判 va < vb 再安全 +1，U64::MAX 零溢出）
+                    let (rel, a, b) = dec_br(ins);
+                    let va = regs[(a as u8) as usize];
+                    let vb = regs[(b as u8) as usize];
+                    if va < vb {
+                        let next = va.wrapping_add(1);
+                        regs[(a as u8) as usize] = next;
+                        if next < vb {
+                            let Some(target) = rel_target(pc, rel) else {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            };
+                            if CHECK_FUEL && target <= pc {
+                                self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                                code = &self.module.module().functions[f_idx].code;
+                                meta = &self.fast_fns[f_idx].meta;
+                                const64 = &self.module.module().const64;
+                                jump_tables = &self.module.module().jump_tables;
+                                cold_mem = &self.cold_mem;
+                                stack_mem = &mut self.stack_mem;
+                                regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                                    .try_into()
+                                    .unwrap();
+                            }
+                            pc = target;
+                            continue;
+                        }
+                    }
+                    pc += 1;
+                }
+                0x51 => {
+                    let (_, dst, jt_idx) = dec_ri(ins);
+                    let idx = regs[(dst as u8) as usize] as usize;
+                    let Some(&t) = jump_tables
+                        .get(jt_idx as usize)
+                        .and_then(|jt| jt.get(idx))
+                    else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let target = t as usize;
+                    if CHECK_FUEL && target <= pc {
+                        self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                        code = &self.module.module().functions[f_idx].code;
+                        meta = &self.fast_fns[f_idx].meta;
+                        const64 = &self.module.module().const64;
+                        jump_tables = &self.module.module().jump_tables;
+                        cold_mem = &self.cold_mem;
+                        stack_mem = &mut self.stack_mem;
+                        regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                            .try_into()
+                            .unwrap();
+                    }
+                    pc = target;
+                }
+
+                // ---- 扁平帧槽指针、零内存、块拷贝与标量直偏移读写 ----
+                0x58 => {
+                    // FrameSlotPtr（预解码 slot_offset 零查表）
+                    let (_, dst, _) = dec_ri(ins);
+                    let abs = frame_base + (meta[pc] as usize);
+                    regs[(dst as u8) as usize] = encode_ptr(REGION_STACK, abs);
+                    pc += 1;
+                }
+                0x59 | 0x5A => {
+                    let (dst, base, off24) = dec_ptr_off(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(base as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(new_off) = off.checked_add(off24 as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    regs[(dst as u8) as usize] = encode_ptr(region, new_off);
+                    pc += 1;
+                }
+                0x5D => {
+                    // ZeroMem（热路径内联，RI 编码：dst=槽指针寄存器, imm32=清零字节数）
+                    let (_, dst, size) = dec_ri(ins);
+                    let len = size as usize;
+                    let Ok((region, off)) = decode_ptr(regs[(dst as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if region != REGION_STACK {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    let Some(end) = off.checked_add(len) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(buf) = stack_mem.get_mut(off..end) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    buf.fill(0);
+                    pc += 1;
+                }
+                0x5E => {
+                    // CopyBytes（热路径内联，B2 状态机转移零冷分发）
+                    let (dst_r, src_r, len24) = dec_ptr_off(ins);
+                    let len = len24 as usize;
+                    if len > 0 {
+                        let Ok((dr, doff)) = decode_ptr(regs[(dst_r as u8) as usize]) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        let Ok((sr, soff)) = decode_ptr(regs[(src_r as u8) as usize]) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if dr != REGION_STACK {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        }
+                        let (Some(dend), Some(send)) =
+                            (doff.checked_add(len), soff.checked_add(len))
+                        else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if dend > stack_mem.len() {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        }
+                        if sr == REGION_STACK {
+                            if send > stack_mem.len() {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            }
+                            stack_mem.copy_within(soff..send, doff);
+                        } else if sr == REGION_COLD {
+                            let Some(src_slice) = cold_mem.get(soff..send) else {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            };
+                            stack_mem[doff..dend].copy_from_slice(src_slice);
+                        } else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        }
+                    }
+                    pc += 1;
+                }
+                0x60 => {
+                    // LoadBoolOff
+                    let (dst, base, off24) = dec_ptr_off(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(base as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(abs) = off.checked_add(off24 as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let mem: &[u8] = if region == REGION_STACK {
+                        stack_mem
+                    } else if region == REGION_COLD {
+                        cold_mem
+                    } else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(&b) = mem.get(abs) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if b > 1 {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    regs[(dst as u8) as usize] = b as u64;
+                    pc += 1;
+                }
+                0x64 | 0x68 => {
+                    // LoadI64Off | LoadU64Off
+                    let (dst, base, off24) = dec_ptr_off(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(base as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(abs) = off.checked_add(off24 as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(end) = abs.checked_add(8) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let mem: &[u8] = if region == REGION_STACK {
+                        stack_mem
+                    } else if region == REGION_COLD {
+                        cold_mem
+                    } else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(b) = mem.get(abs..end) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    regs[(dst as u8) as usize] = read_u64_le(b);
+                    pc += 1;
+                }
+                0x6B => {
+                    // StoreBoolOff
+                    let (val_r, base, off24) = dec_ptr_off(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(base as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if region != REGION_STACK {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    let Some(abs) = off.checked_add(off24 as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(slot) = stack_mem.get_mut(abs) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    *slot = u8::from(regs[(val_r as u8) as usize] != 0);
+                    pc += 1;
+                }
+                0x6F | 0x73 => {
+                    // StoreI64Off | StoreU64Off
+                    let (val_r, base, off24) = dec_ptr_off(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(base as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if region != REGION_STACK {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    let Some(abs) = off.checked_add(off24 as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(end) = abs.checked_add(8) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(dst_b) = stack_mem.get_mut(abs..end) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    dst_b.copy_from_slice(&regs[(val_r as u8) as usize].to_le_bytes());
+                    pc += 1;
+                }
+
+                // ---- 和类型 / 状态机变体标签与字段热路径（预解码零布局查表） ----
+                0x78 => {
+                    // ReadTag
+                    let (_, dst, a, _) = dec_rrr(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(a as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let mval = meta[pc];
+                    let tb = mval & 0xFF;
+                    let vcnt = (mval >> 8) as usize;
+                    let mem: &[u8] = if region == REGION_STACK {
+                        stack_mem
+                    } else if region == REGION_COLD {
+                        cold_mem
+                    } else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let tag = if tb == 1 {
+                        let Some(&b) = mem.get(off) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        b as u64
+                    } else if tb == 2 {
+                        let Some(b) = off.checked_add(2).and_then(|e| mem.get(off..e)) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        u16::from_le_bytes([b[0], b[1]]) as u64
+                    } else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if (tag as usize) >= vcnt {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    regs[(dst as u8) as usize] = tag;
+                    pc += 1;
+                }
+                0x79 => {
+                    // InitVariant
+                    let (_, dst, var_idx) = dec_ri(ins);
+                    let Ok((region, off)) = decode_ptr(regs[(dst as u8) as usize]) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    if region != REGION_STACK {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    let mval = meta[pc];
+                    let sz = (mval & 0xFFFF_FFFF) as usize;
+                    let tb = mval >> 32;
+                    let Some(end) = off.checked_add(sz) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let Some(buf) = stack_mem.get_mut(off..end) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    buf.fill(0);
+                    if tb == 1 {
+                        let Some(first) = buf.first_mut() else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        *first = var_idx as u8;
+                    } else if tb == 2 {
+                        let Some(dst_b) = buf.get_mut(0..2) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        dst_b.copy_from_slice(&(var_idx as u16).to_le_bytes());
+                    } else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    }
+                    pc += 1;
+                }
+                0x7A => {
+                    // VariantStoreField（全内联 + 运行期标签守卫 + 零布局查表）
+                    let mval = meta[pc];
+                    let leaf_code = ((mval >> 24) & 0xFF) as u8;
+                    if (mval & (1u64 << 57)) != 0
+                        && matches!(
+                            leaf_code,
+                            META_LEAF_AGG_COPY | META_LEAF_U64_8B | META_LEAF_STR | META_LEAF_BOOL
+                        )
+                    {
+                        let (src_r, base, var12, _) = dec_ptr_var(ins);
+                        let Ok((base_reg, base_off)) = decode_ptr(regs[(base as u8) as usize])
+                        else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if base_reg != REGION_STACK {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        }
+                        let cur_tag = if (mval & (1u64 << 56)) == 0 {
+                            let Some(&b) = stack_mem.get(base_off) else {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            };
+                            b as u64
+                        } else {
+                            let Some(b) = base_off
+                                .checked_add(2)
+                                .and_then(|e| stack_mem.get(base_off..e))
+                            else {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            };
+                            u16::from_le_bytes([b[0], b[1]]) as u64
+                        };
+                        if cur_tag != var12 as u64 {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        }
+                        let rel_off = (mval & 0x00FF_FFFF) as usize;
+                        let Some(abs_off) = base_off.checked_add(rel_off) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        match leaf_code {
+                            META_LEAF_U64_8B => {
+                                let Some(end) = abs_off.checked_add(8) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                let Some(dst_b) = stack_mem.get_mut(abs_off..end) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                dst_b.copy_from_slice(&regs[(src_r as u8) as usize].to_le_bytes());
+                            }
+                            META_LEAF_STR => {
+                                let h = regs[(src_r as u8) as usize];
+                                if (h as usize) >= strings_len {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                }
+                                let Some(end) = abs_off.checked_add(8) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                let Some(dst_b) = stack_mem.get_mut(abs_off..end) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                dst_b.copy_from_slice(&h.to_le_bytes());
+                            }
+                            META_LEAF_BOOL => {
+                                let Some(slot) = stack_mem.get_mut(abs_off) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                *slot = u8::from(regs[(src_r as u8) as usize] != 0);
+                            }
+                            _ => {
+                                // META_LEAF_AGG_COPY
+                                let fsz = ((mval >> 32) & 0x00FF_FFFF) as usize;
+                                if fsz > 0 {
+                                    let Ok((sr, soff)) = decode_ptr(regs[(src_r as u8) as usize])
+                                    else {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    };
+                                    let (Some(dend), Some(send)) =
+                                        (abs_off.checked_add(fsz), soff.checked_add(fsz))
+                                    else {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    };
+                                    if dend > stack_mem.len() {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    }
+                                    if sr == REGION_STACK {
+                                        if send > stack_mem.len() {
+                                            return Err(self.wrap_trap_at(
+                                                f_idx,
+                                                VmTrap::Unreachable,
+                                                pc,
+                                            ));
+                                        }
+                                        stack_mem.copy_within(soff..send, abs_off);
+                                    } else if sr == REGION_COLD {
+                                        let Some(src_s) = cold_mem.get(soff..send) else {
+                                            return Err(self.wrap_trap_at(
+                                                f_idx,
+                                                VmTrap::Unreachable,
+                                                pc,
+                                            ));
+                                        };
+                                        stack_mem[abs_off..dend].copy_from_slice(src_s);
+                                    } else {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        pc += 1;
+                    } else {
+                        self.exec_cold_op_at(f_idx, reg_base, frame_base, host, op, ins, pc)?;
+                        code = &self.module.module().functions[f_idx].code;
+                        meta = &self.fast_fns[f_idx].meta;
+                        const64 = &self.module.module().const64;
+                        jump_tables = &self.module.module().jump_tables;
+                        cold_mem = &self.cold_mem;
+                        stack_mem = &mut self.stack_mem;
+                        regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                            .try_into()
+                            .unwrap();
+                        strings_len = self.strings.len();
+                        pc += 1;
+                    }
+                }
+                0x7B => {
+                    // VariantLoadField（全内联 + 运行期标签守卫 + 零布局查表）
+                    let mval = meta[pc];
+                    let leaf_code = ((mval >> 24) & 0xFF) as u8;
+                    if (mval & (1u64 << 57)) != 0
+                        && matches!(
+                            leaf_code,
+                            META_LEAF_AGG_COPY
+                                | META_LEAF_U64_8B
+                                | META_LEAF_STR
+                                | META_LEAF_BOOL
+                                | META_LEAF_AGG_CONST_PTR
+                        )
+                    {
+                        let (dst, base, var12, _) = dec_ptr_var(ins);
+                        let Ok((base_reg, base_off)) = decode_ptr(regs[(base as u8) as usize])
+                        else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        let cur_tag = {
+                            let mem: &[u8] = if base_reg == REGION_STACK {
+                                stack_mem
+                            } else if base_reg == REGION_COLD {
+                                cold_mem
+                            } else {
+                                return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                            };
+                            if (mval & (1u64 << 56)) == 0 {
+                                let Some(&b) = mem.get(base_off) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                b as u64
+                            } else {
+                                let Some(b) =
+                                    base_off.checked_add(2).and_then(|e| mem.get(base_off..e))
+                                else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                u16::from_le_bytes([b[0], b[1]]) as u64
+                            }
+                        };
+                        if cur_tag != var12 as u64 {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        }
+                        let rel_off = (mval & 0x00FF_FFFF) as usize;
+                        let Some(abs_off) = base_off.checked_add(rel_off) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        match leaf_code {
+                            META_LEAF_U64_8B => {
+                                let mem: &[u8] = if base_reg == REGION_STACK {
+                                    stack_mem
+                                } else {
+                                    cold_mem
+                                };
+                                let Some(b) =
+                                    abs_off.checked_add(8).and_then(|e| mem.get(abs_off..e))
+                                else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                regs[(dst as u8) as usize] = read_u64_le(b);
+                            }
+                            META_LEAF_STR => {
+                                let mem: &[u8] = if base_reg == REGION_STACK {
+                                    stack_mem
+                                } else {
+                                    cold_mem
+                                };
+                                let Some(b) =
+                                    abs_off.checked_add(8).and_then(|e| mem.get(abs_off..e))
+                                else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                let h = read_u64_le(b);
+                                if (h as usize) >= strings_len {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                }
+                                regs[(dst as u8) as usize] = h;
+                            }
+                            META_LEAF_BOOL => {
+                                let mem: &[u8] = if base_reg == REGION_STACK {
+                                    stack_mem
+                                } else {
+                                    cold_mem
+                                };
+                                let Some(&b) = mem.get(abs_off) else {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                };
+                                if b > 1 {
+                                    return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                                }
+                                regs[(dst as u8) as usize] = b as u64;
+                            }
+                            META_LEAF_AGG_CONST_PTR => {
+                                regs[(dst as u8) as usize] = encode_ptr(base_reg, abs_off);
+                            }
+                            _ => {
+                                // META_LEAF_AGG_COPY
+                                let fsz = ((mval >> 32) & 0x00FF_FFFF) as usize;
+                                if fsz > 0 {
+                                    let Ok((dr, doff)) = decode_ptr(regs[(dst as u8) as usize])
+                                    else {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    };
+                                    if dr != REGION_STACK {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    }
+                                    let (Some(dend), Some(send)) =
+                                        (doff.checked_add(fsz), abs_off.checked_add(fsz))
+                                    else {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    };
+                                    if dend > stack_mem.len() {
+                                        return Err(self.wrap_trap_at(
+                                            f_idx,
+                                            VmTrap::Unreachable,
+                                            pc,
+                                        ));
+                                    }
+                                    if base_reg == REGION_STACK {
+                                        if send > stack_mem.len() {
+                                            return Err(self.wrap_trap_at(
+                                                f_idx,
+                                                VmTrap::Unreachable,
+                                                pc,
+                                            ));
+                                        }
+                                        stack_mem.copy_within(abs_off..send, doff);
+                                    } else {
+                                        let Some(src_s) = cold_mem.get(abs_off..send) else {
+                                            return Err(self.wrap_trap_at(
+                                                f_idx,
+                                                VmTrap::Unreachable,
+                                                pc,
+                                            ));
+                                        };
+                                        stack_mem[doff..dend].copy_from_slice(src_s);
+                                    }
+                                }
+                            }
+                        }
+                        pc += 1;
+                    } else {
+                        self.exec_cold_op_at(f_idx, reg_base, frame_base, host, op, ins, pc)?;
+                        code = &self.module.module().functions[f_idx].code;
+                        meta = &self.fast_fns[f_idx].meta;
+                        const64 = &self.module.module().const64;
+                        jump_tables = &self.module.module().jump_tables;
+                        cold_mem = &self.cold_mem;
+                        stack_mem = &mut self.stack_mem;
+                        regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                            .try_into()
+                            .unwrap();
+                        strings_len = self.strings.len();
+                        pc += 1;
+                    }
+                }
+
+                // ---- 数组 / Slice 零查表索引 ----
+                0x81 | 0x82 => {
+                    let (_, dst, a, b) = dec_rrr(ins);
+                    let idx = regs[(b as u8) as usize];
+                    let base_val = regs[(a as u8) as usize];
+                    let mval = meta[pc];
+                    let stride = (mval & 0xFFFF_FFFF) as usize;
+                    let ptr_bits = if (mval >> 63) != 0 {
+                        let Ok((region, len, off)) = decode_slice(base_val) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if idx >= len as u64 {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::IndexOutOfBounds, pc));
+                        }
+                        let Some(elem_off) = (idx as usize)
+                            .checked_mul(stride)
+                            .and_then(|d| off.checked_add(d))
+                        else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        encode_ptr(region, elem_off)
+                    } else {
+                        let cap = (mval >> 32) & 0x7FFF_FFFF;
+                        let Ok((region, off)) = decode_ptr(base_val) else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        if idx >= cap {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::IndexOutOfBounds, pc));
+                        }
+                        let Some(elem_off) = (idx as usize)
+                            .checked_mul(stride)
+                            .and_then(|d| off.checked_add(d))
+                        else {
+                            return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                        };
+                        encode_ptr(region, elem_off)
+                    };
+                    regs[(dst as u8) as usize] = ptr_bits;
+                    pc += 1;
+                }
+
+                // ---- 函数调用与返回 ----
+                0xA0 => {
+                    let (dst, arg_base, fn_id) = dec_call(ins);
+                    if CHECK_FUEL {
+                        self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                    }
+                    let Some(callee_meta) = self.fast_fns.get(fn_id as usize) else {
+                        return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc));
+                    };
+                    let pslots = callee_meta.pslots;
+                    let ret_kind = callee_meta.ret_kind;
+                    let ret = self
+                        .exec_subcall::<CHECK_FUEL>(
+                            fn_id,
+                            reg_base + arg_base as usize,
+                            pslots,
+                            host,
+                        )
+                        .map_err(|e| self.append_frame_at(f_idx, e, pc))?;
+
+                    // 恢复固定切片借用
+                    code = &self.module.module().functions[f_idx].code;
+                    meta = &self.fast_fns[f_idx].meta;
+                    const64 = &self.module.module().const64;
+                    jump_tables = &self.module.module().jump_tables;
+                    cold_mem = &self.cold_mem;
+                    stack_mem = &mut self.stack_mem;
+                    regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                        .try_into()
+                        .unwrap();
+                    strings_len = self.strings.len();
+
+                    match (ret_kind, ret) {
+                        (0, RawRet::Void) => {}
+                        (2, RawRet::I128(lo, hi)) => {
+                            regs[(dst as u8) as usize] = lo;
+                            regs[((dst + 1) as u8) as usize] = hi;
+                        }
+                        (1, RawRet::Val(v)) => {
+                            regs[(dst as u8) as usize] = v;
+                        }
+                        _ => return Err(self.wrap_trap_at(f_idx, VmTrap::Unreachable, pc)),
+                    }
+                    pc += 1;
+                }
+                0xA2 => {
+                    let (_, _, a, _) = dec_rrr(ins);
+                    return Ok(RawRet::Val(regs[(a as u8) as usize]));
+                }
+                0xA3 => {
+                    let (_, _, a, _) = dec_rrr(ins);
+                    return Ok(RawRet::I128(
+                        regs[(a as u8) as usize],
+                        regs[((a + 1) as u8) as usize],
+                    ));
+                }
+                0xA4 => {
+                    return Ok(RawRet::Void);
+                }
+                _ => {
+                    self.exec_cold_op_at(f_idx, reg_base, frame_base, host, op, ins, pc)?;
+                    code = &self.module.module().functions[f_idx].code;
+                    meta = &self.fast_fns[f_idx].meta;
+                    const64 = &self.module.module().const64;
+                    jump_tables = &self.module.module().jump_tables;
+                    cold_mem = &self.cold_mem;
+                    stack_mem = &mut self.stack_mem;
+                    regs = (&mut self.reg_stack[reg_base..reg_base + 256])
+                        .try_into()
+                        .unwrap();
+                    strings_len = self.strings.len();
+                    pc += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_frame_wide(
         &mut self,
         f_idx: usize,
         reg_base: usize,
         num_regs: usize,
         frame_base: usize,
+        check_fuel: bool,
+        track_stats: bool,
         host: &mut dyn HostHandler,
     ) -> Result<RawRet, VmTrapError> {
         let mut ctx = FrameCtx {
@@ -1135,11 +2599,133 @@ impl Vm {
             frame_base,
             host,
         };
-        ctx.run_loop_wide::<CHECK_FUEL, TRACK_STATS>(num_regs)
+        ctx.run_loop_wide(num_regs, check_fuel, track_stats)
+    }
+
+    /// 供宽路径 / 统计模式通用的子帧启动（零泛型副本膨胀）。
+    fn exec_subcall_wide(
+        &mut self,
+        callee_id: u32,
+        caller_arg_abs_start: usize,
+        pslots: usize,
+        check_fuel: bool,
+        track_stats: bool,
+        host: &mut dyn HostHandler,
+    ) -> Result<RawRet, VmTrapError> {
+        if self.call_depth >= self.config.max_call_depth {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+        let f_idx = callee_id as usize;
+        let Some(fm) = self.fast_fns.get(f_idx) else {
+            return Err(VmTrapError {
+                trap: VmTrap::Unreachable,
+                backtrace: Vec::new(),
+            });
+        };
+        let num_regs = fm.num_regs;
+        let frame_bytes = fm.frame_bytes;
+        let saved_reg_top = self.reg_top;
+        let saved_stack_top = self.stack_top;
+        let new_reg_top = saved_reg_top
+            .checked_add(num_regs.max(1))
+            .ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+        if new_reg_top > self.config.max_regs_total
+            || saved_reg_top.saturating_add(256) > self.reg_stack.len()
+        {
+            return Err(VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            });
+        }
+        let frame_base = if frame_bytes > 0 {
+            let aligned = align_up_usize(saved_stack_top, 16).ok_or_else(|| VmTrapError {
+                trap: VmTrap::StackOverflow,
+                backtrace: Vec::new(),
+            })?;
+            let new_stack_top = aligned
+                .checked_add(frame_bytes)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                })?;
+            if new_stack_top > self.stack_mem.len() {
+                return Err(VmTrapError {
+                    trap: VmTrap::StackOverflow,
+                    backtrace: Vec::new(),
+                });
+            }
+            self.stack_mem[aligned..new_stack_top].fill(0);
+            self.stack_top = new_stack_top;
+            aligned
+        } else {
+            saved_stack_top
+        };
+        if pslots > 0 {
+            let src_end = caller_arg_abs_start
+                .checked_add(pslots)
+                .ok_or_else(|| VmTrapError {
+                    trap: VmTrap::Unreachable,
+                    backtrace: Vec::new(),
+                })?;
+            if src_end > self.reg_stack.len() {
+                return Err(VmTrapError {
+                    trap: VmTrap::Unreachable,
+                    backtrace: Vec::new(),
+                });
+            }
+            self.reg_stack
+                .copy_within(caller_arg_abs_start..src_end, saved_reg_top);
+        }
+        if pslots < num_regs {
+            self.reg_stack[saved_reg_top + pslots..saved_reg_top + num_regs].fill(0);
+        }
+        self.reg_top = new_reg_top;
+        self.call_depth += 1;
+        if self.config.enable_hot_counters {
+            if let Some(c) = self.hot_counters.get_mut(f_idx) {
+                *c = c.saturating_add(1);
+            }
+        }
+        if track_stats {
+            self.stats.calls_executed = self.stats.calls_executed.saturating_add(1);
+            if self.stack_top > self.stats.peak_stack_bytes {
+                self.stats.peak_stack_bytes = self.stack_top;
+            }
+            if self.call_depth > self.stats.peak_call_depth {
+                self.stats.peak_call_depth = self.call_depth;
+            }
+        }
+        let res = if !track_stats && num_regs <= 256 {
+            if check_fuel {
+                self.exec_frame_fast::<true>(f_idx, saved_reg_top, frame_base, host)
+            } else {
+                self.exec_frame_fast::<false>(f_idx, saved_reg_top, frame_base, host)
+            }
+        } else {
+            self.exec_frame_wide(
+                f_idx,
+                saved_reg_top,
+                num_regs,
+                frame_base,
+                check_fuel,
+                track_stats,
+                host,
+            )
+        };
+        self.call_depth -= 1;
+        self.reg_top = saved_reg_top;
+        self.stack_top = saved_stack_top;
+        res
     }
 
     /// 供 `Call` 热路径直接从调用方连续寄存器窗口 `[caller_reg_base + arg_base ..]` 启动子帧。
-    fn exec_subcall<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+    fn exec_subcall<const CHECK_FUEL: bool>(
         &mut self,
         callee_id: u32,
         caller_arg_abs_start: usize,
@@ -1153,18 +2739,14 @@ impl Vm {
             });
         }
         let f_idx = callee_id as usize;
-        let (num_regs, frame_bytes) = {
-            let f = self
-                .module
-                .module()
-                .functions
-                .get(f_idx)
-                .ok_or_else(|| VmTrapError {
-                    trap: VmTrap::Unreachable,
-                    backtrace: Vec::new(),
-                })?;
-            (f.reg_types.len(), f.frame_mem_bytes as usize)
+        let Some(fm) = self.fast_fns.get(f_idx) else {
+            return Err(VmTrapError {
+                trap: VmTrap::Unreachable,
+                backtrace: Vec::new(),
+            });
         };
+        let num_regs = fm.num_regs;
+        let frame_bytes = fm.frame_bytes;
 
         let saved_reg_top = self.reg_top;
         let saved_stack_top = self.stack_top;
@@ -1237,29 +2819,17 @@ impl Vm {
                 *c = c.saturating_add(1);
             }
         }
-        if TRACK_STATS {
-            self.stats.calls_executed = self.stats.calls_executed.saturating_add(1);
-            if self.stack_top > self.stats.peak_stack_bytes {
-                self.stats.peak_stack_bytes = self.stack_top;
-            }
-            if self.call_depth > self.stats.peak_call_depth {
-                self.stats.peak_call_depth = self.call_depth;
-            }
-        }
 
         let res = if num_regs <= 256 {
-            self.exec_frame_fast::<CHECK_FUEL, TRACK_STATS>(
-                f_idx,
-                saved_reg_top,
-                frame_base,
-                host,
-            )
+            self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host)
         } else {
-            self.exec_frame_wide::<CHECK_FUEL, TRACK_STATS>(
+            self.exec_frame_wide(
                 f_idx,
                 saved_reg_top,
                 num_regs,
                 frame_base,
+                CHECK_FUEL,
+                false,
                 host,
             )
         };
@@ -1855,591 +3425,12 @@ impl FrameCtx<'_> {
         err
     }
 
-    #[inline(always)]
-    fn get_reg_fast(&self, r: u16) -> u64 {
-        let slice: &[u64; 256] = self.vm.reg_stack[self.reg_base..self.reg_base + 256]
-            .try_into()
-            .unwrap();
-        slice[(r as u8) as usize]
-    }
-
-    #[inline(always)]
-    fn set_reg_fast(&mut self, r: u16, v: u64) {
-        let slice: &mut [u64; 256] = (&mut self.vm.reg_stack[self.reg_base..self.reg_base + 256])
-            .try_into()
-            .unwrap();
-        slice[(r as u8) as usize] = v;
-    }
-
-    /// 快速路径：`<= 256` 寄存器函数热分发循环。
-    fn run_loop_fast<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
-        &mut self,
-    ) -> Result<RawRet, VmTrapError> {
-        let mut pc: usize = 0;
-        let mut since_safepoint: u64 = 0;
-        loop {
-            let ins = {
-                let code = &self.vm.module.module().functions[self.f_idx].code;
-                match code.get(pc) {
-                    Some(&i) => i,
-                    None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
-                }
-            };
-            if CHECK_FUEL {
-                since_safepoint = since_safepoint.saturating_add(1);
-            }
-            if TRACK_STATS {
-                self.vm.stats.instructions_executed =
-                    self.vm.stats.instructions_executed.saturating_add(1);
-            }
-
-            let op = (ins >> 56) as u8;
-            match op {
-                // ---- 超热 64 位整数 / 定点运算与循环融合 ----
-                0x10 => {
-                    // AddI64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    match va.checked_add(vb) {
-                        Some(r) => self.set_reg_fast(dst, r as u64),
-                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
-                    }
-                    pc += 1;
-                }
-                0x11 => {
-                    // SubI64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    match va.checked_sub(vb) {
-                        Some(r) => self.set_reg_fast(dst, r as u64),
-                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
-                    }
-                    pc += 1;
-                }
-                0x12 => {
-                    // MulI64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    match va.checked_mul(vb) {
-                        Some(r) => self.set_reg_fast(dst, r as u64),
-                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
-                    }
-                    pc += 1;
-                }
-                0x13 => {
-                    // DivI64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    if vb == 0 {
-                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
-                    }
-                    match va.checked_div(vb) {
-                        Some(r) => self.set_reg_fast(dst, r as u64),
-                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
-                    }
-                    pc += 1;
-                }
-                0x14 => {
-                    // RemI64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    if vb == 0 {
-                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
-                    }
-                    match va.checked_rem(vb) {
-                        Some(r) => self.set_reg_fast(dst, r as u64),
-                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
-                    }
-                    pc += 1;
-                }
-                0x15 => {
-                    // NegI64
-                    let (aux, dst, a, _) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    match va.checked_neg() {
-                        Some(r) => self.set_reg_fast(dst, r as u64),
-                        None => return Err(self.wrap_trap(i64_ovf_trap(aux), pc)),
-                    }
-                    pc += 1;
-                }
-                0x16 => {
-                    // AddU64
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    match va.checked_add(vb) {
-                        Some(r) => self.set_reg_fast(dst, r),
-                        None => return Err(self.wrap_trap(VmTrap::IntOverflow, pc)),
-                    }
-                    pc += 1;
-                }
-                0x17 => {
-                    // SubU64
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    match va.checked_sub(vb) {
-                        Some(r) => self.set_reg_fast(dst, r),
-                        None => return Err(self.wrap_trap(VmTrap::IntOverflow, pc)),
-                    }
-                    pc += 1;
-                }
-                0x18 => {
-                    // MulU64
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    match va.checked_mul(vb) {
-                        Some(r) => self.set_reg_fast(dst, r),
-                        None => return Err(self.wrap_trap(VmTrap::IntOverflow, pc)),
-                    }
-                    pc += 1;
-                }
-                0x19 => {
-                    // DivU64
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    if vb == 0 {
-                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
-                    }
-                    self.set_reg_fast(dst, va / vb);
-                    pc += 1;
-                }
-                0x1A => {
-                    // RemU64
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    if vb == 0 {
-                        return Err(self.wrap_trap(VmTrap::DivByZero, pc));
-                    }
-                    self.set_reg_fast(dst, va % vb);
-                    pc += 1;
-                }
-                0x1B => {
-                    // MulPriceQty
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    let scaled = ((va as i128) * (vb as i128)) / 100_000_000_i128;
-                    if let Ok(r) = i64::try_from(scaled) {
-                        self.set_reg_fast(dst, r as u64);
-                        pc += 1;
-                    } else {
-                        return Err(self.wrap_trap(VmTrap::FixedOverflow, pc));
-                    }
-                }
-                0x1C => {
-                    // MulFixedBps
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    let scaled = ((va as i128) * (vb as i128)) / 10_000_i128;
-                    if let Ok(r) = i64::try_from(scaled) {
-                        self.set_reg_fast(dst, r as u64);
-                        pc += 1;
-                    } else {
-                        return Err(self.wrap_trap(VmTrap::FixedOverflow, pc));
-                    }
-                }
-                0x01 => {
-                    // Mov
-                    let (_, dst, a, _) = dec_rrr(ins);
-                    let v = self.get_reg_fast(a);
-                    self.set_reg_fast(dst, v);
-                    pc += 1;
-                }
-                0x03 => {
-                    // ConstBool
-                    let (_, dst, imm) = dec_ri(ins);
-                    self.set_reg_fast(dst, imm as u64);
-                    pc += 1;
-                }
-                0x04 => {
-                    // ConstI32Sign
-                    let (_, dst, imm) = dec_ri(ins);
-                    self.set_reg_fast(dst, ((imm as i32) as i64) as u64);
-                    pc += 1;
-                }
-                0x05 => {
-                    // ConstU32Zero
-                    let (_, dst, imm) = dec_ri(ins);
-                    self.set_reg_fast(dst, imm as u64);
-                    pc += 1;
-                }
-                0x06 => {
-                    // Const64
-                    let (_, dst, idx) = dec_ri(ins);
-                    let v = *self
-                        .vm
-                        .module
-                        .module()
-                        .const64
-                        .get(idx as usize)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    self.set_reg_fast(dst, v);
-                    pc += 1;
-                }
-                0x08 => {
-                    // ConstStr
-                    let (_, dst, idx) = dec_ri(ins);
-                    self.set_reg_fast(dst, idx as u64);
-                    pc += 1;
-                }
-                0x09 | 0x0A => {
-                    // AsConstPtr | AsStateView（句柄位级透传，零开销）
-                    let (_, dst, a, _) = dec_rrr(ins);
-                    let v = self.get_reg_fast(a);
-                    self.set_reg_fast(dst, v);
-                    pc += 1;
-                }
-                0x32 => {
-                    // CmpI64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    let res = eval_cmp_i64(aux, va, vb);
-                    self.set_reg_fast(dst, u64::from(res));
-                    pc += 1;
-                }
-                0x33 => {
-                    // CmpU64
-                    let (aux, dst, a, b) = dec_rrr(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    let res = eval_cmp_u64(aux, va, vb);
-                    self.set_reg_fast(dst, u64::from(res));
-                    pc += 1;
-                }
-                0x40 => {
-                    // Jmp
-                    let (_, _, imm) = dec_ri(ins);
-                    let target = rel_target(pc, imm as i32)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    if CHECK_FUEL && target <= pc {
-                        self.charge_fuel(&mut since_safepoint, pc)?;
-                    }
-                    pc = target;
-                }
-                0x41 => {
-                    // BrIfTrue
-                    let (rel, a, _) = dec_br(ins);
-                    if self.get_reg_fast(a) != 0 {
-                        let target = rel_target(pc, rel)
-                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
-                            self.charge_fuel(&mut since_safepoint, pc)?;
-                        }
-                        pc = target;
-                    } else {
-                        pc += 1;
-                    }
-                }
-                0x42 => {
-                    // BrIfFalse
-                    let (rel, a, _) = dec_br(ins);
-                    if self.get_reg_fast(a) == 0 {
-                        let target = rel_target(pc, rel)
-                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
-                            self.charge_fuel(&mut since_safepoint, pc)?;
-                        }
-                        pc = target;
-                    } else {
-                        pc += 1;
-                    }
-                }
-                0x43..=0x48 => {
-                    // JmpIf{Eq,Ne,Lt,Le,Gt,Ge}I64
-                    let (rel, a, b) = dec_br(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    if eval_cmp_i64(op - 0x43, va, vb) {
-                        let target = rel_target(pc, rel)
-                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
-                            self.charge_fuel(&mut since_safepoint, pc)?;
-                        }
-                        pc = target;
-                    } else {
-                        pc += 1;
-                    }
-                }
-                0x49..=0x4E => {
-                    // JmpIf{Eq,Ne,Lt,Le,Gt,Ge}U64
-                    let (rel, a, b) = dec_br(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    if eval_cmp_u64(op - 0x49, va, vb) {
-                        let target = rel_target(pc, rel)
-                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
-                            self.charge_fuel(&mut since_safepoint, pc)?;
-                        }
-                        pc = target;
-                    } else {
-                        pc += 1;
-                    }
-                }
-                0x4F => {
-                    // LoopIncLtI64（先判 va < vb 再安全 +1，I64::MAX 零溢出闭环 C-02 / T2-26）
-                    let (rel, a, b) = dec_br(ins);
-                    let va = self.get_reg_fast(a) as i64;
-                    let vb = self.get_reg_fast(b) as i64;
-                    if va < vb {
-                        let next = va.wrapping_add(1);
-                        self.set_reg_fast(a, next as u64);
-                        if next < vb {
-                            let target = rel_target(pc, rel)
-                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                            if CHECK_FUEL && target <= pc {
-                                self.charge_fuel(&mut since_safepoint, pc)?;
-                            }
-                            pc = target;
-                            continue;
-                        }
-                    }
-                    pc += 1;
-                }
-                0x50 => {
-                    // LoopIncLtU64（先判 va < vb 再安全 +1，U64::MAX 零溢出）
-                    let (rel, a, b) = dec_br(ins);
-                    let va = self.get_reg_fast(a);
-                    let vb = self.get_reg_fast(b);
-                    if va < vb {
-                        let next = va.wrapping_add(1);
-                        self.set_reg_fast(a, next);
-                        if next < vb {
-                            let target = rel_target(pc, rel)
-                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                            if CHECK_FUEL && target <= pc {
-                                self.charge_fuel(&mut since_safepoint, pc)?;
-                            }
-                            pc = target;
-                            continue;
-                        }
-                    }
-                    pc += 1;
-                }
-                0x51 => {
-                    // JumpTable
-                    let (_, dst, jt_idx) = dec_ri(ins);
-                    let idx = self.get_reg_fast(dst) as usize;
-                    let target = self
-                        .vm
-                        .module
-                        .module()
-                        .jump_tables
-                        .get(jt_idx as usize)
-                        .and_then(|jt| jt.get(idx))
-                        .copied()
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
-                        as usize;
-                    if CHECK_FUEL && target <= pc {
-                        self.charge_fuel(&mut since_safepoint, pc)?;
-                    }
-                    pc = target;
-                }
-                0x58 => {
-                    // FrameSlotPtr
-                    let (_, dst, slot_idx) = dec_ri(ins);
-                    let slot_off = self.vm.module.module().functions[self.f_idx]
-                        .frame_slots
-                        .get(slot_idx as usize)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
-                        .offset as usize;
-                    let abs = self
-                        .frame_base
-                        .checked_add(slot_off)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    self.set_reg_fast(dst, encode_ptr(REGION_STACK, abs));
-                    pc += 1;
-                }
-                0x59 | 0x5A => {
-                    // FieldMutPtr | FieldConstPtr
-                    let (dst, base, off24) = dec_ptr_off(ins);
-                    let ptr = self.get_reg_fast(base);
-                    let (region, off) =
-                        decode_ptr(ptr).map_err(|t| self.wrap_trap(t, pc))?;
-                    let new_off = off
-                        .checked_add(off24 as usize)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    self.set_reg_fast(dst, encode_ptr(region, new_off));
-                    pc += 1;
-                }
-                0x60 => {
-                    // LoadBoolOff
-                    let (dst, base, off24) = dec_ptr_off(ins);
-                    let (region, off) = decode_ptr(self.get_reg_fast(base))
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    let abs = off
-                        .checked_add(off24 as usize)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    let b = self
-                        .vm
-                        .mem_read(region, abs, 1)
-                        .map_err(|t| self.wrap_trap(t, pc))?[0];
-                    if b > 1 {
-                        return Err(self.wrap_trap(VmTrap::Unreachable, pc));
-                    }
-                    self.set_reg_fast(dst, b as u64);
-                    pc += 1;
-                }
-                0x64 | 0x68 => {
-                    // LoadI64Off | LoadU64Off（热路径内联零分发）
-                    let (dst, base, off24) = dec_ptr_off(ins);
-                    let (region, off) = decode_ptr(self.get_reg_fast(base))
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    let abs = off
-                        .checked_add(off24 as usize)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    let b = self
-                        .vm
-                        .mem_read(region, abs, 8)
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    self.set_reg_fast(dst, read_u64_le(b));
-                    pc += 1;
-                }
-                0x6F | 0x73 => {
-                    // StoreI64Off | StoreU64Off
-                    let (val_r, base, off24) = dec_ptr_off(ins);
-                    let (region, off) = decode_ptr(self.get_reg_fast(base))
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    let abs = off
-                        .checked_add(off24 as usize)
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    let v = self.get_reg_fast(val_r);
-                    self.vm
-                        .mem_write_copy(region, abs, &v.to_le_bytes())
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    pc += 1;
-                }
-                0x78 => {
-                    // ReadTag
-                    let (_, dst, a, _) = dec_rrr(ins);
-                    let ptr = self.get_reg_fast(a);
-                    let (region, off) =
-                        decode_ptr(ptr).map_err(|t| self.wrap_trap(t, pc))?;
-                    let lid = self.vm.module.module().functions[self.f_idx].reg_types[a as usize]
-                        .ptr_layout()
-                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    let lay = &self.vm.module.module().layouts[lid as usize];
-                    let tag = self
-                        .vm
-                        .read_tag_at(region, off, lay)
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    self.set_reg_fast(dst, tag);
-                    pc += 1;
-                }
-                0x79 => {
-                    // InitVariant
-                    let (_, dst, var_idx) = dec_ri(ins);
-                    let ptr = self.get_reg_fast(dst);
-                    let (region, off) =
-                        decode_ptr(ptr).map_err(|t| self.wrap_trap(t, pc))?;
-                    let (sz, tb) = {
-                        let m = self.vm.module.module();
-                        let lid = m.functions[self.f_idx].reg_types[dst as usize]
-                            .ptr_layout()
-                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        let lay = &m.layouts[lid as usize];
-                        (
-                            lay.size as usize,
-                            lay.sum_tag_bytes()
-                                .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?,
-                        )
-                    };
-                    self.vm
-                        .write_init_variant(region, off, sz, tb, var_idx)
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    pc += 1;
-                }
-                0x81 | 0x82 => {
-                    // ElemMutPtr | ElemConstPtr（热路径数组/Slice 索引内联）
-                    let (_, dst, a, b) = dec_rrr(ins);
-                    let idx = self.get_reg_fast(b);
-                    let base_val = self.get_reg_fast(a);
-                    let at = self.vm.module.module().functions[self.f_idx].reg_types[a as usize];
-                    let ptr_bits = self
-                        .eval_elem_ptr(at, base_val, idx)
-                        .map_err(|t| self.wrap_trap(t, pc))?;
-                    self.set_reg_fast(dst, ptr_bits);
-                    pc += 1;
-                }
-                0xA0 => {
-                    // Call（热路径零堆分配直通调用）
-                    let (dst, arg_base, fn_id) = dec_call(ins);
-                    if CHECK_FUEL {
-                        self.charge_fuel(&mut since_safepoint, pc)?;
-                    }
-                    let (pslots, ret_rt) = {
-                        let callee = self
-                            .vm
-                            .module
-                            .module()
-                            .functions
-                            .get(fn_id as usize)
-                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        (callee.param_reg_slots as usize, callee.ret_reg_ty)
-                    };
-                    let ret = self
-                        .vm
-                        .exec_subcall::<CHECK_FUEL, TRACK_STATS>(
-                            fn_id,
-                            self.reg_base + arg_base as usize,
-                            pslots,
-                            self.host,
-                        )
-                        .map_err(|e| self.append_frame(e, pc))?;
-                    match (ret_rt, ret) {
-                        (RegTy::Void, RawRet::Void) => {}
-                        (RegTy::I128Lo, RawRet::I128(lo, hi)) => {
-                            self.set_reg_fast(dst, lo);
-                            self.set_reg_fast(dst + 1, hi);
-                        }
-                        (_, RawRet::Val(v)) => {
-                            self.set_reg_fast(dst, v);
-                        }
-                        _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
-                    }
-                    pc += 1;
-                }
-                0xA2 => {
-                    // Ret
-                    let (_, _, a, _) = dec_rrr(ins);
-                    return Ok(RawRet::Val(self.get_reg_fast(a)));
-                }
-                0xA3 => {
-                    // RetI128
-                    let (_, _, a, _) = dec_rrr(ins);
-                    return Ok(RawRet::I128(
-                        self.get_reg_fast(a),
-                        self.get_reg_fast(a + 1),
-                    ));
-                }
-                0xA4 => {
-                    // RetVoid
-                    return Ok(RawRet::Void);
-                }
-                // 其余非常驻热点指令委派冷路径助手（保持热循环 I-cache 极度紧凑）
-                _ => {
-                    self.exec_cold_op_fast(op, ins, pc)?;
-                    pc += 1;
-                }
-            }
-        }
-    }
-
-    /// 通用宽路径：`> 256` 寄存器大函数安全分发循环（功能与快速路径 100% 等价）。
-    fn run_loop_wide<const CHECK_FUEL: bool, const TRACK_STATS: bool>(
+    /// 通用宽路径：`> 256` 寄存器大函数与统计模式统一安全分发循环（单份代码零单态膨胀）。
+    fn run_loop_wide(
         &mut self,
         num_regs: usize,
+        check_fuel: bool,
+        track_stats: bool,
     ) -> Result<RawRet, VmTrapError> {
         let mut pc: usize = 0;
         let mut since_safepoint: u64 = 0;
@@ -2451,10 +3442,10 @@ impl FrameCtx<'_> {
                     None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
                 }
             };
-            if CHECK_FUEL {
+            if check_fuel {
                 since_safepoint = since_safepoint.saturating_add(1);
             }
-            if TRACK_STATS {
+            if track_stats {
                 self.vm.stats.instructions_executed =
                     self.vm.stats.instructions_executed.saturating_add(1);
             }
@@ -2465,7 +3456,7 @@ impl FrameCtx<'_> {
                     let (_, _, imm) = dec_ri(ins);
                     let target = rel_target(pc, imm as i32)
                         .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                    if CHECK_FUEL && target <= pc {
+                    if check_fuel && target <= pc {
                         self.charge_fuel(&mut since_safepoint, pc)?;
                     }
                     pc = target;
@@ -2476,7 +3467,7 @@ impl FrameCtx<'_> {
                     if va != 0 {
                         let target = rel_target(pc, rel)
                             .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
+                        if check_fuel && target <= pc {
                             self.charge_fuel(&mut since_safepoint, pc)?;
                         }
                         pc = target;
@@ -2490,7 +3481,7 @@ impl FrameCtx<'_> {
                     if va == 0 {
                         let target = rel_target(pc, rel)
                             .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
+                        if check_fuel && target <= pc {
                             self.charge_fuel(&mut since_safepoint, pc)?;
                         }
                         pc = target;
@@ -2505,7 +3496,7 @@ impl FrameCtx<'_> {
                     if eval_cmp_i64(op - 0x43, va, vb) {
                         let target = rel_target(pc, rel)
                             .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
+                        if check_fuel && target <= pc {
                             self.charge_fuel(&mut since_safepoint, pc)?;
                         }
                         pc = target;
@@ -2520,7 +3511,7 @@ impl FrameCtx<'_> {
                     if eval_cmp_u64(op - 0x49, va, vb) {
                         let target = rel_target(pc, rel)
                             .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                        if CHECK_FUEL && target <= pc {
+                        if check_fuel && target <= pc {
                             self.charge_fuel(&mut since_safepoint, pc)?;
                         }
                         pc = target;
@@ -2538,7 +3529,7 @@ impl FrameCtx<'_> {
                         if next < vb {
                             let target = rel_target(pc, rel)
                                 .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                            if CHECK_FUEL && target <= pc {
+                            if check_fuel && target <= pc {
                                 self.charge_fuel(&mut since_safepoint, pc)?;
                             }
                             pc = target;
@@ -2557,7 +3548,7 @@ impl FrameCtx<'_> {
                         if next < vb {
                             let target = rel_target(pc, rel)
                                 .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
-                            if CHECK_FUEL && target <= pc {
+                            if check_fuel && target <= pc {
                                 self.charge_fuel(&mut since_safepoint, pc)?;
                             }
                             pc = target;
@@ -2579,14 +3570,14 @@ impl FrameCtx<'_> {
                         .copied()
                         .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
                         as usize;
-                    if CHECK_FUEL && target <= pc {
+                    if check_fuel && target <= pc {
                         self.charge_fuel(&mut since_safepoint, pc)?;
                     }
                     pc = target;
                 }
                 0xA0 => {
                     let (dst, arg_base, fn_id) = dec_call(ins);
-                    if CHECK_FUEL {
+                    if check_fuel {
                         self.charge_fuel(&mut since_safepoint, pc)?;
                     }
                     let (pslots, ret_rt) = {
@@ -2601,10 +3592,12 @@ impl FrameCtx<'_> {
                     };
                     let ret = self
                         .vm
-                        .exec_subcall::<CHECK_FUEL, TRACK_STATS>(
+                        .exec_subcall_wide(
                             fn_id,
                             self.reg_base + arg_base as usize,
                             pslots,
+                            check_fuel,
+                            track_stats,
                             self.host,
                         )
                         .map_err(|e| self.append_frame(e, pc))?;
@@ -2722,13 +3715,6 @@ impl FrameCtx<'_> {
             }
             _ => Err(VmTrap::Unreachable),
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn exec_cold_op_fast(&mut self, op: u8, ins: u64, pc: usize) -> Result<(), VmTrapError> {
-        let num_regs = self.vm.module.module().functions[self.f_idx].reg_types.len();
-        self.exec_non_branch_op(op, ins, pc, num_regs)
     }
 
     /// 全部非分支通用指令执行（复用于快速路径的冷分支与宽路径全量指令）。

@@ -775,6 +775,15 @@ impl<'a> MirModuleBuilder<'a> {
         let sm_tmp_slot = fb.alloc_frame_slot(sm_lid);
         let err_tmp_slot = fb.alloc_frame_slot(err_lid);
 
+        // 在入口预建共享草稿指针与错误串寄存器，避免各状态×事件分支重复膨胀寄存器数与帧清零开销
+        let shared_sm_ptr = fb.alloc_reg(RegTy::MutPtr(sm_lid));
+        fb.emit_ri(Opcode::FrameSlotPtr, 0, shared_sm_ptr, sm_tmp_slot, line);
+        let shared_err_ptr = fb.alloc_reg(RegTy::MutPtr(err_lid));
+        fb.emit_ri(Opcode::FrameSlotPtr, 0, shared_err_ptr, err_tmp_slot, line);
+        let shared_ev_tag = fb.alloc_reg(RegTy::U64);
+        let shared_err_s = fb.alloc_reg(RegTy::Str);
+        let shared_err_e = fb.alloc_reg(RegTy::Str);
+
         let st_tag = fb.alloc_reg(RegTy::U64);
         fb.emit_rrr(Opcode::ReadTag, 0, st_tag, 1, 0, line);
         let st_jt_idx = fb.mb.jump_tables.len() as u32;
@@ -788,25 +797,21 @@ impl<'a> MirModuleBuilder<'a> {
 
             if sv.is_terminal {
                 // 终态直接写 Err(TerminalState { state })
-                let s_str = fb.alloc_reg(RegTy::Str);
                 let sid = fb.mb.intern_str(&sv.name);
-                fb.emit_ri(Opcode::ConstStr, 0, s_str, sid, line);
-                let ep = fb.alloc_reg(RegTy::MutPtr(err_lid));
-                fb.emit_ri(Opcode::FrameSlotPtr, 0, ep, err_tmp_slot, line);
-                fb.emit_ri(Opcode::InitVariant, 0, ep, 1, line); // 1 = TerminalState
-                fb.emit_ptr_var(Opcode::VariantStoreField, s_str, ep, 1, 0, line);
+                fb.emit_ri(Opcode::ConstStr, 0, shared_err_s, sid, line);
+                fb.emit_ri(Opcode::InitVariant, 0, shared_err_ptr, 1, line); // 1 = TerminalState
+                fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_s, shared_err_ptr, 1, 0, line);
                 fb.emit_ri(Opcode::InitVariant, 0, 0, 1, line); // Result::Err
-                fb.emit_ptr_var(Opcode::VariantStoreField, ep, 0, 1, 0, line);
+                fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_ptr, 0, 1, 0, line);
                 fb.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
                 continue;
             }
 
             // 非终态再按事件变体 O(1) JumpTable 分发
-            let ev_tag = fb.alloc_reg(RegTy::U64);
-            fb.emit_rrr(Opcode::ReadTag, 0, ev_tag, 2, 0, line);
+            fb.emit_rrr(Opcode::ReadTag, 0, shared_ev_tag, 2, 0, line);
             let ev_jt_idx = fb.mb.jump_tables.len() as u32;
             fb.mb.jump_tables.push(vec![0u32; ev_variants.len()]);
-            fb.emit_ri(Opcode::JumpTable, 0, ev_tag, ev_jt_idx, line);
+            fb.emit_ri(Opcode::JumpTable, 0, shared_ev_tag, ev_jt_idx, line);
 
             let state_fields_tys: Vec<(String, Ty)> = sm_def
                 .states
@@ -836,19 +841,15 @@ impl<'a> MirModuleBuilder<'a> {
                     .iter()
                     .any(|r| matches!(r, TransitionRule::Deny { .. }))
                 {
-                    let s_str = fb.alloc_reg(RegTy::Str);
-                    let e_str = fb.alloc_reg(RegTy::Str);
                     let ssid = fb.mb.intern_str(&sv.name);
                     let esid = fb.mb.intern_str(&evv.name);
-                    fb.emit_ri(Opcode::ConstStr, 0, s_str, ssid, line);
-                    fb.emit_ri(Opcode::ConstStr, 0, e_str, esid, line);
-                    let ep = fb.alloc_reg(RegTy::MutPtr(err_lid));
-                    fb.emit_ri(Opcode::FrameSlotPtr, 0, ep, err_tmp_slot, line);
-                    fb.emit_ri(Opcode::InitVariant, 0, ep, 0, line); // 0 = Denied
-                    fb.emit_ptr_var(Opcode::VariantStoreField, s_str, ep, 0, 0, line);
-                    fb.emit_ptr_var(Opcode::VariantStoreField, e_str, ep, 0, 1, line);
+                    fb.emit_ri(Opcode::ConstStr, 0, shared_err_s, ssid, line);
+                    fb.emit_ri(Opcode::ConstStr, 0, shared_err_e, esid, line);
+                    fb.emit_ri(Opcode::InitVariant, 0, shared_err_ptr, 0, line); // 0 = Denied
+                    fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_s, shared_err_ptr, 0, 0, line);
+                    fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_e, shared_err_ptr, 0, 1, line);
                     fb.emit_ri(Opcode::InitVariant, 0, 0, 1, line); // Result::Err
-                    fb.emit_ptr_var(Opcode::VariantStoreField, ep, 0, 1, 0, line);
+                    fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_ptr, 0, 1, 0, line);
                     fb.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
                     continue;
                 }
@@ -913,9 +914,7 @@ impl<'a> MirModuleBuilder<'a> {
                             .position(|v| v.name == *to_state)
                             .ok_or_else(|| format!("未知目标状态 '{to_state}'"))?;
                         let to_vfields = sm_variants[to_vidx].fields.clone();
-                        let sp = fb.alloc_reg(RegTy::MutPtr(sm_lid));
-                        fb.emit_ri(Opcode::FrameSlotPtr, 0, sp, sm_tmp_slot, rline);
-                        fb.emit_ri(Opcode::InitVariant, 0, sp, to_vidx as u32, rline);
+                        fb.emit_ri(Opcode::InitVariant, 0, shared_sm_ptr, to_vidx as u32, rline);
 
                         let init_map: HashMap<&str, &Expr> = field_inits
                             .iter()
@@ -925,7 +924,7 @@ impl<'a> MirModuleBuilder<'a> {
                             if let Some(expr) = init_map.get(fd.name.as_str()) {
                                 let v = fb.lower_expr_val(expr)?;
                                 fb.store_val_into_variant_field(
-                                    sp,
+                                    shared_sm_ptr,
                                     to_vidx as u16,
                                     fi as u16,
                                     fd.layout_id,
@@ -935,7 +934,7 @@ impl<'a> MirModuleBuilder<'a> {
                             }
                         }
                         fb.emit_ri(Opcode::InitVariant, 0, 0, 0, rline); // Result::Ok
-                        fb.emit_ptr_var(Opcode::VariantStoreField, sp, 0, 0, 0, rline);
+                        fb.emit_ptr_var(Opcode::VariantStoreField, shared_sm_ptr, 0, 0, 0, rline);
                         fb.emit_ri(Opcode::RetVoid, 0, 0, 0, rline);
 
                         if let Some(sp_pc) = skip_patch {
@@ -950,19 +949,15 @@ impl<'a> MirModuleBuilder<'a> {
 
                 if !has_unguarded {
                     // 所有守卫均未命中 -> Err(NoMatchingGuard { state, event })
-                    let s_str = fb.alloc_reg(RegTy::Str);
-                    let e_str = fb.alloc_reg(RegTy::Str);
                     let ssid = fb.mb.intern_str(&sv.name);
                     let esid = fb.mb.intern_str(&evv.name);
-                    fb.emit_ri(Opcode::ConstStr, 0, s_str, ssid, line);
-                    fb.emit_ri(Opcode::ConstStr, 0, e_str, esid, line);
-                    let ep = fb.alloc_reg(RegTy::MutPtr(err_lid));
-                    fb.emit_ri(Opcode::FrameSlotPtr, 0, ep, err_tmp_slot, line);
-                    fb.emit_ri(Opcode::InitVariant, 0, ep, 2, line); // 2 = NoMatchingGuard
-                    fb.emit_ptr_var(Opcode::VariantStoreField, s_str, ep, 2, 0, line);
-                    fb.emit_ptr_var(Opcode::VariantStoreField, e_str, ep, 2, 1, line);
+                    fb.emit_ri(Opcode::ConstStr, 0, shared_err_s, ssid, line);
+                    fb.emit_ri(Opcode::ConstStr, 0, shared_err_e, esid, line);
+                    fb.emit_ri(Opcode::InitVariant, 0, shared_err_ptr, 2, line); // 2 = NoMatchingGuard
+                    fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_s, shared_err_ptr, 2, 0, line);
+                    fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_e, shared_err_ptr, 2, 1, line);
                     fb.emit_ri(Opcode::InitVariant, 0, 0, 1, line); // Result::Err
-                    fb.emit_ptr_var(Opcode::VariantStoreField, ep, 0, 1, 0, line);
+                    fb.emit_ptr_var(Opcode::VariantStoreField, shared_err_ptr, 0, 1, 0, line);
                     fb.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
                 }
             }
@@ -1044,6 +1039,8 @@ struct FnBuilder<'a, 'b> {
     sm_state_vars: HashMap<String, LocalVar>,
     sm_event_vars: HashMap<String, LocalVar>,
     loop_stack: Vec<LoopCtx>,
+    /// 记录由 `FrameSlotPtr` 直接产出的寄存器到帧槽下标的映射，供安全非别名 `sret` 直写复用。
+    slot_ptr_reg: HashMap<u16, u32>,
     terminated: bool,
 }
 
@@ -1110,6 +1107,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             sm_state_vars: HashMap::new(),
             sm_event_vars: HashMap::new(),
             loop_stack: Vec::new(),
+            slot_ptr_reg: HashMap::new(),
             terminated: false,
         })
     }
@@ -1191,6 +1189,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn emit_ri(&mut self, op: Opcode, aux: u8, dst: u16, imm32: u32, line: u32) {
+        if op == Opcode::FrameSlotPtr {
+            self.slot_ptr_reg.insert(dst, imm32);
+        }
         self.push_ins(enc_ri(op, aux, dst, imm32), line);
     }
 
@@ -2029,12 +2030,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 ValKind::Scalar(_) => LocalVar::Reg(self.load_leaf_from_ptr(ep, elid, line)?),
                 ValKind::I128 => LocalVar::I128(self.load_leaf_from_ptr(ep, elid, line)?),
                 ValKind::Agg(lid) => {
-                    let sidx = self.alloc_frame_slot(lid);
-                    let dp = self.alloc_reg(RegTy::MutPtr(lid));
-                    self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
-                    let sz = self.mb.lb.layouts[lid as usize].size;
-                    self.emit_ptr_off(Opcode::CopyBytes, dp, ep, sz, line);
-                    LocalVar::Slot { slot_idx: sidx, lid }
+                    if matches!(ity, Ty::Slice(_)) {
+                        // Slice<T> 在简律中严格只读且循环变量不可变，直接零拷贝绑定只读元素指针
+                        LocalVar::ConstPtr { reg: ep, lid }
+                    } else {
+                        let sidx = self.alloc_frame_slot(lid);
+                        let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                        self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
+                        let sz = self.mb.lb.layouts[lid as usize].size;
+                        self.emit_ptr_off(Opcode::CopyBytes, dp, ep, sz, line);
+                        LocalVar::Slot { slot_idx: sidx, lid }
+                    }
                 }
             };
             self.define_var(vn, lv);
@@ -2907,6 +2913,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             &sig.param_reg_tys,
             sig.has_sret,
             sig.sret_layout_id,
+            None,
             sig.ret_reg_ty,
             &arg_vals,
             line,
@@ -2934,12 +2941,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         param_reg_tys: &[RegTy],
         has_sret: bool,
         sret_layout_id: LayoutId,
+        direct_sret_slot: Option<u32>,
         ret_reg_ty: RegTy,
         arg_vals: &[MirVal],
         line: u32,
     ) -> Result<MirVal, String> {
         let sret_slot_idx = if has_sret {
-            Some(self.alloc_frame_slot(sret_layout_id))
+            Some(match direct_sret_slot {
+                Some(sidx) => sidx,
+                None => self.alloc_frame_slot(sret_layout_id),
+            })
         } else {
             None
         };
@@ -3065,6 +3076,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 &mdesc.param_reg_tys,
                 mdesc.has_sret,
                 mdesc.sret_layout_id,
+                None,
                 mdesc.ret_reg_ty,
                 &arg_vals,
                 line,
@@ -3192,18 +3204,30 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                     let step_key = format!("__sm_step::{sm_key}");
                     let sig = self.mb.fn_sigs[&step_key].clone();
+                    // 状态机与事件布局与 Result<SM, SM::Error> 类型不交，目标槽若为独立本地帧槽可直接作为 sret 零拷贝写入
+                    let direct_sidx = dst_slot
+                        .and_then(|(dp, dlid)| {
+                            if dlid == sig.sret_layout_id {
+                                self.slot_ptr_reg.get(&dp).copied()
+                            } else {
+                                None
+                            }
+                        });
                     let out = self.emit_call_with_window(
                         Opcode::Call,
                         sig.fn_id,
                         &sig.param_reg_tys,
                         sig.has_sret,
                         sig.sret_layout_id,
+                        direct_sidx,
                         sig.ret_reg_ty,
                         &[sm_val, ev_val],
                         line,
                     )?;
                     if let Some((dp, dlid)) = dst_slot {
-                        self.copy_val_to_mem(dp, dlid, out, line)?;
+                        if direct_sidx.is_none() {
+                            self.copy_val_to_mem(dp, dlid, out, line)?;
+                        }
                         Ok(MirVal::Ptr {
                             reg: dp,
                             lid: dlid,
@@ -4798,6 +4822,35 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     // ==================== If / Else 表达式与语句 ====================
 
+    fn lower_branch_if_false(
+        &mut self,
+        cond: &Expr,
+        false_patches: &mut Vec<usize>,
+        line: u32,
+    ) -> Result<(), String> {
+        if let ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } = &cond.kind
+        {
+            self.lower_branch_if_false(left, false_patches, left.span.line as u32)?;
+            if self.terminated {
+                return Ok(());
+            }
+            return self.lower_branch_if_false(right, false_patches, right.span.line as u32);
+        }
+        let cond_v = self.lower_expr_val(cond)?;
+        if self.terminated {
+            return Ok(());
+        }
+        let cr = self.expect_reg(cond_v)?;
+        let p = self.cur_pc();
+        self.emit_br(Opcode::BrIfFalse, 0, cr, 0, line);
+        false_patches.push(p);
+        Ok(())
+    }
+
     fn lower_if(
         &mut self,
         node: &IfNode,
@@ -4807,13 +4860,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         let line = node.span.line as u32;
         let result_val = self.alloc_merge_carrier(expr_ty, dst_slot, line)?;
 
-        let cond_v = self.lower_expr_val(&node.cond)?;
+        let mut else_patches = Vec::new();
+        self.lower_branch_if_false(&node.cond, &mut else_patches, line)?;
         if self.terminated {
             return Ok(MirVal::Unit);
         }
-        let cr = self.expect_reg(cond_v)?;
-        let else_patch = self.cur_pc();
-        self.emit_br(Opcode::BrIfFalse, 0, cr, 0, line);
 
         // then 分支
         let then_dst = match result_val {
@@ -4832,7 +4883,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         // else 分支
         let else_pc = self.cur_pc();
-        self.patch_br(else_patch, else_pc);
+        for ep in else_patches {
+            self.patch_br(ep, else_pc);
+        }
         self.terminated = false;
         let else_term = match node.else_branch.as_deref() {
             None => false,
@@ -5760,8 +5813,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     // ==================== 局部窥孔融合与函数收尾 ====================
 
     fn finish(mut self) -> JbcFunc {
-        // 执行窥孔优化：将相邻 `CmpI64`/`CmpU64` + 单消费 `BrIfTrue`/`BrIfFalse` 融合为 `JmpIf*I64`/`JmpIf*U64`
+        // 1. 窥孔融合：`Cmp{I64,U64} + BrIf{True,False}` -> `JmpIf*`
         self.peephole_fuse_cmp_br();
+        // 2. 单消费冗余 Mov 折叠（如 `AddI64 tmp, a, b; Mov dst, tmp` -> `AddI64 dst, a, b`）
+        self.opt_fold_single_use_movs();
+        // 3. 循环不变纯常量与 FrameSlotPtr 外提至函数序言并去重
+        self.opt_hoist_loop_invariants();
+        // 4. 穿针跳转与 Nop / Jmp +0 清理
+        self.opt_thread_jumps_and_strip_nops();
+        // 5. 死寄存器紧缩（完整保留参数槽、Call/EffectCall 连续实参窗与 I128/SliceSub 相邻寄存器对）
+        self.opt_compact_dead_regs();
         JbcFunc {
             name: self.name,
             file: self.file,
@@ -5779,6 +5840,1153 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             code: self.code,
             line_table: self.line_table,
         }
+    }
+
+    /// 精确分析指令的寄存器写集、读集与需保持连续的寄存器区间（用于安全 MIR 优化）。
+    fn analyze_ins_regs(
+        &self,
+        ins: u64,
+        fn_pslots: &[u16],
+        eff_pslots: &[u16],
+    ) -> (Vec<u16>, Vec<u16>, Option<(u16, u16)>) {
+        let mut writes = Vec::new();
+        let mut reads = Vec::new();
+        let mut window: Option<(u16, u16)> = None;
+        let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+            return (writes, reads, window);
+        };
+        let rt_is_i128 = |r: u16| {
+            self.reg_types.get(r as usize) == Some(&RegTy::I128Lo)
+        };
+        let rt_is_void = |r: u16| {
+            self.reg_types.get(r as usize) == Some(&RegTy::Void)
+        };
+        match op {
+            Opcode::Nop | Opcode::Jmp | Opcode::RetVoid | Opcode::Trap => {}
+            Opcode::Mov | Opcode::AsConstPtr | Opcode::AsStateView | Opcode::NotBool
+            | Opcode::NegI64 | Opcode::IntNegNarrow | Opcode::IntWiden | Opcode::ReadTag
+            | Opcode::SliceLen | Opcode::OptSliceSome | Opcode::OptSliceIsSome
+            | Opcode::OptSliceUnwrap | Opcode::FixedStrLen | Opcode::RingBufLen => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                writes.push(dst);
+                if rt_is_i128(dst) {
+                    writes.push(dst + 1);
+                    window = Some((dst, 2));
+                }
+                reads.push(a);
+                if rt_is_i128(a) {
+                    reads.push(a + 1);
+                }
+            }
+            Opcode::MovI128 | Opcode::I128Neg => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                writes.push(dst);
+                writes.push(dst + 1);
+                reads.push(a);
+                reads.push(a + 1);
+                window = Some((dst, 2));
+            }
+            Opcode::ConstBool
+            | Opcode::ConstI32Sign
+            | Opcode::ConstU32Zero
+            | Opcode::Const64
+            | Opcode::ConstStr
+            | Opcode::FrameSlotPtr
+            | Opcode::OptSliceNone => {
+                let (_, dst, _) = dec_ri(ins);
+                writes.push(dst);
+            }
+            Opcode::ConstI128 => {
+                let (_, dst, _) = dec_ri(ins);
+                writes.push(dst);
+                writes.push(dst + 1);
+                window = Some((dst, 2));
+            }
+            Opcode::AddI64
+            | Opcode::SubI64
+            | Opcode::MulI64
+            | Opcode::DivI64
+            | Opcode::RemI64
+            | Opcode::AddU64
+            | Opcode::SubU64
+            | Opcode::MulU64
+            | Opcode::DivU64
+            | Opcode::RemU64
+            | Opcode::MulPriceQty
+            | Opcode::MulFixedBps
+            | Opcode::IntBinNarrow
+            | Opcode::CmpBool
+            | Opcode::CmpI64
+            | Opcode::CmpU64
+            | Opcode::CmpNarrow
+            | Opcode::StrEq
+            | Opcode::SliceEq
+            | Opcode::OptSliceEq
+            | Opcode::AggEq
+            | Opcode::ElemMutPtr
+            | Opcode::ElemConstPtr
+            | Opcode::FixedStrEqStr
+            | Opcode::RingBufElemConstPtr => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                reads.push(b);
+            }
+            Opcode::IntMethod => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                if IntMethodOp::from_u8(aux >> 4) != Some(IntMethodOp::SatAbs) {
+                    reads.push(b);
+                }
+            }
+            Opcode::I128Bin => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                writes.push(dst + 1);
+                reads.push(a);
+                reads.push(a + 1);
+                reads.push(b);
+                reads.push(b + 1);
+                window = Some((dst, 2));
+            }
+            Opcode::I128Cmp => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                reads.push(a + 1);
+                reads.push(b);
+                reads.push(b + 1);
+            }
+            Opcode::I128Method => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                writes.push(dst + 1);
+                reads.push(a);
+                reads.push(a + 1);
+                if IntMethodOp::from_u8(aux) != Some(IntMethodOp::SatAbs) {
+                    reads.push(b);
+                    reads.push(b + 1);
+                }
+                window = Some((dst, 2));
+            }
+            Opcode::FixedFromInt
+            | Opcode::IntCheckedAbs
+            | Opcode::IntTryNarrow
+            | Opcode::FixedStrFromStr
+            | Opcode::FixedStrFromAscii
+            | Opcode::FixedStrToUpper
+            | Opcode::RingBufLast
+            | Opcode::RingBufPopFront
+            | Opcode::StoreVal => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                reads.push(dst);
+                reads.push(a);
+                if rt_is_i128(a) {
+                    reads.push(a + 1);
+                }
+            }
+            Opcode::IntCheckedBin
+            | Opcode::FixedStrByteAt
+            | Opcode::RingBufGet
+            | Opcode::RingBufPushOverwrite => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                reads.push(dst);
+                reads.push(a);
+                reads.push(b);
+                if rt_is_i128(b) {
+                    reads.push(b + 1);
+                }
+            }
+            Opcode::I128CheckedBin => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                reads.push(dst);
+                reads.push(a);
+                reads.push(a + 1);
+                reads.push(b);
+                reads.push(b + 1);
+            }
+            Opcode::I128CheckedAbs => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                reads.push(dst);
+                reads.push(a);
+                reads.push(a + 1);
+            }
+            Opcode::RingBufTryPush => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                reads.push(b);
+                if rt_is_i128(b) {
+                    reads.push(b + 1);
+                }
+            }
+            Opcode::RingBufClear => {
+                let (_, _, a, _) = dec_rrr(ins);
+                reads.push(a);
+            }
+            Opcode::LoadVal => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                writes.push(dst);
+                if rt_is_i128(dst) {
+                    writes.push(dst + 1);
+                    window = Some((dst, 2));
+                }
+                reads.push(a);
+            }
+            Opcode::SliceSub => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                reads.push(b);
+                reads.push(b + 1);
+                window = Some((b, 2));
+            }
+            Opcode::BrIfTrue | Opcode::BrIfFalse => {
+                let (_, a, _) = dec_br(ins);
+                reads.push(a);
+            }
+            Opcode::JmpIfEqI64
+            | Opcode::JmpIfNeI64
+            | Opcode::JmpIfLtI64
+            | Opcode::JmpIfLeI64
+            | Opcode::JmpIfGtI64
+            | Opcode::JmpIfGeI64
+            | Opcode::JmpIfEqU64
+            | Opcode::JmpIfNeU64
+            | Opcode::JmpIfLtU64
+            | Opcode::JmpIfLeU64
+            | Opcode::JmpIfGtU64
+            | Opcode::JmpIfGeU64 => {
+                let (_, a, b) = dec_br(ins);
+                reads.push(a);
+                reads.push(b);
+            }
+            Opcode::LoopIncLtI64 | Opcode::LoopIncLtU64 => {
+                let (_, a, b) = dec_br(ins);
+                writes.push(a);
+                reads.push(a);
+                reads.push(b);
+            }
+            Opcode::JumpTable | Opcode::ZeroMem | Opcode::InitVariant | Opcode::AssertTrue => {
+                let (_, dst, _) = dec_ri(ins);
+                reads.push(dst);
+            }
+            Opcode::FieldMutPtr
+            | Opcode::FieldConstPtr
+            | Opcode::ArrayAsSlice
+            | Opcode::LoadBoolOff
+            | Opcode::LoadI8Off
+            | Opcode::LoadI16Off
+            | Opcode::LoadI32Off
+            | Opcode::LoadI64Off
+            | Opcode::LoadU8Off
+            | Opcode::LoadU16Off
+            | Opcode::LoadU32Off
+            | Opcode::LoadU64Off
+            | Opcode::LoadStrOff => {
+                let (dst, base, _) = dec_ptr_off(ins);
+                writes.push(dst);
+                reads.push(base);
+            }
+            Opcode::LoadI128Off => {
+                let (dst, base, _) = dec_ptr_off(ins);
+                writes.push(dst);
+                writes.push(dst + 1);
+                reads.push(base);
+                window = Some((dst, 2));
+            }
+            Opcode::CopyBytes
+            | Opcode::StoreBoolOff
+            | Opcode::StoreI8Off
+            | Opcode::StoreI16Off
+            | Opcode::StoreI32Off
+            | Opcode::StoreI64Off
+            | Opcode::StoreU8Off
+            | Opcode::StoreU16Off
+            | Opcode::StoreU32Off
+            | Opcode::StoreU64Off
+            | Opcode::StoreStrOff => {
+                let (v, base, _) = dec_ptr_off(ins);
+                reads.push(v);
+                reads.push(base);
+            }
+            Opcode::StoreI128Off => {
+                let (v, base, _) = dec_ptr_off(ins);
+                reads.push(v);
+                reads.push(v + 1);
+                reads.push(base);
+                window = Some((v, 2));
+            }
+            Opcode::VariantStoreField => {
+                let (src, base, _, _) = dec_ptr_var(ins);
+                reads.push(src);
+                if rt_is_i128(src) {
+                    reads.push(src + 1);
+                    window = Some((src, 2));
+                }
+                reads.push(base);
+            }
+            Opcode::VariantLoadField => {
+                let (dst, base, _, _) = dec_ptr_var(ins);
+                reads.push(base);
+                match self.reg_types.get(dst as usize) {
+                    Some(RegTy::MutPtr(_)) => reads.push(dst),
+                    Some(RegTy::I128Lo) => {
+                        writes.push(dst);
+                        writes.push(dst + 1);
+                        window = Some((dst, 2));
+                    }
+                    _ => writes.push(dst),
+                }
+            }
+            Opcode::Call => {
+                let (dst, arg_base, fn_id) = dec_call(ins);
+                let pslots = fn_pslots.get(fn_id as usize).copied().unwrap_or(0);
+                if pslots > 0 {
+                    for k in 0..pslots {
+                        reads.push(arg_base + k);
+                    }
+                    window = Some((arg_base, pslots));
+                }
+                if !rt_is_void(dst) {
+                    // 注意：Void 返回函数在 enc_call 中 dst=0（可能撞到 r0 参数槽），需按签名精准判别
+                    let callee_void = self
+                        .mb
+                        .fn_sigs
+                        .values()
+                        .find(|s| s.fn_id == fn_id)
+                        .is_some_and(|s| s.ret_reg_ty == RegTy::Void);
+                    if !callee_void {
+                        writes.push(dst);
+                        if rt_is_i128(dst) {
+                            writes.push(dst + 1);
+                        }
+                    }
+                }
+            }
+            Opcode::EffectCall => {
+                let (dst, arg_base, site_id) = dec_call(ins);
+                let pslots = eff_pslots.get(site_id as usize).copied().unwrap_or(0);
+                if pslots > 0 {
+                    for k in 0..pslots {
+                        reads.push(arg_base + k);
+                    }
+                    window = Some((arg_base, pslots));
+                }
+                let eff_void = self
+                    .mb
+                    .effect_call_sites
+                    .get(site_id as usize)
+                    .and_then(|s| {
+                        self.mb
+                            .effects
+                            .get(s.eff_id as usize)?
+                            .methods
+                            .get(s.method_idx as usize)
+                    })
+                    .is_some_and(|m| m.ret_reg_ty == RegTy::Void);
+                if !eff_void && !rt_is_void(dst) {
+                    writes.push(dst);
+                    if rt_is_i128(dst) {
+                        writes.push(dst + 1);
+                    }
+                }
+            }
+            Opcode::Ret => {
+                let (_, _, a, _) = dec_rrr(ins);
+                reads.push(a);
+            }
+            Opcode::RetI128 => {
+                let (_, _, a, _) = dec_rrr(ins);
+                reads.push(a);
+                reads.push(a + 1);
+                window = Some((a, 2));
+            }
+        }
+        (writes, reads, window)
+    }
+
+    fn collect_call_slot_tables(&self) -> (Vec<u16>, Vec<u16>) {
+        let max_fn = self
+            .mb
+            .fn_sigs
+            .values()
+            .map(|s| s.fn_id as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut fn_pslots = vec![0u16; max_fn];
+        for sig in self.mb.fn_sigs.values() {
+            fn_pslots[sig.fn_id as usize] = sig.param_reg_tys.len() as u16;
+        }
+        let eff_pslots: Vec<u16> = self
+            .mb
+            .effect_call_sites
+            .iter()
+            .map(|s| {
+                self.mb
+                    .effects
+                    .get(s.eff_id as usize)
+                    .and_then(|e| e.methods.get(s.method_idx as usize))
+                    .map_or(0, |m| m.param_reg_tys.len() as u16)
+            })
+            .collect();
+        (fn_pslots, eff_pslots)
+    }
+
+    fn collect_branch_targets(&self) -> (Vec<bool>, Vec<usize>) {
+        let n = self.code.len();
+        let mut is_target = vec![false; n];
+        let mut jt_ids = Vec::new();
+        for (pc, &ins) in self.code.iter().enumerate() {
+            let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+                continue;
+            };
+            match op {
+                Opcode::Jmp => {
+                    let (_, _, imm) = dec_ri(ins);
+                    let t = (pc as i64 + 1 + (imm as i32) as i64) as usize;
+                    if t < n {
+                        is_target[t] = true;
+                    }
+                }
+                Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::LoopIncLtI64
+                | Opcode::LoopIncLtU64 => {
+                    let (rel, _, _) = dec_br(ins);
+                    let t = (pc as i64 + 1 + rel as i64) as usize;
+                    if t < n {
+                        is_target[t] = true;
+                    }
+                }
+                Opcode::JumpTable => {
+                    let (_, _, jti) = dec_ri(ins);
+                    jt_ids.push(jti as usize);
+                    if let Some(jt) = self.mb.jump_tables.get(jti as usize) {
+                        for &t in jt {
+                            if (t as usize) < n {
+                                is_target[t as usize] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (is_target, jt_ids)
+    }
+
+    fn rewrite_ins_regs(&self, ins: u64, remap: &[u16], rewrite_writes: bool) -> u64 {
+        let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+            return ins;
+        };
+        let mr = |r: u16| remap.get(r as usize).copied().unwrap_or(r);
+        let mw = |r: u16| if rewrite_writes { mr(r) } else { r };
+        match op {
+            Opcode::Nop | Opcode::Jmp | Opcode::RetVoid | Opcode::Trap => ins,
+            Opcode::Mov
+            | Opcode::MovI128
+            | Opcode::AsConstPtr
+            | Opcode::AsStateView
+            | Opcode::NotBool
+            | Opcode::NegI64
+            | Opcode::IntNegNarrow
+            | Opcode::I128Neg
+            | Opcode::IntWiden
+            | Opcode::ReadTag
+            | Opcode::SliceLen
+            | Opcode::OptSliceSome
+            | Opcode::OptSliceIsSome
+            | Opcode::OptSliceUnwrap
+            | Opcode::FixedStrLen
+            | Opcode::RingBufLen
+            | Opcode::LoadVal => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mw(dst), mr(a), b)
+            }
+            Opcode::AddI64
+            | Opcode::SubI64
+            | Opcode::MulI64
+            | Opcode::DivI64
+            | Opcode::RemI64
+            | Opcode::AddU64
+            | Opcode::SubU64
+            | Opcode::MulU64
+            | Opcode::DivU64
+            | Opcode::RemU64
+            | Opcode::MulPriceQty
+            | Opcode::MulFixedBps
+            | Opcode::IntBinNarrow
+            | Opcode::I128Bin
+            | Opcode::I128Cmp
+            | Opcode::CmpBool
+            | Opcode::CmpI64
+            | Opcode::CmpU64
+            | Opcode::CmpNarrow
+            | Opcode::StrEq
+            | Opcode::SliceEq
+            | Opcode::OptSliceEq
+            | Opcode::AggEq
+            | Opcode::ElemMutPtr
+            | Opcode::ElemConstPtr
+            | Opcode::SliceSub
+            | Opcode::FixedStrEqStr
+            | Opcode::RingBufTryPush
+            | Opcode::RingBufElemConstPtr => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mw(dst), mr(a), mr(b))
+            }
+            Opcode::IntMethod => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let nb = if IntMethodOp::from_u8(aux >> 4) == Some(IntMethodOp::SatAbs) {
+                    b
+                } else {
+                    mr(b)
+                };
+                enc_rrr(op, aux, mw(dst), mr(a), nb)
+            }
+            Opcode::I128Method => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let nb = if IntMethodOp::from_u8(aux) == Some(IntMethodOp::SatAbs) {
+                    b
+                } else {
+                    mr(b)
+                };
+                enc_rrr(op, aux, mw(dst), mr(a), nb)
+            }
+            Opcode::FixedFromInt
+            | Opcode::IntCheckedAbs
+            | Opcode::I128CheckedAbs
+            | Opcode::IntTryNarrow
+            | Opcode::FixedStrFromStr
+            | Opcode::FixedStrFromAscii
+            | Opcode::FixedStrToUpper
+            | Opcode::RingBufLast
+            | Opcode::RingBufPopFront
+            | Opcode::StoreVal => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mr(dst), mr(a), b)
+            }
+            Opcode::IntCheckedBin
+            | Opcode::I128CheckedBin
+            | Opcode::FixedStrByteAt
+            | Opcode::RingBufGet
+            | Opcode::RingBufPushOverwrite => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mr(dst), mr(a), mr(b))
+            }
+            Opcode::RingBufClear => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, dst, mr(a), b)
+            }
+            Opcode::Ret | Opcode::RetI128 => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, dst, mr(a), b)
+            }
+            Opcode::ConstBool
+            | Opcode::ConstI32Sign
+            | Opcode::ConstU32Zero
+            | Opcode::Const64
+            | Opcode::ConstI128
+            | Opcode::ConstStr
+            | Opcode::FrameSlotPtr
+            | Opcode::OptSliceNone => {
+                let (aux, dst, imm) = dec_ri(ins);
+                enc_ri(op, aux, mw(dst), imm)
+            }
+            Opcode::JumpTable | Opcode::ZeroMem | Opcode::InitVariant | Opcode::AssertTrue => {
+                let (aux, dst, imm) = dec_ri(ins);
+                enc_ri(op, aux, mr(dst), imm)
+            }
+            Opcode::BrIfTrue | Opcode::BrIfFalse => {
+                let (rel, a, b) = dec_br(ins);
+                enc_br(op, rel, mr(a), b)
+            }
+            Opcode::JmpIfEqI64
+            | Opcode::JmpIfNeI64
+            | Opcode::JmpIfLtI64
+            | Opcode::JmpIfLeI64
+            | Opcode::JmpIfGtI64
+            | Opcode::JmpIfGeI64
+            | Opcode::JmpIfEqU64
+            | Opcode::JmpIfNeU64
+            | Opcode::JmpIfLtU64
+            | Opcode::JmpIfLeU64
+            | Opcode::JmpIfGtU64
+            | Opcode::JmpIfGeU64 => {
+                let (rel, a, b) = dec_br(ins);
+                enc_br(op, rel, mr(a), mr(b))
+            }
+            Opcode::LoopIncLtI64 | Opcode::LoopIncLtU64 => {
+                let (rel, a, b) = dec_br(ins);
+                enc_br(op, rel, mw(a), mr(b))
+            }
+            Opcode::FieldMutPtr
+            | Opcode::FieldConstPtr
+            | Opcode::ArrayAsSlice
+            | Opcode::LoadBoolOff
+            | Opcode::LoadI8Off
+            | Opcode::LoadI16Off
+            | Opcode::LoadI32Off
+            | Opcode::LoadI64Off
+            | Opcode::LoadU8Off
+            | Opcode::LoadU16Off
+            | Opcode::LoadU32Off
+            | Opcode::LoadU64Off
+            | Opcode::LoadI128Off
+            | Opcode::LoadStrOff => {
+                let (dst, base, off24) = dec_ptr_off(ins);
+                enc_ptr_off(op, mw(dst), mr(base), off24)
+            }
+            Opcode::CopyBytes
+            | Opcode::StoreBoolOff
+            | Opcode::StoreI8Off
+            | Opcode::StoreI16Off
+            | Opcode::StoreI32Off
+            | Opcode::StoreI64Off
+            | Opcode::StoreU8Off
+            | Opcode::StoreU16Off
+            | Opcode::StoreU32Off
+            | Opcode::StoreU64Off
+            | Opcode::StoreI128Off
+            | Opcode::StoreStrOff => {
+                let (v, base, off24) = dec_ptr_off(ins);
+                enc_ptr_off(op, mr(v), mr(base), off24)
+            }
+            Opcode::VariantStoreField => {
+                let (src, base, v12, f12) = dec_ptr_var(ins);
+                enc_ptr_var(op, mr(src), mr(base), v12, f12)
+            }
+            Opcode::VariantLoadField => {
+                let (dst, base, v12, f12) = dec_ptr_var(ins);
+                let nd = if matches!(self.reg_types.get(dst as usize), Some(RegTy::MutPtr(_))) {
+                    mr(dst)
+                } else {
+                    mw(dst)
+                };
+                enc_ptr_var(op, nd, mr(base), v12, f12)
+            }
+            Opcode::Call => {
+                let (dst, arg_base, fn_id) = dec_call(ins);
+                let callee_void = self
+                    .mb
+                    .fn_sigs
+                    .values()
+                    .find(|s| s.fn_id == fn_id)
+                    .is_some_and(|s| s.ret_reg_ty == RegTy::Void);
+                let nd = if callee_void { dst } else { mw(dst) };
+                let nab = if rewrite_writes { mr(arg_base) } else { arg_base };
+                enc_call(op, nd, nab, fn_id)
+            }
+            Opcode::EffectCall => {
+                let (dst, arg_base, site_id) = dec_call(ins);
+                let eff_void = self
+                    .mb
+                    .effect_call_sites
+                    .get(site_id as usize)
+                    .and_then(|s| {
+                        self.mb
+                            .effects
+                            .get(s.eff_id as usize)?
+                            .methods
+                            .get(s.method_idx as usize)
+                    })
+                    .is_some_and(|m| m.ret_reg_ty == RegTy::Void);
+                let nd = if eff_void { dst } else { mw(dst) };
+                let nab = if rewrite_writes { mr(arg_base) } else { arg_base };
+                enc_call(op, nd, nab, site_id)
+            }
+        }
+    }
+
+    /// 折叠相邻单消费 `Op tmp, ...; Mov dst, tmp` 为 `Op dst, ...`（消除 `let x = expr` 与 `x = expr` 冗余搬运）。
+    fn opt_fold_single_use_movs(&mut self) {
+        let (fn_pslots, eff_pslots) = self.collect_call_slot_tables();
+        for _ in 0..3 {
+            let n = self.code.len();
+            if n < 2 {
+                return;
+            }
+            let (is_target, _) = self.collect_branch_targets();
+            let rlen = self.reg_types.len();
+            let mut def_cnt = vec![0u32; rlen];
+            let mut use_cnt = vec![0u32; rlen];
+            let mut pinned = vec![false; rlen];
+            for p in pinned.iter_mut().take((self.param_reg_slots as usize).min(rlen)) {
+                *p = true;
+            }
+            for &ins in &self.code {
+                let (ws, rs, win) = self.analyze_ins_regs(ins, &fn_pslots, &eff_pslots);
+                for w in ws {
+                    if (w as usize) < rlen {
+                        def_cnt[w as usize] += 1;
+                    }
+                }
+                for r in rs {
+                    if (r as usize) < rlen {
+                        use_cnt[r as usize] += 1;
+                    }
+                }
+                if let Some((base, len)) = win {
+                    for k in 0..len {
+                        let ri = (base + k) as usize;
+                        if ri < rlen {
+                            pinned[ri] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut changed = false;
+            let mut i = 0usize;
+            while i + 1 < n {
+                if !is_target[i + 1] && Opcode::from_u8(dec_op_raw(self.code[i + 1])) == Some(Opcode::Mov)
+                {
+                    let (_, dst, src, _) = dec_rrr(self.code[i + 1]);
+                    let si = src as usize;
+                    let di = dst as usize;
+                    if src != dst
+                        && si < rlen
+                        && di < rlen
+                        && !pinned[si]
+                        && def_cnt[si] == 1
+                        && use_cnt[si] == 1
+                        && self.reg_types[si] == self.reg_types[di]
+                        && !matches!(self.reg_types[si], RegTy::I128Lo | RegTy::I128Hi)
+                    {
+                        if let Some(rewritten) =
+                            try_retarget_single_dst(self.code[i], src, dst, &self.reg_types)
+                        {
+                            self.code[i] = rewritten;
+                            self.code[i + 1] = enc_rrr(Opcode::Nop, 0, 0, 0, 0);
+                            changed = true;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// 将循环内单定义、未钉住的纯常量指令（`ConstI32Sign`/`ConstU32Zero`/`Const64`/`ConstBool`/`ConstStr`）
+    /// 与 `FrameSlotPtr` 外提至函数序言并按 `(op, RegTy, imm)` 去重。
+    fn opt_hoist_loop_invariants(&mut self) {
+        let n = self.code.len();
+        if n < 2 {
+            return;
+        }
+        // 1. 标记所有后向边循环覆盖区间 `[target..=pc]`
+        let mut in_loop = vec![false; n];
+        let mut has_loop = false;
+        for (pc, &ins) in self.code.iter().enumerate() {
+            let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
+                continue;
+            };
+            let target_opt: Option<usize> = match op {
+                Opcode::Jmp => {
+                    let (_, _, imm) = dec_ri(ins);
+                    Some((pc as i64 + 1 + (imm as i32) as i64) as usize)
+                }
+                Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::LoopIncLtI64
+                | Opcode::LoopIncLtU64 => {
+                    let (rel, _, _) = dec_br(ins);
+                    Some((pc as i64 + 1 + rel as i64) as usize)
+                }
+                _ => None,
+            };
+            if let Some(t) = target_opt {
+                if t <= pc && t < n {
+                    has_loop = true;
+                    for slot in &mut in_loop[t..=pc] {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        if !has_loop {
+            return;
+        }
+
+        let (fn_pslots, eff_pslots) = self.collect_call_slot_tables();
+        let rlen = self.reg_types.len();
+        let mut def_cnt = vec![0u32; rlen];
+        let mut pinned = vec![false; rlen];
+        for p in pinned.iter_mut().take((self.param_reg_slots as usize).min(rlen)) {
+            *p = true;
+        }
+        for &ins in &self.code {
+            let (ws, _, win) = self.analyze_ins_regs(ins, &fn_pslots, &eff_pslots);
+            for w in ws {
+                if (w as usize) < rlen {
+                    def_cnt[w as usize] += 1;
+                }
+            }
+            if let Some((base, len)) = win {
+                for k in 0..len {
+                    let ri = (base + k) as usize;
+                    if ri < rlen {
+                        pinned[ri] = true;
+                    }
+                }
+            }
+        }
+
+        // 2. 收集可外提的循环不变纯常量与 FrameSlotPtr，并复用首个同键寄存器避免推高总寄存器数
+        let mut hoist_map: HashMap<(u8, RegTy, u32), u16> = HashMap::new();
+        let mut prologue: Vec<u64> = Vec::new();
+        let mut remap: Vec<u16> = (0..rlen as u16).collect();
+        let mut hoisted_any = false;
+
+        for (pc, &looped) in in_loop.iter().enumerate().take(n) {
+            if !looped {
+                continue;
+            }
+            let ins = self.code[pc];
+            let op_u8 = dec_op_raw(ins);
+            let Some(op) = Opcode::from_u8(op_u8) else {
+                continue;
+            };
+            if !matches!(
+                op,
+                Opcode::ConstBool
+                    | Opcode::ConstI32Sign
+                    | Opcode::ConstU32Zero
+                    | Opcode::Const64
+                    | Opcode::ConstStr
+                    | Opcode::FrameSlotPtr
+            ) {
+                continue;
+            }
+            let (aux, dst, imm) = dec_ri(ins);
+            if aux != 0 {
+                continue;
+            }
+            let di = dst as usize;
+            if di >= rlen || pinned[di] || def_cnt[di] != 1 {
+                continue;
+            }
+            let key = (op_u8, self.reg_types[di], imm);
+            let target_reg = match hoist_map.get(&key) {
+                Some(&existing) => existing,
+                None => {
+                    // 复用原寄存器号作为外提序言目标，不额外增加寄存器总数
+                    hoist_map.insert(key, dst);
+                    prologue.push(ins);
+                    dst
+                }
+            };
+            remap[di] = target_reg;
+            self.code[pc] = enc_rrr(Opcode::Nop, 0, 0, 0, 0);
+            hoisted_any = true;
+        }
+        if !hoisted_any {
+            return;
+        }
+
+        // 3. 将原指令体中对被合并寄存器的读取重定向至外提序言寄存器
+        for idx in 0..self.code.len() {
+            let ins = self.code[idx];
+            self.code[idx] = self.rewrite_ins_regs(ins, &remap, false);
+        }
+
+        // 4. 在 pc=0 之前插入序言并平移 JumpTable 与 line_table（相对跳转偏移不受整体平移影响）
+        let shift = prologue.len() as u32;
+        let (_, jt_ids) = self.collect_branch_targets();
+        let mut seen_jt = std::collections::HashSet::new();
+        for jti in jt_ids {
+            if seen_jt.insert(jti) {
+                if let Some(jt) = self.mb.jump_tables.get_mut(jti) {
+                    for t in jt.iter_mut() {
+                        *t += shift;
+                    }
+                }
+            }
+        }
+        for (p, _) in &mut self.line_table {
+            *p += shift;
+        }
+        prologue.append(&mut self.code);
+        self.code = prologue;
+    }
+
+    /// 穿针化无条件跳转链、删除所有 `Nop` 与落穿 `Jmp +0`，并重映射全部跳转与行号表。
+    fn opt_thread_jumps_and_strip_nops(&mut self) {
+        let n = self.code.len();
+        if n == 0 {
+            return;
+        }
+        let resolve_final = |code: &[u64], start: usize| -> usize {
+            let mut cur = start;
+            for _ in 0..16 {
+                if cur >= code.len() {
+                    break;
+                }
+                let ins = code[cur];
+                match Opcode::from_u8(dec_op_raw(ins)) {
+                    Some(Opcode::Nop) => {
+                        if cur + 1 < code.len() {
+                            cur += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(Opcode::Jmp) => {
+                        let (_, _, imm) = dec_ri(ins);
+                        let next = (cur as i64 + 1 + (imm as i32) as i64) as usize;
+                        // 仅穿针严格前向跳或目标不同的跳转，保留后向循环安全点与自旋语义
+                        if next < code.len() && next != cur && next > cur {
+                            cur = next;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            cur
+        };
+
+        let mut jt_ids = Vec::new();
+        let mut new_code: Vec<u64> = Vec::with_capacity(n);
+        let mut old_to_new: Vec<usize> = vec![0; n + 1];
+        let mut changed = false;
+
+        for (pc, &ins) in self.code.iter().enumerate() {
+            old_to_new[pc] = new_code.len();
+            let op = Opcode::from_u8(dec_op_raw(ins));
+            match op {
+                Some(Opcode::Nop) => {
+                    changed = true;
+                }
+                Some(Opcode::Jmp) => {
+                    let (_, _, imm) = dec_ri(ins);
+                    let raw_t = (pc as i64 + 1 + (imm as i32) as i64) as usize;
+                    let final_t = resolve_final(&self.code, raw_t);
+                    if final_t == pc + 1 {
+                        // 落穿空跳，直接移除
+                        changed = true;
+                    } else {
+                        if final_t != raw_t {
+                            changed = true;
+                        }
+                        new_code.push(enc_ri(Opcode::Jmp, 0, 0, final_t as u32));
+                    }
+                }
+                Some(
+                    o @ (Opcode::BrIfTrue
+                    | Opcode::BrIfFalse
+                    | Opcode::JmpIfEqI64
+                    | Opcode::JmpIfNeI64
+                    | Opcode::JmpIfLtI64
+                    | Opcode::JmpIfLeI64
+                    | Opcode::JmpIfGtI64
+                    | Opcode::JmpIfGeI64
+                    | Opcode::JmpIfEqU64
+                    | Opcode::JmpIfNeU64
+                    | Opcode::JmpIfLtU64
+                    | Opcode::JmpIfLeU64
+                    | Opcode::JmpIfGtU64
+                    | Opcode::JmpIfGeU64
+                    | Opcode::LoopIncLtI64
+                    | Opcode::LoopIncLtU64),
+                ) => {
+                    let (rel, a, b) = dec_br(ins);
+                    let raw_t = (pc as i64 + 1 + rel as i64) as usize;
+                    let final_t = resolve_final(&self.code, raw_t);
+                    if final_t != raw_t {
+                        changed = true;
+                    }
+                    new_code.push(enc_br(o, final_t as i32, a, b));
+                }
+                Some(Opcode::JumpTable) => {
+                    let (_, _, jti) = dec_ri(ins);
+                    jt_ids.push(jti as usize);
+                    new_code.push(ins);
+                }
+                _ => new_code.push(ins),
+            }
+        }
+        old_to_new[n] = new_code.len();
+        if !changed || new_code.is_empty() {
+            return;
+        }
+
+        for (new_pc, ins) in new_code.iter_mut().enumerate() {
+            let Some(op) = Opcode::from_u8(dec_op_raw(*ins)) else {
+                continue;
+            };
+            match op {
+                Opcode::Jmp => {
+                    let (_, _, old_tgt) = dec_ri(*ins);
+                    let new_tgt = old_to_new[old_tgt as usize];
+                    let rel = (new_tgt as i64 - (new_pc as i64 + 1)) as i32;
+                    *ins = enc_ri(Opcode::Jmp, 0, 0, rel as u32);
+                }
+                Opcode::BrIfTrue
+                | Opcode::BrIfFalse
+                | Opcode::JmpIfEqI64
+                | Opcode::JmpIfNeI64
+                | Opcode::JmpIfLtI64
+                | Opcode::JmpIfLeI64
+                | Opcode::JmpIfGtI64
+                | Opcode::JmpIfGeI64
+                | Opcode::JmpIfEqU64
+                | Opcode::JmpIfNeU64
+                | Opcode::JmpIfLtU64
+                | Opcode::JmpIfLeU64
+                | Opcode::JmpIfGtU64
+                | Opcode::JmpIfGeU64
+                | Opcode::LoopIncLtI64
+                | Opcode::LoopIncLtU64 => {
+                    let (old_tgt, a, b) = dec_br(*ins);
+                    let new_tgt = old_to_new[old_tgt as usize];
+                    let rel = (new_tgt as i64 - (new_pc as i64 + 1)) as i32;
+                    *ins = enc_br(op, rel, a, b);
+                }
+                _ => {}
+            }
+        }
+        let mut seen_jt = std::collections::HashSet::new();
+        for jti in jt_ids {
+            if seen_jt.insert(jti) {
+                if let Some(jt) = self.mb.jump_tables.get_mut(jti) {
+                    for t in jt.iter_mut() {
+                        let resolved = resolve_final(&self.code, *t as usize);
+                        *t = old_to_new[resolved] as u32;
+                    }
+                }
+            }
+        }
+        let mut new_lines: Vec<(u32, u32)> = Vec::with_capacity(self.line_table.len());
+        for &(old_pc, line) in &self.line_table {
+            let np = old_to_new[(old_pc as usize).min(n)] as u32;
+            if new_lines.last().is_some_and(|&(p, _)| p == np) {
+                new_lines.last_mut().unwrap().1 = line;
+            } else {
+                new_lines.push((np, line));
+            }
+        }
+        self.code = new_code;
+        self.line_table = new_lines;
+    }
+
+    /// 死寄存器紧缩：回收已被优化消去的空寄存器槽，压小帧寄存器清零开销。
+    fn opt_compact_dead_regs(&mut self) {
+        let rlen = self.reg_types.len();
+        let pslots = self.param_reg_slots as usize;
+        if rlen <= pslots {
+            return;
+        }
+        let (fn_pslots, eff_pslots) = self.collect_call_slot_tables();
+        let mut used = vec![false; rlen];
+        for u in &mut used[..pslots.min(rlen)] {
+            *u = true;
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        if pslots > 0 {
+            ranges.push((0, pslots.min(rlen)));
+        }
+        for &ins in &self.code {
+            let (ws, rs, win) = self.analyze_ins_regs(ins, &fn_pslots, &eff_pslots);
+            for w in ws {
+                if (w as usize) < rlen {
+                    used[w as usize] = true;
+                }
+            }
+            for r in rs {
+                if (r as usize) < rlen {
+                    used[r as usize] = true;
+                }
+            }
+            if let Some((base, len)) = win {
+                let s = base as usize;
+                let e = (s + len as usize).min(rlen);
+                if s < e {
+                    for u in &mut used[s..e] {
+                        *u = true;
+                    }
+                    ranges.push((s, e));
+                }
+            }
+        }
+        // 含 I128 对的寄存器保持相邻
+        for i in 0..rlen {
+            if used[i] && self.reg_types[i] == RegTy::I128Lo && i + 1 < rlen {
+                used[i + 1] = true;
+                ranges.push((i, i + 2));
+            }
+        }
+        if used.iter().all(|&u| u) {
+            return;
+        }
+
+        // 将所有单槽活跃寄存器加入区间并排序合并重叠块
+        for (i, &u) in used.iter().enumerate() {
+            if u {
+                ranges.push((i, i + 1));
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s < last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        let mut remap = vec![0u16; rlen];
+        let mut new_reg_types = Vec::with_capacity(rlen);
+        for (s, e) in merged {
+            for (r, slot) in remap.iter_mut().enumerate().take(e).skip(s) {
+                let nid = new_reg_types.len() as u16;
+                *slot = nid;
+                new_reg_types.push(self.reg_types[r]);
+            }
+        }
+        if new_reg_types.len() >= rlen {
+            return;
+        }
+        for idx in 0..self.code.len() {
+            let ins = self.code[idx];
+            self.code[idx] = self.rewrite_ins_regs(ins, &remap, true);
+        }
+        self.reg_types = new_reg_types;
     }
 
     fn peephole_fuse_cmp_br(&mut self) {
@@ -6027,6 +7235,111 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 #[inline]
 const fn len_r_fix(r: u16) -> u16 {
     r
+}
+
+/// 若 `ins` 唯一写出单个标量/指针寄存器 `old_dst` 且所有操作数先读后写，则改写其目标为 `new_dst`。
+fn try_retarget_single_dst(ins: u64, old_dst: u16, new_dst: u16, reg_types: &[RegTy]) -> Option<u64> {
+    let op = Opcode::from_u8(dec_op_raw(ins))?;
+    match op {
+        Opcode::Mov
+        | Opcode::AsConstPtr
+        | Opcode::AsStateView
+        | Opcode::AddI64
+        | Opcode::SubI64
+        | Opcode::MulI64
+        | Opcode::DivI64
+        | Opcode::RemI64
+        | Opcode::NegI64
+        | Opcode::AddU64
+        | Opcode::SubU64
+        | Opcode::MulU64
+        | Opcode::DivU64
+        | Opcode::RemU64
+        | Opcode::MulPriceQty
+        | Opcode::MulFixedBps
+        | Opcode::IntBinNarrow
+        | Opcode::IntNegNarrow
+        | Opcode::IntMethod
+        | Opcode::IntWiden
+        | Opcode::NotBool
+        | Opcode::CmpBool
+        | Opcode::CmpI64
+        | Opcode::CmpU64
+        | Opcode::CmpNarrow
+        | Opcode::StrEq
+        | Opcode::SliceEq
+        | Opcode::OptSliceEq
+        | Opcode::AggEq
+        | Opcode::LoadVal
+        | Opcode::ReadTag
+        | Opcode::ElemMutPtr
+        | Opcode::ElemConstPtr
+        | Opcode::SliceLen
+        | Opcode::SliceSub
+        | Opcode::OptSliceSome
+        | Opcode::OptSliceIsSome
+        | Opcode::OptSliceUnwrap
+        | Opcode::FixedStrLen
+        | Opcode::FixedStrEqStr
+        | Opcode::RingBufLen
+        | Opcode::RingBufTryPush
+        | Opcode::RingBufElemConstPtr => {
+            let (aux, dst, a, b) = dec_rrr(ins);
+            if dst == old_dst {
+                Some(enc_rrr(op, aux, new_dst, a, b))
+            } else {
+                None
+            }
+        }
+        Opcode::ConstBool
+        | Opcode::ConstI32Sign
+        | Opcode::ConstU32Zero
+        | Opcode::Const64
+        | Opcode::ConstStr
+        | Opcode::FrameSlotPtr
+        | Opcode::OptSliceNone => {
+            let (aux, dst, imm) = dec_ri(ins);
+            if dst == old_dst {
+                Some(enc_ri(op, aux, new_dst, imm))
+            } else {
+                None
+            }
+        }
+        Opcode::FieldMutPtr
+        | Opcode::FieldConstPtr
+        | Opcode::ArrayAsSlice
+        | Opcode::LoadBoolOff
+        | Opcode::LoadI8Off
+        | Opcode::LoadI16Off
+        | Opcode::LoadI32Off
+        | Opcode::LoadI64Off
+        | Opcode::LoadU8Off
+        | Opcode::LoadU16Off
+        | Opcode::LoadU32Off
+        | Opcode::LoadU64Off
+        | Opcode::LoadStrOff => {
+            let (dst, base, off24) = dec_ptr_off(ins);
+            if dst == old_dst {
+                Some(enc_ptr_off(op, new_dst, base, off24))
+            } else {
+                None
+            }
+        }
+        Opcode::VariantLoadField => {
+            let (dst, base, v12, f12) = dec_ptr_var(ins);
+            if dst == old_dst
+                && !matches!(
+                    reg_types.get(old_dst as usize),
+                    Some(RegTy::MutPtr(_) | RegTy::I128Lo | RegTy::I128Hi)
+                )
+            {
+                Some(enc_ptr_var(op, new_dst, base, v12, f12))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 const fn binary_to_arith(op: BinaryOp) -> Result<ArithOp, String> {

@@ -623,12 +623,12 @@ pub const fn enc_ptr_var(op: Opcode, dst: u16, base: u16, var12: u16, fld12: u16
     enc_call(op, dst, base, low24)
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_op_raw(ins: u64) -> u8 {
     (ins >> 56) as u8
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_rrr(ins: u64) -> (u8, u16, u16, u16) {
     (
         ((ins >> 48) & 0xFF) as u8,
@@ -638,7 +638,7 @@ pub const fn dec_rrr(ins: u64) -> (u8, u16, u16, u16) {
     )
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_ri(ins: u64) -> (u8, u16, u32) {
     (
         ((ins >> 48) & 0xFF) as u8,
@@ -647,14 +647,14 @@ pub const fn dec_ri(ins: u64) -> (u8, u16, u32) {
     )
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_br(ins: u64) -> (i32, u16, u16) {
     let raw24 = ((ins >> 32) & 0x00FF_FFFF) as i32;
     let rel24 = (raw24 << 8) >> 8;
     (rel24, ((ins >> 16) & 0xFFFF) as u16, (ins & 0xFFFF) as u16)
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_call(ins: u64) -> (u16, u16, u32) {
     (
         ((ins >> 40) & 0xFFFF) as u16,
@@ -663,12 +663,12 @@ pub const fn dec_call(ins: u64) -> (u16, u16, u32) {
     )
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_ptr_off(ins: u64) -> (u16, u16, u32) {
     dec_call(ins)
 }
 
-#[inline]
+#[inline(always)]
 pub const fn dec_ptr_var(ins: u64) -> (u16, u16, u16, u16) {
     let (dst, base, low24) = dec_call(ins);
     (dst, base, ((low24 >> 12) & 0x0FFF) as u16, (low24 & 0x0FFF) as u16)

@@ -1,0 +1,6 @@
+// B4: 冷启动延迟与峰值内存基线程序
+
+fn main() -> I64 uses [Console] {
+    let _: I64 = Console.println("CHECKSUM=42");
+    return 0;
+}

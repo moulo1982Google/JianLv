@@ -4,5 +4,7 @@
 *.pdb
 *.vsix
 editors/vscode/bin/
+benchmarks/.tools/
+benchmarks/.out/
 .DS_Store
 Thumbs.db

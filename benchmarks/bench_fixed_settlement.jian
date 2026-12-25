@@ -1,0 +1,69 @@
+// B1: 64 位定点密集结算基准（2,000,000 次迭代，100% 同口径对拍 PUC-Lua 5.4）
+
+fn print_digit(d: I64) -> Unit uses [Console] {
+    match d {
+        0 => { let _: I64 = Console.print("0"); },
+        1 => { let _: I64 = Console.print("1"); },
+        2 => { let _: I64 = Console.print("2"); },
+        3 => { let _: I64 = Console.print("3"); },
+        4 => { let _: I64 = Console.print("4"); },
+        5 => { let _: I64 = Console.print("5"); },
+        6 => { let _: I64 = Console.print("6"); },
+        7 => { let _: I64 = Console.print("7"); },
+        8 => { let _: I64 = Console.print("8"); },
+        _ => { let _: I64 = Console.print("9"); },
+    }
+    return ();
+}
+
+fn print_checksum(v: I64) -> Unit uses [Console] {
+    let _: I64 = Console.print("CHECKSUM=");
+    let mut x: I64 = v;
+    if x == 0 {
+        print_digit(0);
+        let _: I64 = Console.println("");
+        return ();
+    }
+    let mut buf: Array<I64, 20> = [0; 20];
+    let mut n: U64 = 0_u64;
+    for _ in 0..20 {
+        if x == 0 { break; }
+        buf[n] = x % 10;
+        x = x / 10;
+        n = n + 1_u64;
+    }
+    for k in 0_u64..n {
+        let idx: U64 = n - 1_u64 - k;
+        print_digit(buf[idx]);
+    }
+    let _: I64 = Console.println("");
+    return ();
+}
+
+fn run_settlement(iters: I64) -> I64 uses [] {
+    let mut seed: I64 = 123456789;
+    let mut acc: I64 = 0;
+    let fee_bps: Bps<0..=100> = 5;
+    let tick: Price = 0.25_px;
+    for _ in 0..iters {
+        seed = (seed * 48271) % 2147483647;
+        let px_whole: I64 = 3000 + (seed % 1500);
+        let sub: I64 = (seed / 100) % 4;
+        let px: Price = Price::from_raw(px_whole * 100_000_000 + sub * 25_000_000);
+        let qty_whole: I64 = 1 + ((seed / 1500) % 20);
+        let half: I64 = (seed / 30000) % 2;
+        let qty: Qty = Qty::from_raw(qty_whole * 100_000_000 + half * 50_000_000);
+        let notional: Notional = px * qty;
+        let fee: Notional = notional * fee_bps;
+        let steps: I64 = px / tick;
+        let rounded: Price = steps * tick;
+        acc = (acc + notional.raw() + fee.raw() + rounded.raw()) % 1_000_000_007;
+    }
+    return acc;
+}
+
+fn main() -> I64 uses [Console] {
+    let checksum: I64 = run_settlement(2_000_000);
+    print_checksum(checksum);
+    return 0;
+}

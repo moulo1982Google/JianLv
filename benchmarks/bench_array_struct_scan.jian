@@ -1,0 +1,112 @@
+// B3: 冷态扁平结构体/定长数组批量扫描基准（1,024 项 × 1,000 轮 = 1,024,000 次筛选）
+
+enum Side {
+    Buy,
+    Sell,
+}
+
+struct OrderEntry {
+    id: I64,
+    px: Price,
+    qty: Qty,
+    side: Side,
+    active: Bool,
+}
+
+state DeskBook {
+    entries: Array<OrderEntry, 1024>,
+    threshold: Price,
+}
+
+fn print_digit(d: I64) -> Unit uses [Console] {
+    match d {
+        0 => { let _: I64 = Console.print("0"); },
+        1 => { let _: I64 = Console.print("1"); },
+        2 => { let _: I64 = Console.print("2"); },
+        3 => { let _: I64 = Console.print("3"); },
+        4 => { let _: I64 = Console.print("4"); },
+        5 => { let _: I64 = Console.print("5"); },
+        6 => { let _: I64 = Console.print("6"); },
+        7 => { let _: I64 = Console.print("7"); },
+        8 => { let _: I64 = Console.print("8"); },
+        _ => { let _: I64 = Console.print("9"); },
+    }
+    return ();
+}
+
+fn print_checksum(v: I64) -> Unit uses [Console] {
+    let _: I64 = Console.print("CHECKSUM=");
+    let mut x: I64 = v;
+    if x == 0 {
+        print_digit(0);
+        let _: I64 = Console.println("");
+        return ();
+    }
+    let mut buf: Array<I64, 20> = [0; 20];
+    let mut n: U64 = 0_u64;
+    for _ in 0..20 {
+        if x == 0 { break; }
+        buf[n] = x % 10;
+        x = x / 10;
+        n = n + 1_u64;
+    }
+    for k in 0_u64..n {
+        let idx: U64 = n - 1_u64 - k;
+        print_digit(buf[idx]);
+    }
+    let _: I64 = Console.println("");
+    return ();
+}
+
+fn scan_desk(view: StateView<DeskBook>, rounds: I64) -> I64 reads [DeskBook] uses [] {
+    let sl: Slice<OrderEntry> = view.entries.as_slice();
+    let threshold: Price = view.threshold;
+    let mut acc: I64 = 0;
+    for _ in 0..rounds {
+        for entry in sl {
+            if entry.active && entry.px >= threshold {
+                acc = (acc + entry.id + (entry.px.raw() / 10000) + (entry.qty.raw() / 10000)) % 1_000_000_007;
+            }
+        }
+    }
+    return acc;
+}
+
+fn main() -> I64 reads [DeskBook] uses [Console] {
+    let empty: OrderEntry = OrderEntry {
+        id: 0,
+        px: 0,
+        qty: 0,
+        side: Side::Buy,
+        active: false,
+    };
+    let mut entries: Array<OrderEntry, 1024> = [empty; 1024];
+    let mut seed: I64 = 246813579;
+    let mut id_val: I64 = 0;
+    for i in 0_u64..1024_u64 {
+        id_val = id_val + 1;
+        seed = (seed * 48271) % 2147483647;
+        let px_whole: I64 = 3000 + (seed % 2000);
+        let qty_whole: I64 = 1 + ((seed / 2000) % 50);
+        let side: Side = if (seed / 100000) % 2 == 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let active: Bool = (seed % 3) != 0;
+        entries[i] = OrderEntry {
+            id: id_val,
+            px: Price::from_raw(px_whole * 100_000_000),
+            qty: Qty::from_raw(qty_whole * 100_000_000),
+            side: side,
+            active: active,
+        };
+    }
+    let book: DeskBook = DeskBook {
+        entries: entries,
+        threshold: 3800.0_px,
+    };
+    let checksum: I64 = scan_desk(book.as_view(), 1000);
+    print_checksum(checksum);
+    return 0;
+}

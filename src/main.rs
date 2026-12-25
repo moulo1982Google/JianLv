@@ -92,6 +92,38 @@ fn main() {
         return;
     }
 
+    // 预编译 `.jbc` 零冗余冷启动快路径（成功退出时跳过多语言词典构建与冷态区预分配）
+    if cmd == "run" && args.len() == 2 && !args[1].starts_with('-') && args[1].ends_with(".jbc") {
+        let file = &args[1];
+        let bytes = match fs::read(file) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("failed to read '{file}': {e}");
+                process::exit(1);
+            }
+        };
+        let vm_cfg = VmConfig {
+            max_stack_bytes: 2 * 1024 * 1024,
+            max_cold_bytes: 0,
+            max_regs_total: 64 * 1024,
+            ..VmConfig::default()
+        };
+        let mut host = StdConsoleHost;
+        match jian::run_jbc_bytes_on_vm(file, &bytes, vm_cfg, &mut host, true) {
+            Ok(code) => process::exit(code as i32),
+            Err(VmRunError::Diagnostics(diags)) => {
+                let catalog = MessageCatalog::builtin(default_locale);
+                print_diagnostics(&diags, "text", &catalog);
+                process::exit(1);
+            }
+            Err(VmRunError::Trap(trap_err)) => {
+                let catalog = MessageCatalog::builtin(default_locale);
+                eprintln!("{}", trap_err.format_text(&catalog));
+                process::exit(101);
+            }
+        }
+    }
+
     let mut format = "text".to_string();
     let mut locale = default_locale;
     let mut locale_file: Option<String> = None;
@@ -552,6 +584,7 @@ fn main() {
             if is_jbc_input || backend == "vm" {
                 let vm_cfg = VmConfig {
                     fuel_limit,
+                    max_cold_bytes: 0,
                     ..VmConfig::default()
                 };
                 let mut host = StdConsoleHost;
