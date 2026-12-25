@@ -671,6 +671,34 @@ fn cov_03_pkg_graph_errors_git_rev_lock_drifts_and_target_selection() {
     .unwrap_err();
     assert!(has_code(&e, "E_MANIFEST_INVALID_GIT_URL"), "{e:?}");
 
+    // 4. 离线 vendor 无 version 前缀回退匹配、vendor 包名冒名拦截、以及工作区成员缺 Jian.toml / 非 [package]
+    write_file(
+        &root,
+        "v_fallback/Jian.toml",
+        "[package]\nname = \"v_fallback\"\nversion = \"0.1.0\"\nkind = \"app\"\n[dependencies]\nvdep = { path = \"../missing_upstream\" }\n",
+    );
+    write_file(&root, "v_fallback/src/main.jian", "import vdep::ok;\nfn main() -> Int uses [] { let _x: I64 = ok(); return 0; }\n");
+    write_file(&root, "v_fallback/vendor/vdep-b1/Jian.toml", "[package]\nname = \"vdep\"\nversion = \"1.0.0\"\nkind = \"lib\"\n");
+    write_file(&root, "v_fallback/vendor/vdep-b1/src/lib.jian", "pub fn ok() -> I64 uses [] { return 1; }\n");
+    let v_ok = jian::check_project(&root.join("v_fallback"), &ResolveOptions::default()).unwrap();
+    assert!(!v_ok.has_errors(), "{:?}", v_ok.diagnostics);
+
+    // vendor 目录内包名与依赖名不符 -> E_MANIFEST_INVALID_DEP
+    write_file(&root, "v_fallback/vendor/vdep-b1/Jian.toml", "[package]\nname = \"spoofed\"\nversion = \"1.0.0\"\nkind = \"lib\"\n");
+    let e_vspoof = jian::resolve_project_graph(&root.join("v_fallback"), &ResolveOptions::default()).unwrap_err();
+    assert!(has_code(&e_vspoof, "E_MANIFEST_INVALID_DEP"), "{e_vspoof:?}");
+
+    // 工作区成员缺 Jian.toml -> E_MANIFEST_INVALID_PATH；成员非 [package] -> E_MANIFEST_PARSE
+    write_file(&root, "ws_missing_m/Jian.toml", "[workspace]\nmembers = [\"m1\"]\n");
+    fs::create_dir_all(root.join("ws_missing_m/m1")).unwrap();
+    let e_wm = jian::resolve_project_graph(&root.join("ws_missing_m"), &ResolveOptions::default()).unwrap_err();
+    assert!(has_code(&e_wm, "E_MANIFEST_INVALID_PATH"), "{e_wm:?}");
+
+    write_file(&root, "ws_nested_ws/Jian.toml", "[workspace]\nmembers = [\"m1\"]\n");
+    write_file(&root, "ws_nested_ws/m1/Jian.toml", "[workspace]\nmembers = [\"sub\"]\n");
+    let e_wn = jian::resolve_project_graph(&root.join("ws_nested_ws"), &ResolveOptions::default()).unwrap_err();
+    assert!(has_code(&e_wn, "E_MANIFEST_PARSE"), "{e_wn:?}");
+
     let _ = fs::remove_dir_all(&root);
 }
 
