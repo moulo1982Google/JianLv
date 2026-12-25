@@ -1,9 +1,9 @@
 ---
 name: jian-lang
-description: 简律 (Jian) v0.3.0 (Step 2B) 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
+description: 简律 (Jian) v0.3.0 + Step 3A 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host、全量 Tier-1 Cranelift JIT / --aot 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
 ---
 
-# Jian (简律) v0.3.0 (Step 2B) · AI 编写与演进规范 (`SKILL.md`)
+# Jian (简律) v0.3.0 + Step 3A · AI 编写与演进规范 (`SKILL.md`)
 
 > 定位：Jian 是不在大语言模型预训练语料中的新生 AI-First 语言。写 `.jian` 源码、多包工程或改 `jian` 编译器前，**严格以本文件为唯一速查真源**，禁止凭 Rust / Go / TypeScript / Python 习惯脑补语法。
 
@@ -77,14 +77,14 @@ description: 简律 (Jian) v0.3.0 (Step 2B) 语言编写、多文件工程、冷
 # 1. 静态检查（支持单文件、工程目录或 Jian.toml）
 cargo run --quiet -- check --format json <file.jian|dir|Jian.toml> [--lang zh|en] [--offline] [--frozen]
 
-# 2. 编译为安全 Rust 源码或跨平台 .jbc v0.2 字节码（支持全局 ~/.jian/cache 与 --no-cache）
-cargo run --quiet -- compile [--emit rust|jbc] [--no-cache] <file.jian|dir|Jian.toml> -o <out.rs|out.jbc> [-p <pkg>]
+# 2. 编译为安全 Rust 源码、跨平台 .jbc v0.2 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
+cargo run --quiet -- compile [--emit rust|jbc|aot|obj] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out.rs|out.jbc|out.jaot|out.o> [-p <pkg>]
 
-# 3. 零 rustc/链接器打包单文件可执行体（JIAN_EXE_V1 52B 尾标 + SHA-256 自校验）
-cargo run --quiet -- build --exe [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out_exe> [-p <pkg>] [--offline] [--frozen]
+# 3. 零 rustc/链接器打包单文件可执行体（JIAN_EXE_V1 52B 尾标；加 --aot 需 --features jit，写入 JIAN_EAO_V1 60B 双尾标 + 双 SHA-256 校验）
+cargo run --quiet -- build --exe [--aot] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out_exe> [-p <pkg>] [--offline] [--frozen]
 
-# 4. 直接运行（默认纯 Rust Tier-0 虚拟机 jian-vm + StdHost/HostLoop；支持 --fuel、--wal-record/--wal-replay 与 --backend vm|rust|jit）
-cargo run --quiet -- run [--backend vm|rust|jit] [--fuel N] [--wal-record <f.jwal>|--wal-replay <f.jwal>] [--no-cache] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
+# 4. 直接运行（默认纯 Rust Tier-0 虚拟机 jian-vm + StdHost/HostLoop；支持 --fuel、--wal-record/--wal-replay 与 --backend vm|tiered|jit|rust）
+cargo run --quiet -- run [--backend vm|tiered|jit|rust] [--fuel N] [--wal-record <f.jwal>|--wal-replay <f.jwal>] [--no-cache] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
 
 # 5. 字节码独立强制校验与人类可读反汇编
 cargo run --quiet -- verify [--format json|text] [--lang zh|en] <file.jbc>
@@ -103,7 +103,7 @@ cargo run --quiet -- lsp --lang zh
 ## 五、编译器与虚拟机演进铁律（改 `crates/*/src/*.rs` / `src/*.rs` 时必守）
 
 1. **零硬编码诊断文案**：所有诊断与修复提示必须成对登记至 `locales/zh.messages` 与 `locales/en.messages`（英文目录零 CJK 泄露）。
-2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，Cranelift `0.138`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块附 `// SAFETY:` 注释。
+2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 132 指令 Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
 3. **双阶段独立审卷门禁**：严格遵守 `AGENTS.md` §5（设计与测试规格 + 代码与测试均须过 `Gemini Carbon (High)` 独立对抗评审）。
 4. **提交前硬门禁**：
    ```powershell
