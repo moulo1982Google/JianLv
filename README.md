@@ -65,17 +65,23 @@
 * **多文件模块防火墙与声明式包管理（Step 1B）**：目录即模块、三档可见性（私有 / `pub(pkg)` / `pub`）与 6 类签名防泄露、纯声明式 `Jian.toml` / 确定性 `Jian.lock`（内置纯 Rust FIPS 180-4 SHA-256）、`[workspace]`（含虚拟工作区与 `-p`）、`path` / `git` / `vendor`、迭代不动点 MVS + 根可达性剪枝、`allow_effects` 能力防火墙与冷态单主版本铁律；
 * **冷热物理隔离与一等状态机 Move 语义（Step 1B）**：`state module` / `hotfix module` 静态防火墙、冷块递归零堆穿透、只读非逃逸 `StateView<S>` + `reads [...]` 传递校验、一等 `state machine` 与三档控制流敏感 Move 检查器；
 * **双语诊断、跨文件 LSP 与测试网**：外置中英文报错配置表（[`locales/zh.messages`](./locales/zh.messages) / [`locales/en.messages`](./locales/en.messages)，100% 键对等，支持 `--lang zh|en`、`JIAN_LANG` 与 `--locale-file`）、跨文件离线 `jian lsp`、67 组中英双语 UI 黄金快照与 170+ 全绿测试；
-* 暂以安全 Rust 转译（`#![forbid(unsafe_code)]`）作为引导后端支持 `jian run`，将于 Step 2 正式切换为自研纯 Rust 寄存器虚拟机 `jian-vm`。
+* **纯 Rust 寄存器虚拟机 `jian-vm`（Tier-0）与 `.jbc` v0.1 字节码（Step 2A 已落地）**：零第三方依赖、`#![forbid(unsafe_code)]` 的确定性扁平 `repr(C)` 布局引擎、冷态 `Schema Hash`（防改冷态结构热更）、6 阶段 Fail-Closed Bytecode Verifier、固定不重迁三区内存与 `jian run` 默认毫秒级执行（仍保留 `--backend rust` 对拍、`compile --emit jbc`、`verify` 与 `disasm`）。
 
 ### 本地跑一下试试
 
 ```powershell
-# 跑全套测试（含双语词条一致性、67 组 UI 快照与真 rustc 端到端实跑）
+# 跑全套测试（含双语词条一致性、67 组 UI 快照、Bytecode Verifier 攻防与双后端 100 组随机差分对拍）
 cargo test
 
-# 运行单文件示例（Hello World 与 v0.2.0 量化全景示例）
+# 运行单文件示例（默认走纯 Rust Tier-0 虚拟机 jian-vm，无需外部 rustc）
 cargo run -- run examples/hello.jian
 cargo run -- run examples/quant_pipeline.jian
+
+# 编译独立跨平台 .jbc 字节码、强制校验、反汇编并脱离源码直接运行
+cargo run -- compile --emit jbc examples/quant_pipeline.jian -o quant.jbc
+cargo run -- verify quant.jbc
+cargo run -- disasm quant.jbc
+cargo run -- run quant.jbc
 
 # 运行多文件冷热隔离工程（core_state 冷块 + risk_hotfix 只读策略 + desk_app 入口）
 cargo run -- run examples/cold_hot_desk

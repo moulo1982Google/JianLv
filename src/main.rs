@@ -3,6 +3,8 @@
 use jian::diag::{diagnostics_to_json_with_catalog, Diagnostic};
 use jian::i18n::{Locale, MessageCatalog};
 use jian::pkg::{self, ResolveOptions};
+use jian::vm::{StdConsoleHost, VmConfig};
+use jian::VmRunError;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -96,6 +98,9 @@ fn main() {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut target_package: Option<String> = None;
+    let mut backend_raw: Option<String> = None;
+    let mut emit_raw: Option<String> = None;
+    let mut fuel_raw: Option<String> = None;
     let mut offline = false;
     let mut frozen = false;
     let mut duplicates = false;
@@ -110,6 +115,30 @@ fn main() {
                     process::exit(2);
                 }
                 format = args[i].clone();
+            }
+            "--backend" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --backend");
+                    process::exit(2);
+                }
+                backend_raw = Some(args[i].clone());
+            }
+            "--emit" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --emit");
+                    process::exit(2);
+                }
+                emit_raw = Some(args[i].clone());
+            }
+            "--fuel" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --fuel");
+                    process::exit(2);
+                }
+                fuel_raw = Some(args[i].clone());
             }
             "--lang" => {
                 i += 1;
@@ -183,6 +212,42 @@ fn main() {
         }
     } else {
         MessageCatalog::builtin(locale)
+    };
+
+    // 统一在加载多语言配置表后校验 Step 2A CLI 选项，确保中英文错误提示 100% 本地化（闭环 M-06 / T5-09）
+    let backend = match backend_raw.as_deref() {
+        None => "vm",
+        Some("vm") => "vm",
+        Some("rust") => "rust",
+        Some(other) => {
+            eprintln!("{}", catalog.render("ui.err_invalid_backend", &[("val", other)]));
+            process::exit(2);
+        }
+    };
+    let emit = match emit_raw.as_deref() {
+        None => {
+            if output.as_deref().is_some_and(|o| o.ends_with(".jbc")) {
+                "jbc"
+            } else {
+                "rust"
+            }
+        }
+        Some("rust") => "rust",
+        Some("jbc") => "jbc",
+        Some(other) => {
+            eprintln!("{}", catalog.render("ui.err_invalid_emit", &[("val", other)]));
+            process::exit(2);
+        }
+    };
+    let fuel_limit = match fuel_raw.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("{}", catalog.render("ui.err_invalid_fuel", &[("val", raw)]));
+                process::exit(2);
+            }
+        },
     };
 
     if cmd == "lsp" {
@@ -352,40 +417,110 @@ fn main() {
             }
         }
         "compile" => {
-            let compiled = if project_mode {
-                jian::compile_project_to_rust(path, &resolve_opts)
-            } else {
-                let src = match fs::read_to_string(&file) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("failed to read '{file}': {e}");
-                        process::exit(1);
-                    }
+            if emit == "jbc" {
+                let Some(out_path) = output else {
+                    eprintln!("{}", catalog.render("ui.err_jbc_output_required", &[]));
+                    process::exit(2);
                 };
-                jian::compile_to_rust(&file, &src)
-            };
-            match compiled {
-                Ok((rust_code, warnings)) => {
-                    if format == "json" {
-                        println!("{}", diagnostics_to_json_with_catalog(&warnings, &catalog));
-                    } else {
-                        for w in &warnings {
-                            eprintln!("{}", w.format_text(&catalog));
+                let compiled = if project_mode {
+                    jian::compile_project_to_jbc(path, &resolve_opts)
+                } else {
+                    let src = match fs::read_to_string(&file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
                         }
-                    }
-                    if let Some(out_path) = output {
-                        if let Err(e) = fs::write(&out_path, rust_code) {
+                    };
+                    jian::compile_to_jbc(&file, &src)
+                };
+                match compiled {
+                    Ok((jbc_bytes, warnings)) => {
+                        if format == "json" {
+                            println!("{}", diagnostics_to_json_with_catalog(&warnings, &catalog));
+                        } else {
+                            for w in &warnings {
+                                eprintln!("{}", w.format_text(&catalog));
+                            }
+                        }
+                        if let Err(e) = fs::write(&out_path, jbc_bytes) {
                             eprintln!("failed to write '{out_path}': {e}");
                             process::exit(1);
                         }
                         if format != "json" {
                             println!(
                                 "{}",
-                                catalog.render("ui.compiled", &[("file", &file), ("out", &out_path)])
+                                catalog.render(
+                                    "ui.jbc_compiled",
+                                    &[("file", &file), ("out", &out_path)]
+                                )
                             );
                         }
+                    }
+                    Err(diags) => {
+                        print_diagnostics(&diags, &format, &catalog);
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let compiled = if project_mode {
+                    jian::compile_project_to_rust(path, &resolve_opts)
+                } else {
+                    let src = match fs::read_to_string(&file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
+                        }
+                    };
+                    jian::compile_to_rust(&file, &src)
+                };
+                match compiled {
+                    Ok((rust_code, warnings)) => {
+                        if format == "json" {
+                            println!("{}", diagnostics_to_json_with_catalog(&warnings, &catalog));
+                        } else {
+                            for w in &warnings {
+                                eprintln!("{}", w.format_text(&catalog));
+                            }
+                        }
+                        if let Some(out_path) = output {
+                            if let Err(e) = fs::write(&out_path, rust_code) {
+                                eprintln!("failed to write '{out_path}': {e}");
+                                process::exit(1);
+                            }
+                            if format != "json" {
+                                println!(
+                                    "{}",
+                                    catalog
+                                        .render("ui.compiled", &[("file", &file), ("out", &out_path)])
+                                );
+                            }
+                        } else {
+                            print!("{rust_code}");
+                        }
+                    }
+                    Err(diags) => {
+                        print_diagnostics(&diags, &format, &catalog);
+                        process::exit(1);
+                    }
+                }
+            }
+        }
+        "verify" => {
+            let bytes = match fs::read(&file) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("failed to read '{file}': {e}");
+                    process::exit(1);
+                }
+            };
+            match jian::jbc_verify::verify_jbc_bytes(&file, &bytes) {
+                Ok(_) => {
+                    if format == "json" {
+                        println!("{}", diagnostics_to_json_with_catalog(&[], &catalog));
                     } else {
-                        print!("{rust_code}");
+                        println!("{}", catalog.render("ui.jbc_verify_ok", &[("file", &file)]));
                     }
                 }
                 Err(diags) => {
@@ -394,24 +529,109 @@ fn main() {
                 }
             }
         }
+        "disasm" => {
+            let bytes = match fs::read(&file) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("failed to read '{file}': {e}");
+                    process::exit(1);
+                }
+            };
+            match jian::jbc::decode_jbc(&file, &bytes) {
+                Ok(m) => {
+                    print!("{}", jian::jbc::disasm_module(&m));
+                }
+                Err(d) => {
+                    print_diagnostics(&[*d], &format, &catalog);
+                    process::exit(1);
+                }
+            }
+        }
         "run" => {
-            let compiled = if project_mode {
-                jian::compile_project_to_rust_bin(path, &resolve_opts)
-            } else {
-                let src = match fs::read_to_string(&file) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("failed to read '{file}': {e}");
-                        process::exit(1);
+            let is_jbc_input = !project_mode && file.ends_with(".jbc");
+            if is_jbc_input || backend == "vm" {
+                let vm_cfg = VmConfig {
+                    fuel_limit,
+                    ..VmConfig::default()
+                };
+                let mut host = StdConsoleHost;
+                let res = if is_jbc_input {
+                    let bytes = match fs::read(&file) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
+                        }
+                    };
+                    jian::run_jbc_bytes_on_vm(&file, &bytes, vm_cfg, &mut host, true)
+                } else if project_mode {
+                    match jian::compile_project_to_jbc(path, &resolve_opts) {
+                        Ok((bytes, warnings)) => {
+                            for w in &warnings {
+                                eprintln!("{}", w.format_text(&catalog));
+                            }
+                            jian::run_jbc_bytes_on_vm(&file, &bytes, vm_cfg, &mut host, true)
+                        }
+                        Err(diags) => Err(VmRunError::Diagnostics(diags)),
+                    }
+                } else {
+                    let src = match fs::read_to_string(&file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
+                        }
+                    };
+                    match jian::compile_to_jbc(&file, &src) {
+                        Ok((bytes, warnings)) => {
+                            for w in &warnings {
+                                eprintln!("{}", w.format_text(&catalog));
+                            }
+                            jian::run_jbc_bytes_on_vm(&file, &bytes, vm_cfg, &mut host, true)
+                        }
+                        Err(diags) => Err(VmRunError::Diagnostics(diags)),
                     }
                 };
-                jian::compile_to_rust_bin(&file, &src)
-            };
-            match compiled {
-                Ok((rust_code, warnings)) => run_compiled_rust(rust_code, &warnings, &catalog),
-                Err(diags) => {
-                    print_diagnostics(&diags, &format, &catalog);
-                    process::exit(1);
+                match res {
+                    Ok(code) => process::exit(code as i32),
+                    Err(VmRunError::Diagnostics(diags)) => {
+                        print_diagnostics(&diags, &format, &catalog);
+                        process::exit(1);
+                    }
+                    Err(VmRunError::Trap(trap_err)) => {
+                        if format == "json" {
+                            println!(
+                                "{}",
+                                diagnostics_to_json_with_catalog(
+                                    &[trap_err.to_diagnostic()],
+                                    &catalog
+                                )
+                            );
+                        } else {
+                            eprintln!("{}", trap_err.format_text(&catalog));
+                        }
+                        process::exit(101);
+                    }
+                }
+            } else {
+                let compiled = if project_mode {
+                    jian::compile_project_to_rust_bin(path, &resolve_opts)
+                } else {
+                    let src = match fs::read_to_string(&file) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("failed to read '{file}': {e}");
+                            process::exit(1);
+                        }
+                    };
+                    jian::compile_to_rust_bin(&file, &src)
+                };
+                match compiled {
+                    Ok((rust_code, warnings)) => run_compiled_rust(rust_code, &warnings, &catalog),
+                    Err(diags) => {
+                        print_diagnostics(&diags, &format, &catalog);
+                        process::exit(1);
+                    }
                 }
             }
         }

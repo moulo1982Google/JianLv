@@ -65,13 +65,17 @@ description: 简律 (Jian) v0.2.0 (Step 1B) 语言编写、多文件工程、冷
 # 1. 静态检查（支持单文件、工程目录或 Jian.toml）
 cargo run --quiet -- check --format json <file.jian|dir|Jian.toml> [--lang zh|en] [--offline] [--frozen]
 
-# 2. 编译为安全 Rust 源码（#![forbid(unsafe_code)]）
-cargo run --quiet -- compile <file.jian|dir|Jian.toml> -o <out.rs> [-p <pkg>]
+# 2. 编译为安全 Rust 源码或跨平台 .jbc 字节码
+cargo run --quiet -- compile [--emit rust|jbc] <file.jian|dir|Jian.toml> -o <out.rs|out.jbc> [-p <pkg>]
 
-# 3. 编译并直接运行
-cargo run --quiet -- run <file.jian|dir|Jian.toml> [-p <pkg>] [--offline] [--frozen]
+# 3. 直接运行（默认使用纯 Rust Tier-0 虚拟机 jian-vm，可选 --backend rust 与 --fuel N）
+cargo run --quiet -- run [--backend vm|rust] [--fuel N] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
 
-# 4. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
+# 4. 字节码独立强制校验与人类可读反汇编
+cargo run --quiet -- verify [--format json|text] [--lang zh|en] <file.jbc>
+cargo run --quiet -- disasm <file.jbc>
+
+# 5. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
 cargo run --quiet -- lock [dir|Jian.toml]
 cargo run --quiet -- tree [dir|Jian.toml] [--duplicates]
 cargo run --quiet -- audit [dir|Jian.toml]
