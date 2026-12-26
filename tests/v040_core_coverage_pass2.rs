@@ -1589,3 +1589,335 @@ pub fn main() -> I64 uses [] {
         .expect("codec_pass2 run");
     assert_eq!(ret, 6);
 }
+
+/// 6. `@derive` 字段校验、UFCS 歧义、`const_eval` 全 AST 依赖扫描与 `VmCore::jit_*` 边界防御。
+#[test]
+fn pass2_06_derive_ufcs_const_ast_and_bridge_guards() {
+    // 6.1 `@derive` 全量拒绝矩阵（MoveLinear/状态机、空枚举、含 Str、精化容器字段、非 Bytes T::BYTES_LEN）
+    assert_has_diag(
+        r#"
+@derive(Clone, Bytes, Json)
+state machine MiniSm {
+    initial state Idle { n: I64 }
+    terminal state Done {}
+    event Go {}
+    on Idle + Go -> Done {}
+}
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_UNSUPPORTED_TARGET",
+    );
+    assert_has_diag(
+        r#"
+@derive(Bytes, Json)
+enum Empty {}
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_UNSUPPORTED_TARGET",
+    );
+    assert_has_diag(
+        r#"
+@derive(Bytes)
+struct HasStr { pub s: Str, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_BYTES_UNSUPPORTED_FIELD",
+    );
+    assert_has_diag(
+        r#"
+@derive(Bytes, Json)
+struct NestedRef { pub items: Array<I64<1..=10>, 2>, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_BYTES_UNSUPPORTED_FIELD",
+    );
+    assert_has_diag(
+        r#"
+@derive(Json)
+struct NestedRefJ { pub items: Array<I64<1..=10>, 2>, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_UNSUPPORTED_TARGET",
+    );
+    assert_has_diag(
+        r#"
+struct Plain { pub a: I64, }
+pub fn main() -> I64 uses [] {
+    let _n: U64 = Plain::BYTES_LEN;
+    return 0;
+}
+"#,
+        "E_TRAIT_NOT_SATISFIED",
+    );
+
+    // 6.2 UFCS 歧义、未导入/不满足特征约束、泛型实参错误与合法 UFCS 调用
+    assert_has_diag(
+        r#"
+trait A { fn ping(self) -> I64 uses []; }
+trait B { fn ping(self) -> I64 uses []; }
+struct X { pub v: I64, }
+impl A for X { fn ping(self) -> I64 uses [] { return self.v + 1; } }
+impl B for X { fn ping(self) -> I64 uses [] { return self.v + 2; } }
+pub fn main() -> I64 uses [] {
+    let x: X = X { v: 10 };
+    return x.ping();
+}
+"#,
+        "E_METHOD_AMBIGUOUS",
+    );
+    assert_has_diag(
+        r#"
+trait Need { fn go(self) -> I64 uses []; }
+struct NoImpl { pub v: I64, }
+fn run_need<T: Need>(x: T) -> I64 uses [] { return x.go(); }
+pub fn main() -> I64 uses [] {
+    let n: NoImpl = NoImpl { v: 1 };
+    return run_need(n);
+}
+"#,
+        "E_TYPE_MISMATCH",
+    );
+    assert_has_diag(
+        r#"
+trait Need { fn go(self) -> I64 uses []; }
+struct OkImpl { pub v: I64, }
+impl Need for OkImpl { fn go(self) -> I64 uses [] { return self.v; } }
+fn run_need<T: Need>(x: T) -> I64 uses [] { return x.go(); }
+pub fn main() -> I64 uses [] {
+    let x: OkImpl = OkImpl { v: 1 };
+    return run_need::<OkImpl, OkImpl>(x);
+}
+"#,
+        "E_TYPE_MISMATCH",
+    );
+
+    // 合法 UFCS 与多形态 `const_eval` AST 扫描（涵盖 struct/enum/tuple/range/or 模式、Array/FixedStr/Refinement 常量容量、if/match/for）
+    let ufcs_const_src = r#"
+const LO: I64 = 1;
+const HI: I64 = 10;
+const ARR_N: U64 = 3_u64;
+const STR_N: U64 = 8_u64;
+
+@derive(Eq, Clone, Debug, Bytes, Json)
+enum Tag {
+    Zero,
+    One(I64),
+    Pair { a: I64, b: I64 },
+}
+
+const fn eval_rich(t: Tag, x: I64) -> I64 uses [] {
+    let arr: Array<I64, ARR_N> = [LO, x, HI];
+    let mut acc: I64 = 0;
+    for i in 0_u64..3_u64 {
+        acc = acc + arr[i];
+    }
+    let m: I64 = match t {
+        Tag::Zero => 0,
+        Tag::One(v) => v,
+        Tag::Pair { a, b } => a + b,
+    };
+    let r: I64 = match x {
+        LO..=HI => 5,
+        _ => -5,
+    };
+    let o: Option<I64> = Option::Some(m + r);
+    let u: I64 = match o {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    return acc + u;
+}
+
+const RES_C: I64 = eval_rich(Tag::Pair { a: 2, b: 3 }, 4);
+const STR_OPT_LEN: U64 = Tag::BYTES_LEN;
+
+trait A { fn ping(self) -> I64 uses []; }
+trait B { fn ping(self) -> I64 uses []; }
+struct X { pub v: I64, }
+impl A for X { fn ping(self) -> I64 uses [] { return self.v + 1; } }
+impl B for X { fn ping(self) -> I64 uses [] { return self.v + 2; } }
+
+pub fn main() -> I64 uses [] {
+    let x: X = X { v: 10 };
+    let a: I64 = A::ping(x);
+    let b: I64 = B::ping(x);
+    let _fs: FixedStr<STR_N> = FixedStr::empty();
+    let _bnd: I64<LO..=HI> = 5;
+    if STR_OPT_LEN > 0_u64 {
+        return a + b + RES_C;
+    }
+    return 0;
+}
+"#;
+    let mut host = CaptureHost::new();
+    let (ret, _) = run_source_on_vm("ufcs_const.jian", ufcs_const_src, VmConfig::default(), &mut host)
+        .expect("ufcs_const ok");
+    // a=11, b=12, RES_C = (1+4+10) + (2+3+5) = 25 => 48
+    assert_eq!(ret, 48);
+
+    // 6.3 `VmCore::jit_*` 直接错误边界防御（非法 opcode、非 STACK 指针、越界句柄、空 handler 栈）
+    let (_, verified) = compile_ok("pub fn main() -> I64 uses [] { return 1; }");
+    let mut vm = Vm::new(verified, VmConfig::default()).unwrap();
+    let core = vm.core_mut();
+    assert!(core.jit_fixed_from_int(0, 9999, 1, 25).is_err());
+    assert!(core.jit_narrow_or_method_op(0xFF, 0, 0, 0, 0, 0).is_err());
+    assert!(core.jit_narrow_or_method_op(jian::jbc::Opcode::Nop as u8, 0, 0, 0, 0, 0).is_err());
+    assert!(core.jit_i128_op(0xFF, 0, 0, &[0; 4], 0).is_err());
+    assert!(core.jit_i128_op(jian::jbc::Opcode::Nop as u8, 0, 0, &[0; 4], 0).is_err());
+    // I128 除零与负号溢出
+    assert_eq!(
+        core.jit_i128_op(
+            jian::jbc::Opcode::I128Bin as u8,
+            jian::jbc::ArithOp::Div as u8,
+            0,
+            &[10, 0, 0, 0],
+            0
+        ),
+        Err(VmTrap::DivByZero)
+    );
+    assert_eq!(
+        core.jit_i128_op(
+            jian::jbc::Opcode::I128Bin as u8,
+            jian::jbc::ArithOp::Rem as u8,
+            0,
+            &[10, 0, 0, 0],
+            0
+        ),
+        Err(VmTrap::DivByZero)
+    );
+    assert_eq!(
+        core.jit_i128_op(jian::jbc::Opcode::I128Neg as u8, 0, 0, &[0, 0x8000_0000_0000_0000, 0, 0], 0),
+        Err(VmTrap::IntOverflow)
+    );
+    assert_eq!(
+        core.jit_i128_op(
+            jian::jbc::Opcode::I128Method as u8,
+            jian::jbc::IntMethodOp::RemEuclid as u8,
+            0,
+            &[10, 0, 0, 0],
+            0
+        ),
+        Err(VmTrap::DivByZero)
+    );
+    assert!(core.jit_cmp_eq_op(0xFF, 0, 0, 0, 0).is_err());
+    assert!(core.jit_cmp_eq_op(jian::jbc::Opcode::Nop as u8, 0, 0, 0, 0).is_err());
+    assert!(core.jit_cmp_eq_op(jian::jbc::Opcode::StrEq as u8, 0, 0, 99999, 99999).is_err());
+    assert!(core.jit_derive_or_str_op(0xFF, 0, 0, [0; 4]).is_err());
+    assert!(core.jit_derive_or_str_op(jian::jbc::Opcode::Nop as u8, 0, 0, [0; 4]).is_err());
+    assert!(core.jit_derive_or_str_op(jian::jbc::Opcode::StrConcat as u8, 0, 0, [0, 9999, 0, 0]).is_err());
+    assert!(core.jit_derive_or_str_op(jian::jbc::Opcode::LayoutToBytes as u8, 0, 0, [0; 4]).is_err());
+    assert!(core.jit_derive_or_str_op(jian::jbc::Opcode::LayoutFromBytes as u8, 0, 0, [0; 4]).is_err());
+    assert!(core.jit_derive_or_str_op(jian::jbc::Opcode::LayoutFromJson as u8, 0, 0, [0; 4]).is_err());
+    assert!(core.jit_container_op(0xFF, 0, 0, &[0; 4]).is_err());
+    assert!(core.jit_container_op(jian::jbc::Opcode::Nop as u8, 0, 0, &[0; 4]).is_err());
+    assert!(core.jit_push_handler(9999, &[]).is_err());
+    assert!(core.jit_pop_handler().is_err());
+    let mark = core.save_handler_mark().expect("save mark");
+    core.restore_handler_mark(mark);
+}
+
+/// 7. Tier-0 VM 全窄整数位宽（I8/I16/I32/U8/U16/U32）、I128、Fixed 与容器越界/溢出陷阱全矩阵。
+#[test]
+fn pass2_07_tier0_narrow_i128_fixed_and_container_traps() {
+    let src = r#"
+pub fn all_narrow_ops() -> I64 uses [] {
+    let mut s: I64 = 0;
+    // I8
+    let a8: I8 = -10_i8;
+    let b8: I8 = 3_i8;
+    let r8: I8 = ((a8 + b8) - 1_i8) * 2_i8 / 2_i8 % 5_i8;
+    let m8: I8 = (-r8).saturating_abs().saturating_add(120_i8).saturating_sub(5_i8).saturating_mul(2_i8).min(90_i8).max(-90_i8).rem_euclid(7_i8);
+    if a8.checked_add(b8).is_some() && a8.checked_sub(b8).is_some() && a8.checked_mul(b8).is_some() && a8.checked_div(b8).is_some() && a8.abs().is_some() {
+        s = s + I64::from(m8) + 1;
+    }
+    if (-128_i8).abs().is_none() && (120_i8).checked_add(20_i8).is_none() && (10_i8).checked_div(0_i8).is_none() {
+        s = s + 1;
+    }
+
+    // I16
+    let a16: I16 = -300_i16;
+    let b16: I16 = 7_i16;
+    let r16: I16 = ((a16 + b16) - 1_i16) * 2_i16 / 2_i16 % 11_i16;
+    let m16: I16 = (-r16).saturating_abs().saturating_add(30000_i16).saturating_sub(5_i16).saturating_mul(2_i16).min(100_i16).max(-100_i16).rem_euclid(9_i16);
+    if a16.checked_add(b16).is_some() && a16.checked_sub(b16).is_some() && a16.checked_mul(b16).is_some() && a16.checked_div(b16).is_some() && a16.abs().is_some() {
+        s = s + I64::from(m16) + 1;
+    }
+
+    // I32
+    let a32: I32 = -50000_i32;
+    let b32: I32 = 13_i32;
+    let r32: I32 = ((a32 + b32) - 1_i32) * 2_i32 / 2_i32 % 17_i32;
+    let m32: I32 = (-r32).saturating_abs().saturating_add(100_i32).saturating_sub(5_i32).saturating_mul(2_i32).min(100_i32).max(-100_i32).rem_euclid(11_i32);
+    if a32.checked_add(b32).is_some() && a32.checked_sub(b32).is_some() && a32.checked_mul(b32).is_some() && a32.checked_div(b32).is_some() && a32.abs().is_some() {
+        s = s + I64::from(m32) + 1;
+    }
+
+    // U8 / U16 / U32
+    let u8v: U8 = ((20_u8 + 5_u8) - 2_u8) * 2_u8 / 3_u8 % 7_u8;
+    let u8m: U8 = u8v.saturating_add(250_u8).saturating_sub(10_u8).saturating_mul(2_u8).min(50_u8).max(5_u8).rem_euclid(6_u8);
+    if u8v.checked_add(1_u8).is_some() && (250_u8).checked_add(20_u8).is_none() && (1_u8).checked_sub(5_u8).is_none() && (10_u8).checked_div(0_u8).is_none() {
+        s = s + I64::from(u8m) + 1;
+    }
+
+    let u16v: U16 = ((400_u16 + 50_u16) - 2_u16) * 2_u16 / 3_u16 % 19_u16;
+    let u16m: U16 = u16v.saturating_add(65000_u16).saturating_sub(10_u16).saturating_mul(2_u16).min(50_u16).max(5_u16).rem_euclid(6_u16);
+    if u16v.checked_add(1_u16).is_some() && u16v.checked_sub(1_u16).is_some() && u16v.checked_mul(2_u16).is_some() && u16v.checked_div(2_u16).is_some() {
+        s = s + I64::from(u16m) + 1;
+    }
+
+    let u32v: U32 = ((40000_u32 + 50_u32) - 2_u32) * 2_u32 / 3_u32 % 23_u32;
+    let u32m: U32 = u32v.saturating_add(100_u32).saturating_sub(10_u32).saturating_mul(2_u32).min(50_u32).max(5_u32).rem_euclid(6_u32);
+    if u32v.checked_add(1_u32).is_some() && u32v.checked_sub(1_u32).is_some() && u32v.checked_mul(2_u32).is_some() && u32v.checked_div(2_u32).is_some() {
+        s = s + I64::from(u32m) + 1;
+    }
+
+    // I128 全方法 + 比较 + checked
+    let x128: I128 = -1000_i128;
+    let y128: I128 = 7_i128;
+    let z128: I128 = ((x128 + y128) - y128) * 2_i128 / 2_i128 % 13_i128;
+    let w128: I128 = (-z128).saturating_abs().saturating_add(y128).saturating_sub(1_i128).saturating_mul(2_i128).min(500_i128).max(-500_i128).rem_euclid(7_i128);
+    if x128 < y128 && x128 <= y128 && y128 > x128 && y128 >= x128 && x128 != y128 && x128 == x128 {
+        s = s + 1;
+    }
+    if x128.checked_add(y128).is_some() && x128.checked_sub(y128).is_some() && x128.checked_mul(y128).is_some() && x128.checked_div(y128).is_some() && x128.abs().is_some() {
+        s = s + I64::try_from(w128).unwrap_or(0) + 1;
+    }
+
+    // Fixed 方法
+    let px: Price = -10.5_px;
+    if px.checked_add(1.0_px).is_some() && px.checked_sub(1.0_px).is_some() && px.abs().is_some() {
+        let _sat: Price = px.saturating_abs().saturating_add(1.0_px).saturating_sub(0.5_px);
+        s = s + 1;
+    }
+    return s;
+}
+
+pub fn trap_i8_ovf() -> I8 uses [] { let x: I8 = 127_i8; return x + 1_i8; }
+pub fn trap_i8_div0(d: I8) -> I8 uses [] { let x: I8 = 10_i8; return x / d; }
+pub fn trap_i8_rem0(d: I8) -> I8 uses [] { let x: I8 = 10_i8; return x % d; }
+pub fn trap_i8_neg() -> I8 uses [] { let x: I8 = -128_i8; return -x; }
+pub fn trap_u16_sub() -> U16 uses [] { let x: U16 = 0_u16; return x - 1_u16; }
+pub fn trap_u32_div0(d: U32) -> U32 uses [] { let x: U32 = 5_u32; return x / d; }
+pub fn trap_i128_div0(d: I128) -> I128 uses [] { let x: I128 = 5_i128; return x / d; }
+pub fn trap_arr_oob(i: U64) -> I64 uses [] { let a: Array<I64, 2> = [1, 2]; return a[i]; }
+pub fn main() -> I64 uses [] { return all_narrow_ops(); }
+"#;
+    let (_, verified) = compile_ok(src);
+    let mut vm = Vm::new(verified, VmConfig::default()).unwrap();
+    let mut cap = CaptureHost::new();
+    let ok = vm.call_by_name("all_narrow_ops", &[], &mut cap).expect("narrow ops ok");
+    assert!(matches!(ok, HostVal::I64(v) if v >= 10));
+
+    assert_eq!(vm.call_by_name("trap_i8_ovf", &[], &mut cap).unwrap_err().trap, VmTrap::IntOverflow);
+    assert_eq!(vm.call_by_name("trap_i8_div0", &[VmArg::Val(HostVal::I8(0))], &mut cap).unwrap_err().trap, VmTrap::DivByZero);
+    assert_eq!(vm.call_by_name("trap_i8_rem0", &[VmArg::Val(HostVal::I8(0))], &mut cap).unwrap_err().trap, VmTrap::DivByZero);
+    assert_eq!(vm.call_by_name("trap_i8_neg", &[], &mut cap).unwrap_err().trap, VmTrap::IntOverflow);
+    assert_eq!(vm.call_by_name("trap_u16_sub", &[], &mut cap).unwrap_err().trap, VmTrap::IntOverflow);
+    assert_eq!(vm.call_by_name("trap_u32_div0", &[VmArg::Val(HostVal::U32(0))], &mut cap).unwrap_err().trap, VmTrap::DivByZero);
+    assert_eq!(vm.call_by_name("trap_i128_div0", &[VmArg::Val(HostVal::I128(0))], &mut cap).unwrap_err().trap, VmTrap::DivByZero);
+    let oob = vm
+        .call_by_name("trap_arr_oob", &[VmArg::Val(HostVal::U64(9))], &mut cap)
+        .unwrap_err();
+    assert_eq!(oob.trap, VmTrap::IndexOutOfBounds);
+    assert_eq!(oob.index_oob, Some((9, 2)));
+}
