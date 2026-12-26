@@ -1,13 +1,20 @@
-//! 简律 (Jian) Step 1B 静态类型系统、精确位宽整数、定点单位、冷热块、一等状态机与三档所有权分类。
+//! 简律 (Jian) 静态类型系统、精确位宽整数、定点单位、冷热块、一等状态机、Trait/单态化与双层迭代器类型定义。
 
-use crate::ast::Visibility;
-use std::collections::{HashMap, HashSet};
+use crate::ast::{FnDecl, ModuleKind, ReceiverKind, Visibility};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 pub use jian_vm::abi::{
     sum_tag_bytes, IntWidth, MAX_CONTAINER_CAP, MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD,
     MAX_FIXED_SCALE, MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
 };
+
+/// 惰性迭代器组合子链最大嵌套深度上限。
+pub const MAX_ITER_CHAIN_DEPTH: usize = 16;
+/// 编译期泛型单态化递归深度上限。
+pub const MAX_MONO_DEPTH: usize = 16;
+/// 编译期泛型单态化最大总实例数上限。
+pub const MAX_MONO_INSTANCES: usize = 1024;
 
 /// 简律三档所有权分类（独立于 Rust 后端 `is_rust_copy()`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -100,6 +107,201 @@ pub struct StateMachineDef {
     pub events: Vec<SmEventEntry>,
 }
 
+/// 惰性迭代器管道种类：严格区分「拥有型一等值迭代器」与「借用型不可命名管道视图」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IterPipeKind {
+    /// `(start..end).iter()` / `(start..=end).iter()`：纯标量结构 `{ cur, end, done }`
+    Range {
+        width: IntWidth,
+        inclusive: bool,
+    },
+    /// `arr.iter()`：借用型管道视图（非逃逸，禁入 LayoutTable 与泛型参数）
+    ArrayRef {
+        elem: Box<Ty>,
+        cap: usize,
+    },
+    /// `sl.iter()`：借用型管道视图（非逃逸）
+    SliceRef {
+        elem: Box<Ty>,
+    },
+    /// `rb.iter()`：借用型管道视图（非逃逸，按 FIFO 序）
+    RingBufRef {
+        elem: Box<Ty>,
+        cap: usize,
+    },
+    Take {
+        inner: Box<IterPipeKind>,
+    },
+    Skip {
+        inner: Box<IterPipeKind>,
+    },
+    StepBy {
+        inner: Box<IterPipeKind>,
+    },
+    Filter {
+        inner: Box<IterPipeKind>,
+        pred_fn: String,
+    },
+    Map {
+        inner: Box<IterPipeKind>,
+        map_fn: String,
+        out_ty: Box<Ty>,
+    },
+    Chain {
+        first: Box<IterPipeKind>,
+        second: Box<IterPipeKind>,
+        elem: Box<Ty>,
+    },
+    /// 用户自定义 `impl Iterator for Struct/Enum` 嵌套进入组合子链
+    UserOwned {
+        ty: Box<Ty>,
+        item: Box<Ty>,
+    },
+}
+
+impl IterPipeKind {
+    /// 是否包含任何借用容器源（`ArrayRef` / `SliceRef` / `RingBufRef`）。
+    pub fn is_borrowed(&self) -> bool {
+        match self {
+            Self::ArrayRef { .. } | Self::SliceRef { .. } | Self::RingBufRef { .. } => true,
+            Self::Range { .. } | Self::UserOwned { .. } => false,
+            Self::Take { inner }
+            | Self::Skip { inner }
+            | Self::StepBy { inner }
+            | Self::Filter { inner, .. }
+            | Self::Map { inner, .. } => inner.is_borrowed(),
+            Self::Chain { first, second, .. } => first.is_borrowed() || second.is_borrowed(),
+        }
+    }
+
+    /// 组合子链嵌套深度（基础源为 0，每套一层组合子 +1）。
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Range { .. }
+            | Self::ArrayRef { .. }
+            | Self::SliceRef { .. }
+            | Self::RingBufRef { .. }
+            | Self::UserOwned { .. } => 0,
+            Self::Take { inner }
+            | Self::Skip { inner }
+            | Self::StepBy { inner }
+            | Self::Filter { inner, .. }
+            | Self::Map { inner, .. } => 1 + inner.depth(),
+            Self::Chain { first, second, .. } => 1 + first.depth().max(second.depth()),
+        }
+    }
+
+    /// 产出元素 `Item` 的静态类型。
+    pub fn item_ty(&self) -> Ty {
+        match self {
+            Self::Range { width, .. } => Ty::Int {
+                width: *width,
+                range: None,
+            },
+            Self::ArrayRef { elem, .. }
+            | Self::SliceRef { elem }
+            | Self::RingBufRef { elem, .. }
+            | Self::Chain { elem, .. } => (**elem).clone(),
+            Self::Take { inner }
+            | Self::Skip { inner }
+            | Self::StepBy { inner }
+            | Self::Filter { inner, .. } => inner.item_ty(),
+            Self::Map { out_ty, .. } => (**out_ty).clone(),
+            Self::UserOwned { item, .. } => (**item).clone(),
+        }
+    }
+
+    /// 确定性规范键（用于 LayoutTable 缓存、合成 `__iter_next_*` 命名与单态化去重）。
+    pub fn canon_key(&self) -> String {
+        match self {
+            Self::Range { width, inclusive } => {
+                let tag = if *inclusive { "incl" } else { "excl" };
+                format!("__iter_range_{}_{tag}", width.jian_name())
+            }
+            Self::ArrayRef { elem, cap } => {
+                format!("__iter_arrref_{}_{cap}", elem.target_type_key())
+            }
+            Self::SliceRef { elem } => format!("__iter_sliceref_{}", elem.target_type_key()),
+            Self::RingBufRef { elem, cap } => {
+                format!("__iter_rbref_{}_{cap}", elem.target_type_key())
+            }
+            Self::Take { inner } => format!("__iter_take_({})", inner.canon_key()),
+            Self::Skip { inner } => format!("__iter_skip_({})", inner.canon_key()),
+            Self::StepBy { inner } => format!("__iter_step_({})", inner.canon_key()),
+            Self::Filter { inner, pred_fn } => {
+                format!("__iter_filter_({},{pred_fn})", inner.canon_key())
+            }
+            Self::Map { inner, map_fn, .. } => {
+                format!("__iter_map_({},{map_fn})", inner.canon_key())
+            }
+            Self::Chain { first, second, .. } => {
+                format!("__iter_chain_({},{})", first.canon_key(), second.canon_key())
+            }
+            Self::UserOwned { ty, .. } => format!("__iter_user_({})", ty.target_type_key()),
+        }
+    }
+
+    /// 仅对拥有型一等值迭代器返回合成结构体字段列表（`UserOwned` 返回 `None`，直接复用原类型布局）。
+    pub fn owned_struct_fields(&self) -> Option<Vec<(String, Ty)>> {
+        if self.is_borrowed() {
+            return None;
+        }
+        match self {
+            Self::Range { width, .. } => Some(vec![
+                (
+                    "cur".to_string(),
+                    Ty::Int {
+                        width: *width,
+                        range: None,
+                    },
+                ),
+                (
+                    "end".to_string(),
+                    Ty::Int {
+                        width: *width,
+                        range: None,
+                    },
+                ),
+                ("done".to_string(), Ty::Bool),
+            ]),
+            Self::Take { inner } => Some(vec![
+                ("inner".to_string(), inner.as_owned_field_ty()),
+                ("rem".to_string(), Ty::u64()),
+            ]),
+            Self::Skip { inner } => Some(vec![
+                ("inner".to_string(), inner.as_owned_field_ty()),
+                ("to_skip".to_string(), Ty::u64()),
+                ("skipped".to_string(), Ty::Bool),
+            ]),
+            Self::StepBy { inner } => Some(vec![
+                ("inner".to_string(), inner.as_owned_field_ty()),
+                ("step".to_string(), Ty::u64()),
+                ("started".to_string(), Ty::Bool),
+            ]),
+            Self::Filter { inner, .. } | Self::Map { inner, .. } => {
+                Some(vec![("inner".to_string(), inner.as_owned_field_ty())])
+            }
+            Self::Chain { first, second, .. } => Some(vec![
+                ("first".to_string(), first.as_owned_field_ty()),
+                ("second".to_string(), second.as_owned_field_ty()),
+                ("on_second".to_string(), Ty::Bool),
+            ]),
+            Self::UserOwned { .. }
+            | Self::ArrayRef { .. }
+            | Self::SliceRef { .. }
+            | Self::RingBufRef { .. } => None,
+        }
+    }
+
+    /// 作为父拥有型组合子字段时的真实 `Ty`（`UserOwned` 展开为原用户类型，其余为 `Ty::Iter`）。
+    pub fn as_owned_field_ty(&self) -> Ty {
+        match self {
+            Self::UserOwned { ty, .. } => (**ty).clone(),
+            other => Ty::Iter(Box::new(other.clone())),
+        }
+    }
+}
+
 /// 已解析语义类型（多模块/多包模式下 `String` 键为规范全局唯一键，单文件模式下保持裸名兼容）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -132,6 +334,20 @@ pub enum Ty {
     Slice(Box<Ty>),
     FixedStr(usize),
     RingBuf(Box<Ty>, usize),
+    /// 受限泛型函数声明处检查用的类型参数占位（单态化展开后 100% 消除）。
+    TypeParam {
+        name: String,
+        bound_trait: String,
+        assoc_eq: Option<(String, Box<Ty>)>,
+    },
+    /// 泛型参数关联类型投影 `T::Assoc`（单态化展开后替换为具体绑定类型）。
+    AssocProj {
+        param: String,
+        trait_key: String,
+        assoc: String,
+    },
+    /// 双层惰性迭代器（拥有型值迭代器或借用型不可命名管道视图）。
+    Iter(Box<IterPipeKind>),
     Never,
 }
 
@@ -180,6 +396,35 @@ impl Ty {
             name: "Notional".to_string(),
             scale: 8,
             range: None,
+        }
+    }
+
+    /// 生成去精化后的确定性规范类型键（供全局 `impl` Coherence 索引与单态化命名）。
+    pub fn target_type_key(&self) -> String {
+        match self.strip_refinement() {
+            Self::Unit => "Unit".to_string(),
+            Self::Bool => "Bool".to_string(),
+            Self::Str => "Str".to_string(),
+            Self::Int { width, .. } => width.jian_name().to_string(),
+            Self::Fixed { name, .. } => format!("Fixed:{name}"),
+            Self::Bps { .. } => "Bps".to_string(),
+            Self::Struct(k) => format!("Struct:{k}"),
+            Self::Enum(k) => format!("Enum:{k}"),
+            Self::StateBlock(k) => format!("State:{k}"),
+            Self::StateView(k) => format!("StateView:{k}"),
+            Self::StateMachine(k) => format!("SM:{k}"),
+            Self::StateMachineEvent(k) => format!("SMEvent:{k}"),
+            Self::StateMachineError(k) => format!("SMErr:{k}"),
+            Self::Option(i) => format!("Option<{}>", i.target_type_key()),
+            Self::Result(o, e) => format!("Result<{},{}>", o.target_type_key(), e.target_type_key()),
+            Self::Array(e, n) => format!("Array<{};{n}>", e.target_type_key()),
+            Self::Slice(e) => format!("Slice<{}>", e.target_type_key()),
+            Self::FixedStr(n) => format!("FixedStr<{n}>"),
+            Self::RingBuf(e, n) => format!("RingBuf<{};{n}>", e.target_type_key()),
+            Self::TypeParam { name, .. } => format!("TP:{name}"),
+            Self::AssocProj { param, assoc, .. } => format!("AP:{param}::{assoc}"),
+            Self::Iter(p) => p.canon_key(),
+            Self::Never => "Never".to_string(),
         }
     }
 
@@ -348,6 +593,7 @@ impl Ty {
     ) -> bool {
         match self {
             Self::Slice(_) => true,
+            Self::Iter(p) if p.is_borrowed() => true,
             Self::Option(inner) | Self::Array(inner, _) | Self::RingBuf(inner, _) => {
                 inner.contains_slice_inner(tables, visiting, memo)
             }
@@ -583,6 +829,17 @@ impl Ty {
     ) -> bool {
         match self {
             Self::StateBlock(_) | Self::StateMachine(_) => true,
+            Self::Iter(p) => {
+                if let Some(fields) = p.owned_struct_fields() {
+                    fields
+                        .iter()
+                        .any(|(_, t)| t.contains_state_or_sm_inner(tables, visiting, memo))
+                } else if let IterPipeKind::UserOwned { ty, .. } = p.as_ref() {
+                    ty.contains_state_or_sm_inner(tables, visiting, memo)
+                } else {
+                    false
+                }
+            }
             Self::Option(inner)
             | Self::Array(inner, _)
             | Self::Slice(inner)
@@ -666,6 +923,19 @@ impl Ty {
     ) -> bool {
         match self {
             Self::Str | Self::Slice(_) | Self::StateView(_) | Self::StateMachineError(_) => true,
+            Self::Iter(p) => {
+                if p.is_borrowed() {
+                    true
+                } else if let Some(fields) = p.owned_struct_fields() {
+                    fields
+                        .iter()
+                        .any(|(_, t)| t.contains_non_cold_inner(tables, visiting, memo))
+                } else if let IterPipeKind::UserOwned { ty, .. } = p.as_ref() {
+                    ty.contains_non_cold_inner(tables, visiting, memo)
+                } else {
+                    false
+                }
+            }
             Self::Option(inner) | Self::Array(inner, _) | Self::RingBuf(inner, _) => {
                 inner.contains_non_cold_inner(tables, visiting, memo)
             }
@@ -794,6 +1064,23 @@ impl Ty {
             | Self::StateMachineError(_)
             | Self::Never => OwnershipKind::ValueCopy,
             Self::StateMachine(_) => OwnershipKind::MoveLinear,
+            Self::TypeParam { .. } | Self::AssocProj { .. } => OwnershipKind::MoveCloneable,
+            Self::Iter(p) => {
+                if p.is_borrowed() {
+                    OwnershipKind::ValueCopy
+                } else if let Some(fields) = p.owned_struct_fields() {
+                    fields
+                        .iter()
+                        .fold(OwnershipKind::MoveCloneable, |acc, (_, t)| {
+                            acc.combine(t.ownership_kind_inner(tables, visiting, memo))
+                        })
+                } else if let IterPipeKind::UserOwned { ty, .. } = p.as_ref() {
+                    OwnershipKind::MoveCloneable
+                        .combine(ty.ownership_kind_inner(tables, visiting, memo))
+                } else {
+                    OwnershipKind::MoveCloneable
+                }
+            }
             Self::RingBuf(elem, _) => {
                 let ek = elem.ownership_kind_inner(tables, visiting, memo);
                 OwnershipKind::MoveCloneable.combine(ek)
@@ -1000,6 +1287,18 @@ impl Ty {
     ) -> (usize, usize) {
         match self {
             Self::Unit | Self::Never => (0, 1),
+            Self::TypeParam { .. } | Self::AssocProj { .. } => (8, 8),
+            Self::Iter(p) => {
+                if p.is_borrowed() {
+                    (16, 8)
+                } else if let Some(fields) = p.owned_struct_fields() {
+                    Self::layout_fields(&fields, tables, visiting, memo)
+                } else if let IterPipeKind::UserOwned { ty, .. } = p.as_ref() {
+                    ty.static_layout_inner(tables, visiting, memo)
+                } else {
+                    (0, 1)
+                }
+            }
             Self::Bool => (1, 1),
             Self::Str => (24, 8),
             Self::Int { width, .. } => {
@@ -1199,6 +1498,16 @@ impl Ty {
             Self::RingBuf(elem, cap) => {
                 format!("RingBuf<{}, {cap}>", elem.display_with(display_map))
             }
+            Self::TypeParam { name, .. } => name.clone(),
+            Self::AssocProj { param, assoc, .. } => format!("{param}::{assoc}"),
+            Self::Iter(p) => {
+                let item_disp = p.item_ty().display_with(display_map);
+                if p.is_borrowed() {
+                    format!("BorrowedIter<Item = {item_disp}>")
+                } else {
+                    format!("Iter<Item = {item_disp}>")
+                }
+            }
             Self::Never => "Never".to_string(),
         }
     }
@@ -1229,6 +1538,152 @@ pub enum ResolvedPathTarget {
     StateMachineErrorCtor(String, String),
     FnCall(String),
     BuiltinAssoc(String, String),
+    /// 顶层常量引用（规范常量键）
+    ConstRef(String),
+    /// 类型关联常量 `T::BYTES_LEN`
+    TypeBytesLen(Ty),
+    /// 单态化后的具体函数调用键
+    MonoFnCall(String),
+}
+
+/// 特征方法静态定义。
+#[derive(Clone, Debug)]
+pub struct TraitMethodDef {
+    pub name: String,
+    pub receiver: ReceiverKind,
+    pub params: Vec<Ty>,
+    pub ret_ty: Ty,
+    pub reads: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+/// 特征静态定义（含内置 6 大特征与用户 `trait`）。
+#[derive(Clone, Debug)]
+pub struct TraitDef {
+    pub canonical_key: String,
+    pub name: String,
+    pub pkg_id: usize,
+    pub vis: Visibility,
+    pub is_builtin: bool,
+    pub derive_only: bool,
+    pub assoc_types: Vec<String>,
+    pub methods: BTreeMap<String, TraitMethodDef>,
+}
+
+/// 单个 `impl` 方法的静态语义元数据。
+#[derive(Clone, Debug)]
+pub struct ImplMethodInfo {
+    pub fn_key: String,
+    pub name: String,
+    pub receiver: ReceiverKind,
+    pub params: Vec<Ty>,
+    pub ret_ty: Ty,
+    pub reads: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+/// 单个 `impl Trait for Target` 块的全局注册元数据。
+#[derive(Clone, Debug)]
+pub struct ImplDef {
+    pub trait_key: String,
+    pub target_ty: Ty,
+    pub target_key: String,
+    pub pkg_id: usize,
+    pub mod_id: usize,
+    pub module_kind: ModuleKind,
+    pub is_derived: bool,
+    pub assoc_types: BTreeMap<String, Ty>,
+    pub methods: BTreeMap<String, ImplMethodInfo>,
+    /// 指向对应模块 `Program.items` 中 `Item::Impl` 的 `(mod_id, item_idx)`（派生/内置为 `None`）。
+    pub ast_loc: Option<(usize, usize)>,
+}
+
+/// 受限泛型函数的类型参数元数据。
+#[derive(Clone, Debug)]
+pub struct GenericFnParamDef {
+    pub name: String,
+    pub bound_trait: String,
+    pub assoc_eq: Option<(String, Ty)>,
+}
+
+/// 受限泛型函数模板元数据。
+#[derive(Clone, Debug)]
+pub struct GenericFnDef {
+    pub canonical_key: String,
+    pub mod_id: usize,
+    pub item_idx: usize,
+    pub file: String,
+    pub key_prefix: String,
+    pub module_kind: ModuleKind,
+    pub type_params: Vec<GenericFnParamDef>,
+    pub param_tys: Vec<Ty>,
+    pub ret_ty: Ty,
+    pub reads: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+/// 工作表单态化后生成的独立具体函数（深拷贝 AST 并重编号全部 `Expr.id` / `Match.id`，与普通 `FnDecl` 100% 同构）。
+#[derive(Clone, Debug)]
+pub struct MonoFnDecl {
+    pub mono_key: String,
+    pub template_key: String,
+    pub mod_id: usize,
+    pub key_prefix: String,
+    pub file: String,
+    pub module_kind: ModuleKind,
+    pub decl: FnDecl,
+    pub param_tys: Vec<Ty>,
+    pub ret_ty: Ty,
+    pub reads: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+/// 惰性迭代器操作类别（入口、组合子、终端消费者）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IterMethodOp {
+    EnterRange,
+    EnterArray,
+    EnterSlice,
+    EnterRingBuf,
+    Take,
+    Skip,
+    StepBy,
+    Filter(String),
+    Map(String),
+    Chain,
+    Next,
+    Count,
+    Sum,
+    Any(String),
+    All(String),
+    Find(String),
+    Fold(String),
+}
+
+/// 方法调用或限定特征方法调用的精确决议目标（供 `mir.rs` 零歧义降级）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedMethodTarget {
+    ImplMethod {
+        trait_key: String,
+        fn_key: String,
+        receiver: ReceiverKind,
+        target_ty: Ty,
+    },
+    GenericTraitMethod {
+        param_name: String,
+        trait_key: String,
+        method_name: String,
+        receiver: ReceiverKind,
+    },
+    BuiltinDeriveOp {
+        trait_key: String,
+        method_name: String,
+        target_ty: Ty,
+    },
+    IterOp {
+        op: IterMethodOp,
+        pipe: IterPipeKind,
+    },
 }
 
 /// 静态检查收集的完整语义表，供 `codegen` 零歧义消费。
@@ -1280,6 +1735,19 @@ pub struct TypeInfo {
     pub fn_rust_names: HashMap<String, String>,
     pub effect_rust_names: HashMap<String, String>,
     pub effect_param_names: HashMap<String, String>,
+    /// Step 3B：特征表、全局 Coherence `impl` 表与方法定位表。
+    pub traits: HashMap<String, TraitDef>,
+    pub impls: HashMap<(String, String), ImplDef>,
+    pub impl_method_locs: HashMap<String, (usize, usize, usize)>,
+    /// Step 3B：泛型函数模板与工作表单态化产出的具体函数列表。
+    pub generic_fns: HashMap<String, GenericFnDef>,
+    pub mono_fn_decls: Vec<MonoFnDecl>,
+    /// Step 3B：方法调用 / 限定特征调用 / 迭代器操作精确目标映射（按 `expr.id` 索引）。
+    pub resolved_methods: HashMap<usize, ResolvedMethodTarget>,
+    /// Step 3B：类型白名单派生记录（`type_canonical_key -> {"Eq", "Clone", ...}`）。
+    pub derived_traits: HashMap<String, BTreeSet<String>>,
+    /// Step 3B：需要合成 `__iter_next_*` 函数的拥有型一等值迭代器注册表（按规范键有序）。
+    pub owned_iter_types: BTreeMap<String, IterPipeKind>,
 }
 
 impl TypeInfo {

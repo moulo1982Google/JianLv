@@ -1130,7 +1130,9 @@ impl std::ops::Neg for {rname} {{
             Ty::Slice(elem) => format!("&[{}]", self.rust_type(elem)),
             Ty::FixedStr(cap) => format!("JianFixedStr<{cap}>"),
             Ty::RingBuf(elem, cap) => format!("JianRingBuf<{}, {cap}>", self.rust_type(elem)),
-            Ty::Never => "()".to_string(),
+            Ty::Never | Ty::TypeParam { .. } | Ty::AssocProj { .. } | Ty::Iter(_) => {
+                "()".to_string()
+            }
         }
     }
 

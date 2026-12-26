@@ -204,6 +204,12 @@ impl Checker {
                     if self.info.fn_sigs.contains_key(name) {
                         return Some((name.clone(), SymKind::Fn));
                     }
+                    if self.info.traits.contains_key(name) {
+                        return Some((name.clone(), SymKind::Trait));
+                    }
+                    if self.info.generic_fns.contains_key(name) {
+                        return Some((name.clone(), SymKind::Fn));
+                    }
                 }
                 // 2. 查当前模块显式导入符号
                 if let Some(sym) = self.scope.imported_syms.get(name) {
@@ -507,6 +513,18 @@ impl Checker {
             return;
         }
         if !consume {
+            return;
+        }
+        if entry.is_borrowed_self {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_MOVE_OUT_OF_BORROWED_SELF",
+                    "E_MOVE_OUT_OF_BORROWED_SELF.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("detail", format!("cannot move `{name}` out of read-only `self`")),
+            );
             return;
         }
         if ctx.in_contract {

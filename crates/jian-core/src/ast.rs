@@ -336,6 +336,7 @@ pub struct ImplDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
+    pub mutable: bool,
     pub name: String,
     pub ty: TypeRef,
     pub span: Span,

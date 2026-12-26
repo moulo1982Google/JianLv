@@ -9,9 +9,9 @@
 //! - 局部窥孔优化将 `Cmp* + BrIf*` 融合为 `JmpIf*`，所有产物 100% 通过 `jbc_verify`。
 
 use crate::ast::{
-    BinaryOp, Block, ConstCap, ElseBranch, Expr, ExprKind, FnDecl, IfNode, Item, MatchArm,
-    ModuleKind, Pattern, PatternKind, Program, ScalarBound, ScalarBoundKind, StateMachineDecl,
-    Stmt, TransitionRule, UnaryOp,
+    BinaryOp, Block, ConstCap, ElseBranch, Expr, ExprKind, FnDecl, IfNode, ImplMethodDef, Item,
+    MatchArm, ModuleKind, Pattern, PatternKind, Program, ReceiverKind, ScalarBound,
+    ScalarBoundKind, StateMachineDecl, Stmt, TransitionRule, UnaryOp,
 };
 use crate::jbc::{
     dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, enc_br, enc_call,
@@ -20,13 +20,14 @@ use crate::jbc::{
     JbcModule, Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{align_up_u32, LayoutBuilder, LayoutId, LayoutKind};
+use crate::mir_iter::owned_iter_next_fn_key;
 use crate::pkg::ResolvedGraph;
 use crate::project_check::ParsedModule;
 use crate::types::{
-    fold_signed_u128, parse_fixed_scaled_i64, EnumVariantDefKind, FoldedConst, IntWidth,
-    ResolvedPathTarget, Ty, TypeInfo,
+    fold_signed_u128, parse_fixed_scaled_i64, EnumVariantDefKind, FoldedConst, ImplMethodInfo,
+    IntWidth, IterPipeKind, MonoFnDecl, ResolvedMethodTarget, ResolvedPathTarget, Ty, TypeInfo,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ==================== 公开入口 API ====================
 
@@ -40,6 +41,7 @@ pub fn lower_program_to_jbc(
     let (cold_schemas, cold_hash, export_hash) = mb.lb.build_single_file_metadata(prog)?;
 
     let tasks = vec![ModuleTask {
+        mod_id: 0,
         file: file.to_string(),
         key_prefix: String::new(),
         module_kind: prog.module_kind,
@@ -91,6 +93,7 @@ pub fn lower_project_to_jbc(
     let tasks: Vec<ModuleTask<'_>> = sorted_mods
         .iter()
         .map(|pm| ModuleTask {
+            mod_id: pm.mod_id,
             file: pm.display_path.clone(),
             key_prefix: pm.key_prefix.clone(),
             module_kind: pm.effective_kind,
@@ -118,6 +121,7 @@ pub fn lower_project_to_jbc(
 }
 
 struct ModuleTask<'a> {
+    mod_id: usize,
     file: String,
     key_prefix: String,
     module_kind: ModuleKind,
@@ -162,7 +166,7 @@ fn find_valid_main_key(
 // ==================== 模块级降级构建器 ====================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValKind {
+pub(crate) enum ValKind {
     Unit,
     Scalar(RegTy),
     I128,
@@ -170,16 +174,16 @@ enum ValKind {
 }
 
 #[derive(Clone, Debug)]
-struct LoweredFnSig {
-    fn_id: u32,
-    canonical_name: String,
-    has_sret: bool,
-    sret_layout_id: LayoutId,
-    param_reg_tys: Vec<RegTy>,
-    ret_reg_ty: RegTy,
-    required_effects: Vec<u16>,
-    reads_states: Vec<LayoutId>,
-    fn_flags: u32,
+pub(crate) struct LoweredFnSig {
+    pub(crate) fn_id: u32,
+    pub(crate) canonical_name: String,
+    pub(crate) has_sret: bool,
+    pub(crate) sret_layout_id: LayoutId,
+    pub(crate) param_reg_tys: Vec<RegTy>,
+    pub(crate) ret_reg_ty: RegTy,
+    pub(crate) required_effects: Vec<u16>,
+    pub(crate) reads_states: Vec<LayoutId>,
+    pub(crate) fn_flags: u32,
 }
 
 struct PendingHandlerMethod {
@@ -202,9 +206,9 @@ struct PendingHandlerMethod {
     span_line: u32,
 }
 
-struct MirModuleBuilder<'a> {
-    info: &'a TypeInfo,
-    lb: LayoutBuilder<'a>,
+pub(crate) struct MirModuleBuilder<'a> {
+    pub(crate) info: &'a TypeInfo,
+    pub(crate) lb: LayoutBuilder<'a>,
     string_pool: Vec<String>,
     str_map: HashMap<String, u32>,
     const64: Vec<u64>,
@@ -220,7 +224,7 @@ struct MirModuleBuilder<'a> {
     effect_handlers: Vec<EffectHandlerDesc>,
     pending_handlers: std::collections::VecDeque<PendingHandlerMethod>,
     next_fn_id: u32,
-    fn_sigs: HashMap<String, LoweredFnSig>,
+    pub(crate) fn_sigs: HashMap<String, LoweredFnSig>,
     sm_step_fn_ids: HashMap<String, u32>,
 }
 
@@ -251,7 +255,7 @@ impl<'a> MirModuleBuilder<'a> {
         }
     }
 
-    fn intern_str(&mut self, s: &str) -> u32 {
+    pub(crate) fn intern_str(&mut self, s: &str) -> u32 {
         if let Some(&id) = self.str_map.get(s) {
             return id;
         }
@@ -261,7 +265,7 @@ impl<'a> MirModuleBuilder<'a> {
         id
     }
 
-    fn intern_const64(&mut self, v: u64) -> u32 {
+    pub(crate) fn intern_const64(&mut self, v: u64) -> u32 {
         if let Some(&id) = self.const64_map.get(&v) {
             return id;
         }
@@ -271,7 +275,7 @@ impl<'a> MirModuleBuilder<'a> {
         id
     }
 
-    fn intern_const128(&mut self, v: i128) -> u32 {
+    pub(crate) fn intern_const128(&mut self, v: i128) -> u32 {
         if let Some(&id) = self.const128_map.get(&v) {
             return id;
         }
@@ -292,7 +296,7 @@ impl<'a> MirModuleBuilder<'a> {
         sid
     }
 
-    fn val_kind_of(&mut self, ty: &Ty) -> Result<ValKind, String> {
+    pub(crate) fn val_kind_of(&mut self, ty: &Ty) -> Result<ValKind, String> {
         let base = ty.strip_refinement();
         match &base {
             Ty::Unit | Ty::Never => Ok(ValKind::Unit),
@@ -328,7 +332,7 @@ impl<'a> MirModuleBuilder<'a> {
         }
     }
 
-    fn push_param_reg_tys(&mut self, out: &mut Vec<RegTy>, ty: &Ty) -> Result<(), String> {
+    pub(crate) fn push_param_reg_tys(&mut self, out: &mut Vec<RegTy>, ty: &Ty) -> Result<(), String> {
         match self.val_kind_of(ty)? {
             ValKind::Unit => out.push(RegTy::Void),
             ValKind::Scalar(rt) => out.push(rt),
@@ -409,7 +413,7 @@ impl<'a> MirModuleBuilder<'a> {
             });
         }
 
-        // 2. 确定性收集全部普通函数与状态机，按规范名排序分配连续 FnId
+        // 2. 确定性收集全部普通函数、单态化实例、`impl` 方法、状态机与拥有型迭代器 `next`，按规范名排序分配连续 FnId
         enum PendingFn<'b> {
             User {
                 key: String,
@@ -418,6 +422,25 @@ impl<'a> MirModuleBuilder<'a> {
                 key_prefix: String,
                 module_kind: ModuleKind,
                 decl: &'b FnDecl,
+            },
+            Mono {
+                canon: String,
+                mono: &'b MonoFnDecl,
+            },
+            ImplMethod {
+                fn_key: String,
+                canon: String,
+                target_ty: Box<Ty>,
+                file: String,
+                key_prefix: String,
+                module_kind: ModuleKind,
+                decl: &'b ImplMethodDef,
+                minfo: Box<ImplMethodInfo>,
+            },
+            OwnedIterNext {
+                key: String,
+                canon: String,
+                pipe: IterPipeKind,
             },
             SmStep {
                 sm_key: String,
@@ -429,10 +452,15 @@ impl<'a> MirModuleBuilder<'a> {
             },
         }
         let mut pending: Vec<PendingFn<'_>> = Vec::new();
+        let task_mod_ids: HashSet<usize> = tasks.iter().map(|t| t.mod_id).collect();
         for t in tasks {
-            for item in &t.program.items {
+            for (item_idx, item) in t.program.items.iter().enumerate() {
                 match item {
                     Item::Fn(f) => {
+                        // 泛型函数模板仅作单态化源，不直接落盘为具体 JbcFunc
+                        if !f.type_params.is_empty() {
+                            continue;
+                        }
                         let key = format!("{}{}", t.key_prefix, f.name);
                         let canon = self.lb.canonical_name_for(&key);
                         pending.push(PendingFn::User {
@@ -443,6 +471,30 @@ impl<'a> MirModuleBuilder<'a> {
                             module_kind: t.module_kind,
                             decl: f,
                         });
+                    }
+                    Item::Impl(im) => {
+                        if let Some(im_def) = self
+                            .info
+                            .impls
+                            .values()
+                            .find(|d| d.ast_loc == Some((t.mod_id, item_idx)))
+                        {
+                            for mdecl in &im.methods {
+                                if let Some(minfo) = im_def.methods.get(&mdecl.name) {
+                                    let canon = self.lb.canonical_name_for(&minfo.fn_key);
+                                    pending.push(PendingFn::ImplMethod {
+                                        fn_key: minfo.fn_key.clone(),
+                                        canon,
+                                        target_ty: Box::new(im_def.target_ty.clone()),
+                                        file: t.file.clone(),
+                                        key_prefix: t.key_prefix.clone(),
+                                        module_kind: t.module_kind,
+                                        decl: mdecl,
+                                        minfo: Box::new(minfo.clone()),
+                                    });
+                                }
+                            }
+                        }
                     }
                     Item::StateMachine(sm) => {
                         let sm_key = format!("{}{}", t.key_prefix, sm.name);
@@ -460,12 +512,34 @@ impl<'a> MirModuleBuilder<'a> {
                 }
             }
         }
+        for m in &self.info.mono_fn_decls {
+            if task_mod_ids.contains(&m.mod_id) {
+                let canon = self.lb.canonical_name_for(&m.mono_key);
+                pending.push(PendingFn::Mono { canon, mono: m });
+            }
+        }
+        for (canon_key, pipe) in &self.info.owned_iter_types {
+            let key = owned_iter_next_fn_key(canon_key);
+            pending.push(PendingFn::OwnedIterNext {
+                canon: key.clone(),
+                key,
+                pipe: pipe.clone(),
+            });
+        }
         pending.sort_by(|a, b| {
             let ca = match a {
-                PendingFn::User { canon, .. } | PendingFn::SmStep { canon, .. } => canon.as_str(),
+                PendingFn::User { canon, .. }
+                | PendingFn::Mono { canon, .. }
+                | PendingFn::ImplMethod { canon, .. }
+                | PendingFn::OwnedIterNext { canon, .. }
+                | PendingFn::SmStep { canon, .. } => canon.as_str(),
             };
             let cb = match b {
-                PendingFn::User { canon, .. } | PendingFn::SmStep { canon, .. } => canon.as_str(),
+                PendingFn::User { canon, .. }
+                | PendingFn::Mono { canon, .. }
+                | PendingFn::ImplMethod { canon, .. }
+                | PendingFn::OwnedIterNext { canon, .. }
+                | PendingFn::SmStep { canon, .. } => canon.as_str(),
             };
             ca.cmp(cb)
         });
@@ -539,6 +613,153 @@ impl<'a> MirModuleBuilder<'a> {
                         },
                     );
                 }
+                PendingFn::Mono { canon, mono } => {
+                    let mut param_reg_tys = Vec::new();
+                    let (has_sret, sret_layout_id, ret_reg_ty) =
+                        match self.val_kind_of(&mono.ret_ty)? {
+                            ValKind::Unit => (false, 0, RegTy::Void),
+                            ValKind::Scalar(rt) => (false, 0, rt),
+                            ValKind::I128 => (false, 0, RegTy::I128Lo),
+                            ValKind::Agg(lid) => {
+                                param_reg_tys.push(RegTy::MutPtr(lid));
+                                (true, lid, RegTy::Void)
+                            }
+                        };
+                    for pt in &mono.param_tys {
+                        self.push_param_reg_tys(&mut param_reg_tys, pt)?;
+                    }
+                    let mut req_effs = BTreeSet::new();
+                    for ek in &mono.effects {
+                        if let Some(&eid) = self.effect_id_by_key.get(ek) {
+                            req_effs.insert(eid);
+                        }
+                    }
+                    let mut reads_lids = BTreeSet::new();
+                    for rk in &mono.reads {
+                        let lid = self.lb.intern_ty(&Ty::StateBlock(rk.clone()))?;
+                        reads_lids.insert(lid);
+                    }
+                    let mut fflags = 0u32;
+                    if mono.module_kind == ModuleKind::State {
+                        fflags |= fn_flags::IS_COLD_STATE;
+                    } else if mono.module_kind == ModuleKind::Hotfix {
+                        fflags |= fn_flags::IS_HOTFIX;
+                    }
+                    if !mono.decl.ensures.is_empty() {
+                        fflags |= fn_flags::HAS_ENSURES;
+                    }
+                    if mono.decl.is_async {
+                        fflags |= fn_flags::IS_ASYNC;
+                    }
+                    self.fn_sigs.insert(
+                        mono.mono_key.clone(),
+                        LoweredFnSig {
+                            fn_id,
+                            canonical_name: canon.clone(),
+                            has_sret,
+                            sret_layout_id,
+                            param_reg_tys,
+                            ret_reg_ty,
+                            required_effects: req_effs.into_iter().collect(),
+                            reads_states: reads_lids.into_iter().collect(),
+                            fn_flags: fflags,
+                        },
+                    );
+                }
+                PendingFn::ImplMethod {
+                    fn_key,
+                    canon,
+                    target_ty,
+                    module_kind,
+                    decl,
+                    minfo,
+                    ..
+                } => {
+                    let mut param_reg_tys = Vec::new();
+                    let (has_sret, sret_layout_id, ret_reg_ty) =
+                        match self.val_kind_of(&minfo.ret_ty)? {
+                            ValKind::Unit => (false, 0, RegTy::Void),
+                            ValKind::Scalar(rt) => (false, 0, rt),
+                            ValKind::I128 => (false, 0, RegTy::I128Lo),
+                            ValKind::Agg(lid) => {
+                                param_reg_tys.push(RegTy::MutPtr(lid));
+                                (true, lid, RegTy::Void)
+                            }
+                        };
+                    match minfo.receiver {
+                        ReceiverKind::None => {}
+                        ReceiverKind::RefSelf => {
+                            self.push_param_reg_tys(&mut param_reg_tys, target_ty)?;
+                        }
+                        ReceiverKind::MutSelf => {
+                            if matches!(self.val_kind_of(target_ty)?, ValKind::Unit) {
+                                param_reg_tys.push(RegTy::Void);
+                            } else {
+                                let tlid = self.lb.intern_ty(target_ty)?;
+                                param_reg_tys.push(RegTy::MutPtr(tlid));
+                            }
+                        }
+                    }
+                    for pt in &minfo.params {
+                        self.push_param_reg_tys(&mut param_reg_tys, pt)?;
+                    }
+                    let mut req_effs = BTreeSet::new();
+                    for ek in &minfo.effects {
+                        if let Some(&eid) = self.effect_id_by_key.get(ek) {
+                            req_effs.insert(eid);
+                        }
+                    }
+                    let mut reads_lids = BTreeSet::new();
+                    for rk in &minfo.reads {
+                        let lid = self.lb.intern_ty(&Ty::StateBlock(rk.clone()))?;
+                        reads_lids.insert(lid);
+                    }
+                    let mut fflags = 0u32;
+                    if *module_kind == ModuleKind::State {
+                        fflags |= fn_flags::IS_COLD_STATE;
+                    } else if *module_kind == ModuleKind::Hotfix {
+                        fflags |= fn_flags::IS_HOTFIX;
+                    }
+                    if !decl.ensures.is_empty() {
+                        fflags |= fn_flags::HAS_ENSURES;
+                    }
+                    self.fn_sigs.insert(
+                        fn_key.clone(),
+                        LoweredFnSig {
+                            fn_id,
+                            canonical_name: canon.clone(),
+                            has_sret,
+                            sret_layout_id,
+                            param_reg_tys,
+                            ret_reg_ty,
+                            required_effects: req_effs.into_iter().collect(),
+                            reads_states: reads_lids.into_iter().collect(),
+                            fn_flags: fflags,
+                        },
+                    );
+                }
+                PendingFn::OwnedIterNext { key, canon, pipe } => {
+                    let item_ty = pipe.item_ty();
+                    let opt_ty = Ty::Option(Box::new(item_ty));
+                    let iter_ty = Ty::Iter(Box::new(pipe.clone()));
+                    let iter_lid = self.lb.intern_ty(&iter_ty)?;
+                    let opt_lid = self.lb.intern_ty(&opt_ty)?;
+                    let fflags = if is_hotfix_pack { fn_flags::IS_HOTFIX } else { 0 };
+                    self.fn_sigs.insert(
+                        key.clone(),
+                        LoweredFnSig {
+                            fn_id,
+                            canonical_name: canon.clone(),
+                            has_sret: true,
+                            sret_layout_id: opt_lid,
+                            param_reg_tys: vec![RegTy::MutPtr(opt_lid), RegTy::MutPtr(iter_lid)],
+                            ret_reg_ty: RegTy::Void,
+                            required_effects: Vec::new(),
+                            reads_states: Vec::new(),
+                            fn_flags: fflags,
+                        },
+                    );
+                }
                 PendingFn::SmStep {
                     sm_key,
                     canon,
@@ -598,6 +819,34 @@ impl<'a> MirModuleBuilder<'a> {
                     decl,
                     ..
                 } => self.lower_user_fn(key, file, key_prefix, *module_kind, decl)?,
+                PendingFn::Mono { mono, .. } => self.lower_user_fn(
+                    &mono.mono_key,
+                    &mono.file,
+                    &mono.key_prefix,
+                    mono.module_kind,
+                    &mono.decl,
+                )?,
+                PendingFn::ImplMethod {
+                    fn_key,
+                    target_ty,
+                    file,
+                    key_prefix,
+                    module_kind,
+                    decl,
+                    minfo,
+                    ..
+                } => self.lower_impl_method_fn(
+                    fn_key,
+                    target_ty,
+                    file,
+                    key_prefix,
+                    *module_kind,
+                    decl,
+                    minfo,
+                )?,
+                PendingFn::OwnedIterNext { key, pipe, .. } => {
+                    self.lower_owned_iter_next_fn(key, pipe)?
+                }
                 PendingFn::SmStep {
                     sm_key,
                     file,
@@ -685,9 +934,8 @@ impl<'a> MirModuleBuilder<'a> {
                 ValKind::Agg(lid) => {
                     let r = slot_cursor as u16;
                     slot_cursor += 1;
-                    if decl.is_async {
-                        // IS_ASYNC 入口序言：立即将 ConstPtr 聚合形参拷入独立本地帧槽，
-                        // 使入口指针寄存器在任何 await 之前永久失活（闭环 Critical-03）。
+                    if decl.is_async || p.mutable {
+                        // IS_ASYNC 或 `mut p: T` 可变聚合形参：立即将 ConstPtr 拷入独立本地帧槽
                         let sidx = fb.alloc_frame_slot(lid);
                         let dp = fb.alloc_reg(RegTy::MutPtr(lid));
                         fb.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, decl.span.line as u32);
@@ -724,6 +972,11 @@ impl<'a> MirModuleBuilder<'a> {
                     reg: *reg,
                     lid: *lid,
                     is_mut: false,
+                },
+                LocalVar::MutPtr { reg, lid } => MirVal::Ptr {
+                    reg: *reg,
+                    lid: *lid,
+                    is_mut: true,
                 },
                 LocalVar::Unit => continue,
             };
@@ -1149,16 +1402,17 @@ impl<'a> MirModuleBuilder<'a> {
 // ==================== 函数级 MIR 降级器 ====================
 
 #[derive(Clone, Debug)]
-enum LocalVar {
+pub(crate) enum LocalVar {
     Unit,
     Reg(u16),
     I128(u16),
     Slot { slot_idx: u32, lid: LayoutId },
     ConstPtr { reg: u16, lid: LayoutId },
+    MutPtr { reg: u16, lid: LayoutId },
 }
 
 #[derive(Clone, Copy, Debug)]
-enum SlotTarget {
+pub(crate) enum SlotTarget {
     /// 局部帧槽索引（写入前即时通过 FrameSlotPtr 物化短命 MutPtr，绝不跨 await 存活）。
     Local { slot_idx: u32, lid: LayoutId },
     /// 当前函数 sret 隐式参数 r0。
@@ -1166,7 +1420,7 @@ enum SlotTarget {
 }
 
 impl SlotTarget {
-    fn as_mir_val(self) -> MirVal {
+    pub(crate) fn as_mir_val(self) -> MirVal {
         match self {
             SlotTarget::Local { slot_idx, lid } => MirVal::Slot { slot_idx, lid },
             SlotTarget::Sret { lid } => MirVal::Ptr {
@@ -1179,7 +1433,7 @@ impl SlotTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum MirVal {
+pub(crate) enum MirVal {
     Unit,
     Reg(u16),
     I128(u16),
@@ -1214,20 +1468,20 @@ struct DeferredPlace {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum RetCarrier {
+pub(crate) enum RetCarrier {
     Unit,
     Reg(u16),
     I128(u16),
     Sret(LayoutId),
 }
 
-struct LoopCtx {
-    continue_patches: Vec<usize>,
-    break_patches: Vec<usize>,
-    entry_handler_depth: usize,
+pub(crate) struct LoopCtx {
+    pub(crate) continue_patches: Vec<usize>,
+    pub(crate) break_patches: Vec<usize>,
+    pub(crate) entry_handler_depth: usize,
 }
 
-enum PlaceLoc {
+pub(crate) enum PlaceLoc {
     VarReg { reg: u16, is_i128: bool },
     VarUnit,
     VarSlot { slot_idx: u32, lid: LayoutId },
@@ -1235,8 +1489,8 @@ enum PlaceLoc {
     ProductField { base_ptr: u16, off: u32, field_lid: LayoutId, is_mut: bool },
 }
 
-struct FnBuilder<'a, 'b> {
-    mb: &'b mut MirModuleBuilder<'a>,
+pub(crate) struct FnBuilder<'a, 'b> {
+    pub(crate) mb: &'b mut MirModuleBuilder<'a>,
     name: String,
     file: String,
     key_prefix: String,
@@ -1246,31 +1500,31 @@ struct FnBuilder<'a, 'b> {
     has_sret: bool,
     ret_reg_ty: RegTy,
     sret_layout_id: LayoutId,
-    ret_ty: Ty,
+    pub(crate) ret_ty: Ty,
     has_ensures: bool,
-    ret_carrier: RetCarrier,
-    epilogue_patches: Vec<usize>,
+    pub(crate) ret_carrier: RetCarrier,
+    pub(crate) epilogue_patches: Vec<usize>,
     required_effects: Vec<u16>,
     reads_states: Vec<LayoutId>,
     frame_mem_bytes: u32,
     frame_slots: Vec<FrameSlotDesc>,
-    reg_types: Vec<RegTy>,
+    pub(crate) reg_types: Vec<RegTy>,
     code: Vec<u64>,
     line_table: Vec<(u32, u32)>,
     last_line: u32,
     scopes: Vec<HashMap<String, LocalVar>>,
     sm_state_vars: HashMap<String, LocalVar>,
     sm_event_vars: HashMap<String, LocalVar>,
-    loop_stack: Vec<LoopCtx>,
+    pub(crate) loop_stack: Vec<LoopCtx>,
     /// 当前活跃的词法 `with` 处理器效应 ID 栈（确保 return / ? / break / continue 精确配平 PopHandler）。
-    active_handler_effects: Vec<u16>,
+    pub(crate) active_handler_effects: Vec<u16>,
     /// 记录降级期寄存器/分支偏移超限错误，杜绝 `as u16` 或 24 位相对跳转静默回绕（闭环 M-03）。
     overflow_error: Option<String>,
-    terminated: bool,
+    pub(crate) terminated: bool,
 }
 
 impl<'a, 'b> FnBuilder<'a, 'b> {
-    fn new(
+    pub(crate) fn new(
         mb: &'b mut MirModuleBuilder<'a>,
         file: &str,
         key_prefix: &str,
@@ -1347,7 +1601,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         })
     }
 
-    fn alloc_reg(&mut self, rt: RegTy) -> u16 {
+    pub(crate) fn alloc_reg(&mut self, rt: RegTy) -> u16 {
         if self.reg_types.len() >= crate::jbc::jbc_limits::MAX_REGS_PER_FN {
             if self.overflow_error.is_none() {
                 self.overflow_error = Some(format!(
@@ -1363,7 +1617,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         r
     }
 
-    fn alloc_i128_pair(&mut self) -> u16 {
+    pub(crate) fn alloc_i128_pair(&mut self) -> u16 {
         if self.reg_types.len() + 2 > crate::jbc::jbc_limits::MAX_REGS_PER_FN {
             if self.overflow_error.is_none() {
                 self.overflow_error = Some(format!(
@@ -1380,7 +1634,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         r
     }
 
-    fn alloc_frame_slot(&mut self, lid: LayoutId) -> u32 {
+    pub(crate) fn alloc_frame_slot(&mut self, lid: LayoutId) -> u32 {
         let lay = &self.mb.lb.layouts[lid as usize];
         let align = lay.align.max(1);
         let max_bytes = crate::jbc::jbc_limits::MAX_FRAME_MEM_BYTES as u32;
@@ -1415,12 +1669,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         idx
     }
 
-    fn is_async(&self) -> bool {
+    pub(crate) fn is_async(&self) -> bool {
         (self.fn_flags & fn_flags::IS_ASYNC) != 0
     }
 
     /// 物化写入目标槽位（若无则分配新本地帧槽），返回 `(短命 MutPtr 寄存器, 对应的无指针结果载体 MirVal)`。
-    fn resolve_target_ptr(
+    pub(crate) fn resolve_target_ptr(
         &mut self,
         dst_slot: Option<SlotTarget>,
         lid: LayoutId,
@@ -1452,15 +1706,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn push_scope(&mut self) {
+    pub(crate) fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }
 
-    fn pop_scope(&mut self) {
+    pub(crate) fn pop_scope(&mut self) {
         self.scopes.pop();
     }
 
-    fn define_var(&mut self, name: &str, v: LocalVar) {
+    pub(crate) fn define_var(&mut self, name: &str, v: LocalVar) {
         if let Some(sc) = self.scopes.last_mut() {
             sc.insert(name.to_string(), v);
         }
@@ -1475,7 +1729,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         None
     }
 
-    fn cur_pc(&self) -> usize {
+    pub(crate) fn cur_pc(&self) -> usize {
         self.code.len()
     }
 
@@ -1488,15 +1742,15 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.code.push(ins);
     }
 
-    fn emit_rrr(&mut self, op: Opcode, aux: u8, dst: u16, a: u16, b: u16, line: u32) {
+    pub(crate) fn emit_rrr(&mut self, op: Opcode, aux: u8, dst: u16, a: u16, b: u16, line: u32) {
         self.push_ins(enc_rrr(op, aux, dst, a, b), line);
     }
 
-    fn emit_ri(&mut self, op: Opcode, aux: u8, dst: u16, imm32: u32, line: u32) {
+    pub(crate) fn emit_ri(&mut self, op: Opcode, aux: u8, dst: u16, imm32: u32, line: u32) {
         self.push_ins(enc_ri(op, aux, dst, imm32), line);
     }
 
-    fn emit_br(&mut self, op: Opcode, rel24: i32, a: u16, b: u16, line: u32) {
+    pub(crate) fn emit_br(&mut self, op: Opcode, rel24: i32, a: u16, b: u16, line: u32) {
         self.push_ins(enc_br(op, rel24, a, b), line);
     }
 
@@ -1504,11 +1758,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.push_ins(enc_call(op, dst, arg_base, id24), line);
     }
 
-    fn emit_ptr_off(&mut self, op: Opcode, dst_or_val: u16, base: u16, off24: u32, line: u32) {
+    pub(crate) fn emit_ptr_off(&mut self, op: Opcode, dst_or_val: u16, base: u16, off24: u32, line: u32) {
         self.push_ins(enc_ptr_off(op, dst_or_val, base, off24), line);
     }
 
-    fn emit_ptr_var(
+    pub(crate) fn emit_ptr_var(
         &mut self,
         op: Opcode,
         dst: u16,
@@ -1520,12 +1774,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.push_ins(enc_ptr_var(op, dst, base, var12, fld12), line);
     }
 
-    fn patch_jmp(&mut self, jmp_pc: usize, target_pc: usize) {
+    pub(crate) fn patch_jmp(&mut self, jmp_pc: usize, target_pc: usize) {
         let rel = (target_pc as i64 - (jmp_pc as i64 + 1)) as i32;
         self.code[jmp_pc] = enc_ri(Opcode::Jmp, 0, 0, rel as u32);
     }
 
-    fn patch_br(&mut self, br_pc: usize, target_pc: usize) {
+    pub(crate) fn patch_br(&mut self, br_pc: usize, target_pc: usize) {
         let ins = self.code[br_pc];
         let op = Opcode::from_u8(dec_op_raw(ins)).unwrap();
         let (_, a, b) = dec_br(ins);
@@ -1536,21 +1790,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         self.code[br_pc] = enc_br(op, rel as i32, a, b);
     }
 
-    fn expect_reg(&self, v: MirVal) -> Result<u16, String> {
+    pub(crate) fn expect_reg(&self, v: MirVal) -> Result<u16, String> {
         match v {
             MirVal::Reg(r) => Ok(r),
             other => Err(format!("expected scalar reg val, got {other:?}")),
         }
     }
 
-    fn expect_i128(&self, v: MirVal) -> Result<u16, String> {
+    pub(crate) fn expect_i128(&self, v: MirVal) -> Result<u16, String> {
         match v {
             MirVal::I128(r) => Ok(r),
             other => Err(format!("expected I128 reg pair, got {other:?}")),
         }
     }
 
-    fn expect_ptr(&mut self, v: MirVal, line: u32) -> Result<(u16, LayoutId, bool), String> {
+    pub(crate) fn expect_ptr(&mut self, v: MirVal, line: u32) -> Result<(u16, LayoutId, bool), String> {
         match v {
             MirVal::Slot { slot_idx, lid } => {
                 let r = self.alloc_reg(RegTy::MutPtr(lid));
@@ -1562,7 +1816,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn ensure_const_ptr(&mut self, reg: u16, lid: LayoutId, is_mut: bool, line: u32) -> u16 {
+    pub(crate) fn ensure_const_ptr(&mut self, reg: u16, lid: LayoutId, is_mut: bool, line: u32) -> u16 {
         if !is_mut && self.reg_types[reg as usize] == RegTy::ConstPtr(lid) {
             return reg;
         }
@@ -1571,7 +1825,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         cr
     }
 
-    fn emit_int_const(&mut self, w: IntWidth, val: i128, line: u32) -> MirVal {
+    pub(crate) fn emit_int_const(&mut self, w: IntWidth, val: i128, line: u32) -> MirVal {
         match w {
             IntWidth::I8 | IntWidth::I16 | IntWidth::I32 => {
                 let r = self.alloc_reg(RegTy::from_int_width(w));
@@ -1631,7 +1885,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn needs_refinement_guard(ty: &Ty) -> bool {
+    pub(crate) fn needs_refinement_guard(ty: &Ty) -> bool {
         if Self::scalar_refinement_bounds(ty).is_some() {
             return true;
         }
@@ -1645,7 +1899,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn emit_refinement_guard(&mut self, ty: &Ty, val: MirVal, line: u32) -> Result<(), String> {
+    pub(crate) fn emit_refinement_guard(&mut self, ty: &Ty, val: MirVal, line: u32) -> Result<(), String> {
         // 覆盖顶层精化标量，以及 EffectCall 返回的 Option<精化标量> / Result<精化标量, 精化标量>（闭环 M-05）
         if let Some((w, lo, hi)) = Self::scalar_refinement_bounds(ty) {
             let lo_v = self.emit_int_const(w, lo, line);
@@ -1751,7 +2005,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(())
     }
 
-    fn emit_int_cmp(
+    pub(crate) fn emit_int_cmp(
         &mut self,
         w: IntWidth,
         cond: CmpCond,
@@ -1786,7 +2040,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(dst)
     }
 
-    fn copy_val_to_mem(
+    pub(crate) fn copy_val_to_mem(
         &mut self,
         dst_ptr: u16,
         lid: LayoutId,
@@ -1822,7 +2076,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(())
     }
 
-    fn store_val_into_variant_field(
+    pub(crate) fn store_val_into_variant_field(
         &mut self,
         sum_ptr: u16,
         var_idx: u16,
@@ -1861,7 +2115,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(())
     }
 
-    fn load_leaf_from_ptr(&mut self, ptr: u16, lid: LayoutId, line: u32) -> Result<u16, String> {
+    pub(crate) fn load_leaf_from_ptr(&mut self, ptr: u16, lid: LayoutId, line: u32) -> Result<u16, String> {
         let rt = RegTy::from_leaf_layout_kind(&self.mb.lb.layouts[lid as usize].kind)
             .ok_or_else(|| format!("layout L{lid} is not a leaf type"))?;
         if rt == RegTy::I128Lo {
@@ -1979,7 +2233,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(())
     }
 
-    fn emit_real_ret(&mut self, line: u32) {
+    pub(crate) fn emit_real_ret(&mut self, line: u32) {
         match self.ret_carrier {
             RetCarrier::Unit | RetCarrier::Sret(_) => {
                 self.emit_ri(Opcode::RetVoid, 0, 0, 0, line);
@@ -1996,7 +2250,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     // ==================== 语句降级 ====================
 
-    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+    pub(crate) fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
             Stmt::Let {
                 name, value, span, ..
@@ -2094,6 +2348,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             }
                             LocalVar::ConstPtr { .. } => {
                                 return Err("cannot assign to immutable ConstPtr".to_string());
+                            }
+                            LocalVar::MutPtr { reg, lid } => {
+                                self.copy_val_to_mem(reg, lid, rhs, line)?;
                             }
                         }
                         return Ok(());
@@ -2418,7 +2675,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(())
     }
 
-    fn emit_int_add_in_place(
+    pub(crate) fn emit_int_add_in_place(
         &mut self,
         w: IntWidth,
         acc: MirVal,
@@ -2466,6 +2723,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .cloned()
             .unwrap_or(Ty::Unit)
             .strip_refinement();
+
+        // Step 3B：借用型/拥有型惰性迭代器管道或用户 `impl Iterator` 结构体统一走 `lower_for_iter_pipe`
+        if let Ty::Iter(pipe) = &ity {
+            return self.lower_for_iter_pipe(var, iter, pipe, body, line);
+        }
+        let tkey = ity.target_type_key();
+        if let Some(im) = self.mb.info.impls.get(&("Iterator".to_string(), tkey)) {
+            if let Some(item_ty) = im.assoc_types.get("Item").cloned() {
+                let pipe = IterPipeKind::UserOwned {
+                    ty: Box::new(ity.clone()),
+                    item: Box::new(item_ty),
+                };
+                return self.lower_for_iter_pipe(var, iter, &pipe, body, line);
+            }
+        }
 
         enum IterSource {
             PtrReg(u16),
@@ -2635,7 +2907,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     // ==================== Place（左值与借用地址）降级 ====================
 
-    fn lower_place(&mut self, expr: &Expr, require_mut: bool) -> Result<PlaceLoc, String> {
+    pub(crate) fn lower_place(&mut self, expr: &Expr, require_mut: bool) -> Result<PlaceLoc, String> {
         let line = expr.span.line as u32;
         match &expr.kind {
             ExprKind::Ident(n) => {
@@ -2657,6 +2929,38 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         ptr: reg,
                         lid,
                         is_mut: false,
+                    }),
+                    LocalVar::MutPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: true,
+                    }),
+                }
+            }
+            ExprKind::SelfVal => {
+                let lv = self
+                    .lookup_var("self")
+                    .ok_or_else(|| "unbound receiver 'self'".to_string())?;
+                match lv {
+                    LocalVar::Unit => Ok(PlaceLoc::VarUnit),
+                    LocalVar::Reg(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: false,
+                    }),
+                    LocalVar::I128(r) => Ok(PlaceLoc::VarReg {
+                        reg: r,
+                        is_i128: true,
+                    }),
+                    LocalVar::Slot { slot_idx, lid } => Ok(PlaceLoc::VarSlot { slot_idx, lid }),
+                    LocalVar::ConstPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: false,
+                    }),
+                    LocalVar::MutPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: true,
                     }),
                 }
             }
@@ -2682,6 +2986,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         lid,
                         is_mut: false,
                     }),
+                    LocalVar::MutPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: true,
+                    }),
                 }
             }
             ExprKind::EventField { field } => {
@@ -2705,6 +3014,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         ptr: reg,
                         lid,
                         is_mut: false,
+                    }),
+                    LocalVar::MutPtr { reg, lid } => Ok(PlaceLoc::MemPtr {
+                        ptr: reg,
+                        lid,
+                        is_mut: true,
                     }),
                 }
             }
@@ -2873,6 +3187,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         final_lid: lid,
                         can_mut: false,
                     }),
+                    LocalVar::MutPtr { reg, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::RegPtr {
+                            ptr: reg,
+                            lid,
+                            is_mut: true,
+                        },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: true,
+                    }),
                     LocalVar::Reg(r) => {
                         if let Ty::Slice(elem) = ety {
                             let elid = self.mb.lb.intern_ty(&elem)?;
@@ -2890,6 +3214,40 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }
                     }
                     _ => Err("target is not an aggregate memory location".to_string()),
+                }
+            }
+            ExprKind::SelfVal => {
+                let lv = self
+                    .lookup_var("self")
+                    .ok_or_else(|| "unbound receiver 'self'".to_string())?;
+                match lv {
+                    LocalVar::Slot { slot_idx, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::Slot { slot_idx, lid },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: true,
+                    }),
+                    LocalVar::ConstPtr { reg, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::RegPtr {
+                            ptr: reg,
+                            lid,
+                            is_mut: false,
+                        },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: false,
+                    }),
+                    LocalVar::MutPtr { reg, lid } => Ok(DeferredPlace {
+                        base: DeferredBase::RegPtr {
+                            ptr: reg,
+                            lid,
+                            is_mut: true,
+                        },
+                        steps: Vec::new(),
+                        final_lid: lid,
+                        can_mut: true,
+                    }),
+                    _ => Err("self is not an aggregate memory location".to_string()),
                 }
             }
             ExprKind::FieldAccess { base, field } => {
@@ -3135,7 +3493,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn lower_expr_as_const_ptr(&mut self, expr: &Expr) -> Result<u16, String> {
+    pub(crate) fn lower_expr_as_const_ptr(&mut self, expr: &Expr) -> Result<u16, String> {
         let line = expr.span.line as u32;
         let (ptr, lid, is_mut) = self.lower_base_ptr(expr, false)?;
         if self.terminated {
@@ -3212,12 +3570,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     // ==================== 表达式降级 ====================
 
-    fn lower_expr_val(&mut self, expr: &Expr) -> Result<MirVal, String> {
+    pub(crate) fn lower_expr_val(&mut self, expr: &Expr) -> Result<MirVal, String> {
         self.lower_expr_into(expr, None)
     }
 
     /// 降级表达式；当目标为聚合类型且调用方提供无别名 `dst_slot` 时直写目标槽，避免冗余拷贝与预物化指针。
-    fn lower_expr_into(
+    pub(crate) fn lower_expr_into(
         &mut self,
         expr: &Expr,
         dst_slot: Option<SlotTarget>,
@@ -3275,7 +3633,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .map_err(|_| "failed to parse fixed-point literal".to_string())?;
                 Ok(self.emit_int_const(IntWidth::I64, raw as i128, line))
             }
-            ExprKind::Ident(_) | ExprKind::StateField { .. } | ExprKind::EventField { .. } => {
+            ExprKind::Ident(_)
+            | ExprKind::SelfVal
+            | ExprKind::StateField { .. }
+            | ExprKind::EventField { .. } => {
                 let loc = self.lower_place(expr, false)?;
                 self.load_from_place(loc, dst_slot, line)
             }
@@ -3303,7 +3664,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Binary { op, left, right } => self.lower_binary(*op, left, right, line),
             ExprKind::FnCall { callee, args, .. } => {
                 let fn_key = match self.mb.info.resolved_paths.get(&expr.id) {
-                    Some(ResolvedPathTarget::FnCall(k)) => k.clone(),
+                    Some(ResolvedPathTarget::FnCall(k) | ResolvedPathTarget::MonoFnCall(k)) => {
+                        k.clone()
+                    }
                     _ => format!("{}{callee}", self.key_prefix),
                 };
                 let resolved_key = if self.mb.fn_sigs.contains_key(&fn_key) {
@@ -3345,12 +3708,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Block(blk) => self.lower_block(blk, dst_slot),
             ExprKind::Await { call } => self.lower_await(call, &expr_ty, dst_slot, line),
             ExprKind::With(w) => self.lower_with(expr.id, w, dst_slot, line),
-            ExprKind::SelfVal
-            | ExprKind::Range { .. }
+            ExprKind::Range { .. }
             | ExprKind::EmbedBytes { .. }
             | ExprKind::EmbedStr { .. }
             | ExprKind::Format { .. } => {
-                Err("Step 3B expression lowering not yet enabled in Phase A-2".to_string())
+                Err("Step 3B expression lowering not yet enabled in Phase B".to_string())
             }
         }
     }
@@ -3546,7 +3908,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         match &call.kind {
             ExprKind::FnCall { callee, args, .. } => {
                 let fn_key = match self.mb.info.resolved_paths.get(&call.id) {
-                    Some(ResolvedPathTarget::FnCall(k)) => k.clone(),
+                    Some(ResolvedPathTarget::FnCall(k) | ResolvedPathTarget::MonoFnCall(k)) => {
+                        k.clone()
+                    }
                     _ => format!("{}{callee}", self.key_prefix),
                 };
                 let resolved_key = if self.mb.fn_sigs.contains_key(&fn_key) {
@@ -4007,7 +4371,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     /// 构造连续实参寄存器窗口（严格遵守 ISA 规则：`Mov` 仅搬运标量/`Str`/`Slice`/`OptSlice`，
     /// 聚合指针用 `AsConstPtr`、`StateView` 用 `AsStateView`、`sret` 用 `FrameSlotPtr` 直接就位于 `arg_base`！）。
     #[allow(clippy::too_many_arguments)]
-    fn emit_call_with_window(
+    pub(crate) fn emit_call_with_window(
         &mut self,
         op: Opcode,
         id24: u32,
@@ -4064,9 +4428,36 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     self.emit_rrr(Opcode::MovI128, 0, dst_r, sr, 0, line);
                     slot += 2;
                 }
-                RegTy::ConstPtr(_) => {
+                RegTy::ConstPtr(lid) => {
+                    if let MirVal::Reg(sr) = *av {
+                        if self.reg_types.get(sr as usize) == Some(&RegTy::StateView(lid)) {
+                            self.emit_rrr(Opcode::AsConstPtr, 0, dst_r, sr, 0, line);
+                            slot += 1;
+                            continue;
+                        }
+                    }
                     let (sr, _, _) = self.expect_ptr(*av, line)?;
                     self.emit_rrr(Opcode::AsConstPtr, 0, dst_r, sr, 0, line);
+                    slot += 1;
+                }
+                RegTy::MutPtr(_) => {
+                    match *av {
+                        MirVal::Slot { slot_idx, .. } => {
+                            self.emit_ri(Opcode::FrameSlotPtr, 0, dst_r, slot_idx, line);
+                        }
+                        MirVal::Ptr {
+                            reg,
+                            is_mut: true,
+                            ..
+                        } => {
+                            self.emit_rrr(Opcode::Mov, 0, dst_r, reg, 0, line);
+                        }
+                        other => {
+                            return Err(format!(
+                                "expected mutable pointer or slot for MutPtr arg, got {other:?}"
+                            ));
+                        }
+                    }
                     slot += 1;
                 }
                 RegTy::StateView(_) => {
@@ -4186,6 +4577,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             return Ok(out);
+        }
+
+        // 1.5 Step 3B：特征方法 / 派生方法 / 惰性迭代器操作（优先于泛化 `.clone()` 以保持单源分派）
+        if let Some(target) = self.mb.info.resolved_methods.get(&expr_id).cloned() {
+            return self.lower_resolved_method_target(
+                &target,
+                Some(receiver),
+                args,
+                expr_ty,
+                dst_slot,
+                line,
+            );
         }
 
         // 2. 普通值方法
@@ -5095,9 +5498,32 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         dst_slot: Option<SlotTarget>,
         line: u32,
     ) -> Result<MirVal, String> {
+        if let Some(target) = self.mb.info.resolved_methods.get(&expr_id).cloned() {
+            let takes_recv = match &target {
+                ResolvedMethodTarget::ImplMethod { receiver, .. } => {
+                    *receiver != ReceiverKind::None
+                }
+                ResolvedMethodTarget::BuiltinDeriveOp { method_name, .. } => {
+                    !matches!(method_name.as_str(), "from_json" | "from_bytes")
+                }
+                ResolvedMethodTarget::IterOp { .. } => true,
+                ResolvedMethodTarget::GenericTraitMethod { receiver, .. } => {
+                    *receiver != ReceiverKind::None
+                }
+            };
+            let (recv_opt, rest_args) = if takes_recv {
+                (args.first(), args.get(1..).unwrap_or(&[]))
+            } else {
+                (None, args)
+            };
+            return self.lower_resolved_method_target(
+                &target, recv_opt, rest_args, expr_ty, dst_slot, line,
+            );
+        }
+
         if let Some(target) = self.mb.info.resolved_paths.get(&expr_id).cloned() {
             match target {
-                ResolvedPathTarget::FnCall(fn_key) => {
+                ResolvedPathTarget::FnCall(fn_key) | ResolvedPathTarget::MonoFnCall(fn_key) => {
                     return self.lower_fn_call_by_key(&fn_key, args, is_await, dst_slot, line);
                 }
                 ResolvedPathTarget::BuiltinAssoc(ukey, mem) => {
@@ -5654,7 +6080,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         Ok(out_val)
     }
 
-    fn load_variant_field_as_val(
+    pub(crate) fn load_variant_field_as_val(
         &mut self,
         sum_ptr: u16,
         var_idx: u16,
@@ -6678,12 +7104,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.emit_rrr(Opcode::AsConstPtr, 0, *dst, sr, 0, line);
                 Ok(())
             }
+            LocalVar::MutPtr { reg, lid } => self.copy_val_to_mem(*reg, *lid, val, line),
         }
     }
 
     // ==================== 局部窥孔融合与函数收尾 ====================
 
-    fn finish(mut self) -> Result<JbcFunc, String> {
+    pub(crate) fn finish(mut self) -> Result<JbcFunc, String> {
         if let Some(err) = self.overflow_error {
             return Err(err);
         }

@@ -925,10 +925,16 @@ impl<'a> Parser<'a> {
         }
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let mutable = self.eat(&TokenKind::Mut);
             let (name, span) = self.expect_ident("parameter name")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let ty = self.parse_type()?;
-            params.push(Param { name, ty, span });
+            params.push(Param {
+                mutable,
+                name,
+                ty,
+                span,
+            });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -1357,10 +1363,16 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let mutable = self.eat(&TokenKind::Mut);
             let (name, span) = self.expect_ident("parameter name")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let ty = self.parse_type()?;
-            params.push(Param { name, ty, span });
+            params.push(Param {
+                mutable,
+                name,
+                ty,
+                span,
+            });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }

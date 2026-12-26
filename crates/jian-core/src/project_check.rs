@@ -18,6 +18,7 @@ use crate::checker_scope::{
     is_builtin_or_reserved_system_effect, is_forbidden_hotfix_effect_name, ImportedMod,
     ImportedSym, ItemMeta, ModuleScope, SymKind,
 };
+use crate::checker_trait::register_builtin_trait_meta;
 use crate::diag::{Diagnostic, Severity, Span};
 use crate::lexer;
 use crate::manifest::PkgLayer;
@@ -248,6 +249,7 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
     );
     info.type_display
         .insert("Console".to_string(), "Console".to_string());
+    register_builtin_trait_meta(&mut all_item_meta);
 
     for pm in &parsed_modules {
         let pkg = &graph.packages[pm.pkg_id];
@@ -600,9 +602,9 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
     //     2) 任何 `state module` 经任意条 `import` 边（含 `state -> normal -> hotfix`）可达 `hotfix module`。
     check_state_to_hotfix_isolation(&graph, &parsed_modules, &mod_edges, &mut diags);
 
-    // 6. 4 阶段锁步运行 `Checker`（跨模块前向可见、零顺序依赖）
+    // 6. 锁步运行 `Checker`（跨模块前向可见、零顺序依赖，含 trait/impl/单态化）
     let mut checker = Checker::new("", info, ModuleScope::default());
-    // 6a. 收集所有模块类型名（并回写每模块本地 unit 后缀至 `parsed_modules[mid].scope`）
+    // 6a. 收集所有模块类型名与特征名（并回写每模块本地 unit 后缀至 `parsed_modules[mid].scope`）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
         checker.switch_module(&pm.display_path, pm.scope.clone());
@@ -610,11 +612,23 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
         parsed_modules[mid].scope.active_unit_suffixes =
             checker.scope.active_unit_suffixes.clone();
     }
-    // 6b. 收集所有模块字段、变体、状态机、效应与函数签名
+    // 6b-1. 收集所有模块特征签名（跨模块 `impl` 与泛型函数约束依赖）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
         checker.switch_module(&pm.display_path, pm.scope.clone());
-        checker.collect_module_sigs(&pm.program);
+        checker.collect_module_trait_sigs(&pm.program);
+    }
+    // 6b-2. 收集所有模块字段、变体、状态机、效应与函数（含泛型函数）签名
+    for &mid in &ordered_mod_ids {
+        let pm = &parsed_modules[mid];
+        checker.switch_module(&pm.display_path, pm.scope.clone());
+        checker.collect_module_sigs(pm.mod_id, &pm.program);
+    }
+    // 6b-3. 收集并校验所有模块 `impl`（孤儿规则、Coherence、上限子集律）
+    for &mid in &ordered_mod_ids {
+        let pm = &parsed_modules[mid];
+        checker.switch_module(&pm.display_path, pm.scope.clone());
+        checker.collect_module_impls(pm.mod_id, &pm.program);
     }
     // 6c. 全局签名就绪后执行递归环、非逃逸视图禁止入字段、冷态零堆穿透、复合线性禁入容器、256KB 栈上限检验
     for &mid in &ordered_mod_ids {
@@ -622,12 +636,18 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
         checker.switch_module(&pm.display_path, pm.scope.clone());
         checker.validate_module_types_post_sigs(&pm.program);
     }
-    // 6d. 检查全部模块的函数体与状态机规则
+    // 6d. 检查全部模块的函数体、impl 方法体与状态机规则
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
         checker.switch_module(&pm.display_path, pm.scope.clone());
         checker.check_module_bodies(&pm.program);
     }
+    // 6e. 排空编译期泛型单态化工作表
+    let mod_table: Vec<(usize, String, ModuleScope, &Program)> = parsed_modules
+        .iter()
+        .map(|pm| (pm.mod_id, pm.display_path.clone(), pm.scope.clone(), &pm.program))
+        .collect();
+    checker.run_monomorphization(&mod_table, &mut next_expr_id);
 
     diags.extend(checker.diags);
     let info = checker.info;
@@ -1094,6 +1114,14 @@ fn audit_visibility_leaks(
                             refs.push(ek.clone());
                         }
                     }
+                    if let Some(gdef) = info.generic_fns.get(&key) {
+                        for tp in &gdef.type_params {
+                            refs.push(tp.bound_trait.clone());
+                            if let Some((_, ref aty)) = tp.assoc_eq {
+                                collect_ty_ref_keys(aty, &mut refs);
+                            }
+                        }
+                    }
                     if let Some(reads) = info.fn_reads.get(&key) {
                         for sk in reads {
                             refs.push(sk.clone());
@@ -1109,6 +1137,69 @@ fn audit_visibility_leaks(
                         all_item_meta,
                         diags,
                     );
+                }
+                Item::Trait(t) if vis_rank(t.vis) > 0 => {
+                    let key = format!("{}{}", pm.key_prefix, t.name);
+                    if let Some(td) = info.traits.get(&key) {
+                        let mut refs = Vec::new();
+                        for m in td.methods.values() {
+                            for pt in &m.params {
+                                collect_ty_ref_keys(pt, &mut refs);
+                            }
+                            collect_ty_ref_keys(&m.ret_ty, &mut refs);
+                            for r in &m.reads {
+                                refs.push(r.clone());
+                            }
+                            for ek in &m.effects {
+                                refs.push(ek.clone());
+                            }
+                        }
+                        check_leaks_against(
+                            &t.name,
+                            t.vis,
+                            &refs,
+                            &pm.display_path,
+                            t.span,
+                            info,
+                            all_item_meta,
+                            diags,
+                        );
+                    }
+                }
+                Item::Impl(im) => {
+                    // `impl` 的关联类型绑定须满足 `vis(AssocTy) >= min_vis(Trait, TargetType)`（闭环 Major-02 / T1-11）
+                    let mut target_keys = Vec::new();
+                    if let Some((_, im_def)) = info
+                        .impls
+                        .iter()
+                        .find(|(_, d)| d.ast_loc == Some((pm.mod_id, pm.program.items.iter().position(|it| std::ptr::eq(it, item)).unwrap_or(usize::MAX))))
+                    {
+                        let trait_vis = all_item_meta
+                            .get(&im_def.trait_key)
+                            .map_or(Visibility::Pub, |m| m.vis);
+                        collect_ty_ref_keys(&im_def.target_ty, &mut target_keys);
+                        let target_vis = target_keys
+                            .iter()
+                            .filter_map(|k| all_item_meta.get(k).map(|m| m.vis))
+                            .fold(Visibility::Pub, min_vis);
+                        let limit = min_vis(trait_vis, target_vis);
+                        if vis_rank(limit) > 0 {
+                            let mut assoc_refs = Vec::new();
+                            for aty in im_def.assoc_types.values() {
+                                collect_ty_ref_keys(aty, &mut assoc_refs);
+                            }
+                            check_leaks_against(
+                                &im.label,
+                                limit,
+                                &assoc_refs,
+                                &pm.display_path,
+                                im.span,
+                                info,
+                                all_item_meta,
+                                diags,
+                            );
+                        }
+                    }
                 }
                 Item::Struct(s) if vis_rank(s.vis) > 0 => {
                     let key = format!("{}{}", pm.key_prefix, s.name);
@@ -1254,7 +1345,7 @@ fn aggregate_and_verify_pkg_effects(
     all_item_meta: &HashMap<String, ItemMeta>,
     diags: &mut Vec<Diagnostic>,
 ) -> HashMap<usize, Vec<String>> {
-    // 1. 按包收集自身所有函数签名 `uses [...]` 中声明的规范效应 ID
+    // 1. 按包收集自身所有函数签名及 `impl` 方法 `uses [...]` 中声明的规范效应 ID（闭环 Major-02 / T1-11）
     let mut direct_effs: HashMap<usize, BTreeSet<String>> = HashMap::new();
     for pm in parsed_modules {
         let entry = direct_effs.entry(pm.pkg_id).or_default();
@@ -1270,6 +1361,19 @@ fn aggregate_and_verify_pkg_effects(
                             entry.insert(id.clone());
                         }
                     }
+                }
+            }
+        }
+    }
+    for im_def in info.impls.values() {
+        let entry = direct_effs.entry(im_def.pkg_id).or_default();
+        for m in im_def.methods.values() {
+            for ek in &m.effects {
+                if let Some(id) = all_item_meta
+                    .get(ek)
+                    .and_then(|meta| meta.canonical_effect_id.as_ref())
+                {
+                    entry.insert(id.clone());
                 }
             }
         }

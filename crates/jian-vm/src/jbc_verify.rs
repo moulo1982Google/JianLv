@@ -1069,7 +1069,12 @@ impl<'a> Verifier<'a> {
                         self.reg_ty(f, dst, pc),
                         self.reg_ty(f, a, pc),
                     ) {
-                        if dt != at || matches!(dt, RegTy::I128Lo | RegTy::I128Hi) || dt.ptr_layout().is_some() {
+                        let allow_mut_ptr_mov =
+                            self.m.format_minor >= 3 && matches!(dt, RegTy::MutPtr(_));
+                        if dt != at
+                            || matches!(dt, RegTy::I128Lo | RegTy::I128Hi)
+                            || (dt.ptr_layout().is_some() && !allow_mut_ptr_mov)
+                        {
                             self.err_inst(
                                 "E_JBC_TYPE_MISMATCH",
                                 &fname,

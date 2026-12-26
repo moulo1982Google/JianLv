@@ -12,12 +12,16 @@ use crate::checker_scope::{
     is_forbidden_hotfix_effect_name, merge_move_maps, ItemMeta, ModuleScope, MoveState, SymKind,
     ViewKind,
 };
+use crate::checker_trait::{
+    max_ast_id_in_program, register_builtin_trait_meta, register_builtin_traits, PendingMonoTask,
+};
 use crate::diag::{Diagnostic, Span};
 use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumDef, EnumVariantDef, EnumVariantDefKind,
-    FixedLitError, FoldedConst, IntWidth, OwnershipKind, ResolvedPathTarget, StateBlockDef,
-    StateMachineDef, StructDef, Ty, TypeInfo, UnitDef, MAX_CONTAINER_CAP, MAX_FIXED_SCALE,
-    MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD, MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
+    FixedLitError, FoldedConst, GenericFnParamDef, IntWidth, IterMethodOp, IterPipeKind,
+    OwnershipKind, ResolvedMethodTarget, ResolvedPathTarget, StateBlockDef, StateMachineDef,
+    StructDef, Ty, TypeInfo, UnitDef, MAX_CONTAINER_CAP, MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD,
+    MAX_FIXED_SCALE, MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -44,6 +48,7 @@ pub fn new_builtin_type_info() -> TypeInfo {
     console_methods.insert("print".to_string(), (vec![Ty::Str], Ty::i64()));
     info.effect_sigs
         .insert("Console".to_string(), console_methods);
+    register_builtin_traits(&mut info);
     info
 }
 
@@ -76,6 +81,8 @@ pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, 
         },
     );
 
+    register_builtin_trait_meta(&mut scope.item_meta);
+
     let mut import_diags = Vec::new();
     for imp in &prog.imports {
         if crate::std_host::is_std_host_import(imp) {
@@ -93,9 +100,15 @@ pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, 
     let mut c = Checker::new(file, info, scope);
     c.diags.extend(import_diags);
     c.collect_module_type_names(prog);
-    c.collect_module_sigs(prog);
+    c.collect_module_trait_sigs(prog);
+    c.collect_module_sigs(0, prog);
+    c.collect_module_impls(0, prog);
     c.validate_module_types_post_sigs(prog);
     c.check_module_bodies(prog);
+    let mut next_expr_id = max_ast_id_in_program(prog) + 1;
+    let scope_snap = c.scope.clone();
+    let mod_table = [(0usize, file.to_string(), scope_snap, prog)];
+    c.run_monomorphization(&mod_table, &mut next_expr_id);
     (c.diags, c.info)
 }
 
@@ -110,6 +123,7 @@ pub(crate) struct VarEntry {
     pub(crate) var_id: usize,
     pub(crate) ty: Ty,
     pub(crate) mutable: bool,
+    pub(crate) is_borrowed_self: bool,
     pub(crate) scope_depth: usize,
     /// 若该变量携带 `Slice<T>`、`Option<Slice<T>>` 或 `StateView<S>`，记录其底层根变量及声明作用域深度。
     pub(crate) slice_roots: SliceRoots,
@@ -162,6 +176,18 @@ pub(crate) struct Checker {
     pub(crate) loop_outer_live_stack: Vec<Vec<(usize, String)>>,
     /// 循环嵌套栈：每层收集 `break` 路径离开循环时的 `move_states` 快照。
     pub(crate) loop_break_moves_stack: Vec<Vec<HashMap<usize, MoveState>>>,
+    /// Step 3B：特征/实现/泛型与单态化上下文状态。
+    pub(crate) current_trait_key: Option<String>,
+    pub(crate) current_trait_assocs: HashSet<String>,
+    pub(crate) current_self_ty: Option<Ty>,
+    pub(crate) current_self_assocs: BTreeMap<String, Ty>,
+    pub(crate) current_type_params: HashMap<String, GenericFnParamDef>,
+    pub(crate) current_type_subst: HashMap<String, Ty>,
+    pub(crate) current_assoc_subst: HashMap<(String, String), Ty>,
+    pub(crate) current_mono_pinned_traits: HashMap<usize, String>,
+    pub(crate) current_mono_depth: usize,
+    pub(crate) mono_queue: VecDeque<PendingMonoTask>,
+    pub(crate) enqueued_mono_keys: HashSet<String>,
 }
 
 pub(crate) fn is_reserved_type_name(name: &str) -> bool {
@@ -193,6 +219,13 @@ pub(crate) fn is_reserved_type_name(name: &str) -> bool {
             | "StateView"
             | "Fixed"
             | "Never"
+            | "Self"
+            | "Iterator"
+            | "Eq"
+            | "Clone"
+            | "Debug"
+            | "Bytes"
+            | "Json"
     )
 }
 
@@ -210,6 +243,17 @@ impl Checker {
             move_states: HashMap::new(),
             loop_outer_live_stack: Vec::new(),
             loop_break_moves_stack: Vec::new(),
+            current_trait_key: None,
+            current_trait_assocs: HashSet::new(),
+            current_self_ty: None,
+            current_self_assocs: BTreeMap::new(),
+            current_type_params: HashMap::new(),
+            current_type_subst: HashMap::new(),
+            current_assoc_subst: HashMap::new(),
+            current_mono_pinned_traits: HashMap::new(),
+            current_mono_depth: 0,
+            mono_queue: VecDeque::new(),
+            enqueued_mono_keys: HashSet::new(),
         }
     }
 
@@ -219,7 +263,7 @@ impl Checker {
         self.type_names.clear();
     }
 
-    fn register_type_name(&mut self, name: &str, span: Span) -> bool {
+    pub(crate) fn register_type_name(&mut self, name: &str, span: Span) -> bool {
         if is_reserved_type_name(name) {
             self.diags.push(
                 Diagnostic::error_key(
@@ -482,13 +526,43 @@ impl Checker {
                         });
                     }
                 }
+                Item::Effect(e) => {
+                    let key = self.scope.canonicalize_local(&e.name);
+                    if e.name == "Console" || self.info.effect_sigs.contains_key(&key) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DUP_EFFECT",
+                                "E_DUP_EFFECT.msg",
+                                &self.file,
+                                e.span,
+                            )
+                            .with_arg("name", &e.name)
+                            .with_symbol(&e.name),
+                        );
+                        continue;
+                    }
+                    self.info.effect_sigs.insert(key.clone(), HashMap::new());
+                    if !self.scope.is_multi_module {
+                        self.register_item_meta(ItemMeta {
+                            canonical_key: key,
+                            def_name: e.name.clone(),
+                            kind: SymKind::Effect,
+                            pkg_id: self.scope.pkg_id,
+                            mod_id: self.scope.mod_id,
+                            vis: e.vis,
+                            forbidden_in_hotfix: is_forbidden_hotfix_effect_name(&e.name),
+                            canonical_effect_id: Some(e.name.clone()),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
+        self.collect_module_trait_names(prog);
     }
 
     /// 阶段 1b：解析当前模块的 `struct`/`state`/`enum`/`state machine`/`effect`/`fn` 签名。
-    pub(crate) fn collect_module_sigs(&mut self, prog: &Program) {
+    pub(crate) fn collect_module_sigs(&mut self, mod_id: usize, prog: &Program) {
         // 1. 填充 struct / state / enum / state machine 字段类型
         for item in &prog.items {
             match item {
@@ -683,21 +757,12 @@ impl Checker {
             }
         }
 
-        // 2a. 先收集全部 effect 签名（保证同模块函数前向引用局部 effect 时零顺序依赖）
+        // 2a. 填充全部 effect 方法签名（名称占位已在阶段 1a 预注册，确保 trait/fn 前向引用零顺序依赖）
+        let mut seen_effects: HashSet<String> = HashSet::new();
         for item in &prog.items {
             if let Item::Effect(e) = item {
                 let key = self.scope.canonicalize_local(&e.name);
-                if e.name == "Console" || self.info.effect_sigs.contains_key(&key) {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_DUP_EFFECT",
-                            "E_DUP_EFFECT.msg",
-                            &self.file,
-                            e.span,
-                        )
-                        .with_arg("name", &e.name)
-                        .with_symbol(&e.name),
-                    );
+                if e.name == "Console" || !seen_effects.insert(key.clone()) {
                     continue;
                 }
                 if self.scope.module_kind == ModuleKind::Hotfix
@@ -746,24 +811,12 @@ impl Checker {
                         methods.insert(m.name.clone(), (p_tys, ret_ty));
                     }
                 }
-                self.info.effect_sigs.insert(key.clone(), methods);
-                if !self.scope.is_multi_module {
-                    self.register_item_meta(ItemMeta {
-                        canonical_key: key,
-                        def_name: e.name.clone(),
-                        kind: SymKind::Effect,
-                        pkg_id: self.scope.pkg_id,
-                        mod_id: self.scope.mod_id,
-                        vis: e.vis,
-                        forbidden_in_hotfix: is_forbidden_hotfix_effect_name(&e.name),
-                        canonical_effect_id: Some(e.name.clone()),
-                    });
-                }
+                self.info.effect_sigs.insert(key, methods);
             }
         }
 
-        // 2b. 收集全部函数签名、`reads [...]` 与 `uses [...]`（含高危效应与重复校验）
-        for item in &prog.items {
+        // 2b. 收集全部函数签名、`reads [...]` 与 `uses [...]`（含泛型函数、高危效应与重复校验）
+        for (item_idx, item) in prog.items.iter().enumerate() {
             if let Item::Fn(f) = item {
                 let key = self.scope.canonicalize_local(&f.name);
                 if self.info.fn_sigs.contains_key(&key) {
@@ -772,6 +825,10 @@ impl Checker {
                             .with_arg("name", &f.name)
                             .with_symbol(&f.name),
                     );
+                    continue;
+                }
+                if !f.type_params.is_empty() {
+                    let _ = self.collect_generic_fn_sig(mod_id, item_idx, f, &key);
                     continue;
                 }
                 if f.is_async {
@@ -1187,19 +1244,20 @@ impl Checker {
                 _ => {}
             }
         }
+        self.check_module_impl_bodies(prog);
     }
 
-    fn alloc_var_id(&mut self) -> usize {
+    pub(crate) fn alloc_var_id(&mut self) -> usize {
         let id = self.next_var_id;
         self.next_var_id += 1;
         id
     }
 
-    fn visible_var_ids(env: &HashMap<String, VarEntry>) -> HashMap<String, usize> {
+    pub(crate) fn visible_var_ids(env: &HashMap<String, VarEntry>) -> HashMap<String, usize> {
         env.iter().map(|(k, v)| (k.clone(), v.var_id)).collect()
     }
 
-    fn ctx_with_extra_exprs<'a>(
+    pub(crate) fn ctx_with_extra_exprs<'a>(
         &self,
         ctx: &CheckCtx<'a>,
         env: &HashMap<String, VarEntry>,
@@ -1722,6 +1780,93 @@ impl Checker {
         range: Option<&(ScalarBound, ScalarBound)>,
         span: Span,
     ) -> Option<Ty> {
+        // 0. 优先解析 `Self` / `Self::Assoc`、单态化替换 `T`/`T::Assoc` 及泛型类型参数 `T`/`T::Assoc`
+        if segments.len() == 1 {
+            let name = &segments[0];
+            if name == "Self" {
+                if let Some(ref st) = self.current_self_ty {
+                    if range.is_some() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_RANGE",
+                                "E_INVALID_RANGE.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("min", "?")
+                            .with_arg("max", "?")
+                            .with_hint_key("E_INVALID_RANGE.hint"),
+                        );
+                    }
+                    return Some(st.clone());
+                }
+            }
+            if let Some(sub) = self.current_type_subst.get(name).cloned() {
+                return Some(sub);
+            }
+            if let Some(tp) = self.current_type_params.get(name).cloned() {
+                if range.is_some() {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_INVALID_RANGE",
+                            "E_INVALID_RANGE.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("min", "?")
+                        .with_arg("max", "?")
+                        .with_hint_key("E_INVALID_RANGE.hint"),
+                    );
+                }
+                return Some(Ty::TypeParam {
+                    name: tp.name,
+                    bound_trait: tp.bound_trait,
+                    assoc_eq: tp.assoc_eq.map(|(k, t)| (k, Box::new(t))),
+                });
+            }
+        } else if segments.len() == 2 {
+            let head = &segments[0];
+            let assoc = &segments[1];
+            if head == "Self" {
+                if let Some(aty) = self.current_self_assocs.get(assoc).cloned() {
+                    return Some(aty);
+                }
+                if self.current_trait_assocs.contains(assoc) {
+                    return Some(Ty::AssocProj {
+                        param: "Self".to_string(),
+                        trait_key: self.current_trait_key.clone().unwrap_or_default(),
+                        assoc: assoc.clone(),
+                    });
+                }
+            }
+            if let Some(aty) = self
+                .current_assoc_subst
+                .get(&(head.clone(), assoc.clone()))
+                .cloned()
+            {
+                return Some(aty);
+            }
+            if let Some(tp) = self.current_type_params.get(head).cloned() {
+                if let Some((ref an, ref aty)) = tp.assoc_eq {
+                    if an == assoc {
+                        return Some(aty.clone());
+                    }
+                }
+                let has_assoc = self
+                    .info
+                    .traits
+                    .get(&tp.bound_trait)
+                    .is_some_and(|td| td.assoc_types.contains(assoc));
+                if has_assoc {
+                    return Some(Ty::AssocProj {
+                        param: tp.name,
+                        trait_key: tp.bound_trait,
+                        assoc: assoc.clone(),
+                    });
+                }
+            }
+        }
+
         // 1. 单段内置标量（Int/I8..U64/Bps/内置定点 Price/Qty/Notional）
         if segments.len() == 1 {
             let name = &segments[0];
@@ -1896,7 +2041,7 @@ impl Checker {
         })
     }
 
-    fn resolve_type(&mut self, tr: &TypeRef, fallback_span: Span, check_size: bool) -> Option<Ty> {
+    pub(crate) fn resolve_type(&mut self, tr: &TypeRef, fallback_span: Span, check_size: bool) -> Option<Ty> {
         let ty = match tr {
             TypeRef::Unit => Ty::Unit,
             TypeRef::Bool => Ty::Bool,
@@ -2069,11 +2214,6 @@ impl Checker {
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
-        self.rebound_slice_roots.clear();
-        self.move_states.clear();
-        self.loop_outer_live_stack.clear();
-        self.loop_break_moves_stack.clear();
-
         let fn_key = self.scope.canonicalize_local(&f.name);
         let (param_tys, ret_ty, eff_list) = self
             .info
@@ -2081,16 +2221,41 @@ impl Checker {
             .get(&fn_key)
             .cloned()
             .unwrap_or_else(|| (vec![], Ty::Unit, vec![]));
-        let allowed_effects: HashSet<String> = eff_list.into_iter().collect();
+        let reads_list = self.info.fn_reads.get(&fn_key).cloned().unwrap_or_default();
 
-        let allowed_reads: HashSet<String> = self
-            .info
-            .fn_reads
-            .get(&fn_key)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let is_generic = !f.type_params.is_empty();
+        if is_generic {
+            if let Some(gdef) = self.info.generic_fns.get(&fn_key).cloned() {
+                self.current_type_params = gdef
+                    .type_params
+                    .into_iter()
+                    .map(|tp| (tp.name.clone(), tp))
+                    .collect();
+            }
+        }
+        self.check_fn_with_explicit_sig(f, &fn_key, &param_tys, &ret_ty, &reads_list, &eff_list);
+        if is_generic {
+            self.current_type_params.clear();
+        }
+    }
+
+    pub(crate) fn check_fn_with_explicit_sig(
+        &mut self,
+        f: &FnDecl,
+        _fn_key: &str,
+        param_tys: &[Ty],
+        ret_ty: &Ty,
+        reads_list: &[String],
+        eff_list: &[String],
+    ) {
+        self.rebound_slice_roots.clear();
+        self.move_states.clear();
+        self.loop_outer_live_stack.clear();
+        self.loop_break_moves_stack.clear();
+
+        let allowed_effects: HashSet<String> = eff_list.iter().cloned().collect();
+        let allowed_reads: HashSet<String> = reads_list.iter().cloned().collect();
+        let ret_ty = ret_ty.clone();
 
         if f.is_async {
             for (p, pty) in f.params.iter().zip(param_tys.iter()) {
@@ -2123,7 +2288,7 @@ impl Checker {
 
         let mut env: HashMap<String, VarEntry> = HashMap::new();
         let mut init_active_slices: HashMap<usize, (String, ViewKind, SliceRoots)> = HashMap::new();
-        for (p, ty) in f.params.iter().zip(param_tys) {
+        for (p, ty) in f.params.iter().zip(param_tys.iter().cloned()) {
             let vid = self.alloc_var_id();
             let roots = if let Some(vk) = self.type_view_kind(&ty) {
                 let r = vec![(vid, p.name.clone(), 0)];
@@ -2139,7 +2304,8 @@ impl Checker {
                     VarEntry {
                         var_id: vid,
                         ty,
-                        mutable: false,
+                        mutable: p.mutable,
+                        is_borrowed_self: false,
                         scope_depth: 0,
                         slice_roots: roots,
                     },
@@ -2227,6 +2393,7 @@ impl Checker {
                 var_id: res_vid,
                 ty: ret_ty.clone(),
                 mutable: false,
+                is_borrowed_self: false,
                 scope_depth: 0,
                 slice_roots: vec![],
             },
@@ -2299,7 +2466,7 @@ impl Checker {
     /// 返回 `(guaranteed_return, diverges_block)`：
     /// - `guaranteed_return`：全路径必以 `return` 退出函数（`break`/`continue` 不计入）；
     /// - `diverges_block`：全路径必跳转离开当前块（含 `return` / `break` / `continue` / `Never`，供 `ValueBlock` 定型为 `Ty::Never`）。
-    fn check_stmts(
+    pub(crate) fn check_stmts(
         &mut self,
         stmts: &[Stmt],
         tail: Option<&Expr>,
@@ -2390,6 +2557,7 @@ impl Checker {
                                     var_id: vid,
                                     ty: rty,
                                     mutable: *mutable,
+                                    is_borrowed_self: false,
                                     scope_depth: stmt_ctx.scope_depth,
                                     slice_roots: val_roots,
                                 },
@@ -2591,6 +2759,7 @@ impl Checker {
                                 var_id: vid,
                                 ty: iter_ty,
                                 mutable: false,
+                                is_borrowed_self: false,
                                 scope_depth: loop_ctx.scope_depth,
                                 slice_roots: vec![],
                             },
@@ -2649,16 +2818,24 @@ impl Checker {
                     let mut iter_ctx = stmt_ctx.clone();
                     iter_ctx.future_reads.extend(loop_body_reads);
                     let mut elem_ty = Ty::i64();
-                    // 迭代借用容器而不消费它
+                    // 容器（Array/Slice/RingBuf）借用迭代不消费；拥有型一等值迭代器直接消费驱动
+                    let is_owned_iter_place = self
+                        .peek_place_ty(iter, env, &iter_ctx)
+                        .is_some_and(|pt| match pt.strip_refinement() {
+                            Ty::Iter(p) => !p.is_borrowed(),
+                            other => self.type_implements_trait("Iterator", &other),
+                        });
                     if let Some((ity, roots)) =
-                        self.check_expr_borrowed(iter, env, &iter_ctx, None)
+                        self.check_expr_mode(iter, env, &iter_ctx, None, is_owned_iter_place)
                     {
-                        for (rvid, _, _) in roots {
-                            if rvid != 0 {
-                                loop_ctx.for_frozen_roots.insert(rvid);
+                        for (rvid, _, _) in &roots {
+                            if *rvid != 0 {
+                                loop_ctx.for_frozen_roots.insert(*rvid);
                             }
                         }
-                        if matches!(ity, Ty::Slice(_)) {
+                        if matches!(ity, Ty::Slice(_))
+                            || matches!(&ity, Ty::Iter(p) if p.is_borrowed())
+                        {
                             loop_ctx.in_slice_for_loop = true;
                         }
                         match ity {
@@ -2676,18 +2853,28 @@ impl Checker {
                                 }
                                 elem_ty = *et;
                             }
+                            Ty::Iter(pipe) => {
+                                if !pipe.is_borrowed() {
+                                    self.register_owned_iter_recursive(&pipe);
+                                }
+                                elem_ty = pipe.item_ty();
+                            }
                             other => {
-                                self.diags.push(
-                                    Diagnostic::error_key(
-                                        "E_TYPE_MISMATCH",
-                                        "E_TYPE_MISMATCH.assign.msg",
-                                        &self.file,
-                                        *span,
-                                    )
-                                    .with_arg("context", "for iterator")
-                                    .with_arg("expected", "Array | Slice | RingBuf")
-                                    .with_arg("found", self.fmt_ty(&other)),
-                                );
+                                if let Some(pipe) = self.extract_iter_pipe(&other) {
+                                    elem_ty = pipe.item_ty();
+                                } else {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_TYPE_MISMATCH",
+                                            "E_TYPE_MISMATCH.assign.msg",
+                                            &self.file,
+                                            *span,
+                                        )
+                                        .with_arg("context", "for iterator")
+                                        .with_arg("expected", "Array | Slice | RingBuf | Iterator")
+                                        .with_arg("found", self.fmt_ty(&other)),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2716,6 +2903,7 @@ impl Checker {
                                 var_id: vid,
                                 ty: elem_ty,
                                 mutable: false,
+                                is_borrowed_self: false,
                                 scope_depth: loop_ctx.scope_depth,
                                 slice_roots: vec![],
                             },
@@ -2804,11 +2992,13 @@ impl Checker {
                     guaranteed_return = true;
                     diverges_block = true;
                 }
-                Stmt::Expr { value, .. } => {
+                Stmt::Expr { value, span } => {
                     if let Some((vty, _)) = self.check_expr(value, env, &stmt_ctx, None) {
                         if vty == Ty::Never {
                             guaranteed_return = true;
                             diverges_block = true;
+                        } else {
+                            self.warn_if_unused_iterator(&vty, *span);
                         }
                     }
                 }
@@ -2858,6 +3048,7 @@ impl Checker {
                     then_ret = true;
                     then_div = true;
                 } else {
+                    self.warn_if_unused_iterator(&tty, tail.span);
                     self.check_assignable(&Ty::Unit, &tty, tail, tail.span, "if stmt");
                 }
             }
@@ -2881,6 +3072,7 @@ impl Checker {
                             eret = true;
                             ediv = true;
                         } else {
+                            self.warn_if_unused_iterator(&ety, tail.span);
                             self.check_assignable(&Ty::Unit, &ety, tail, tail.span, "if stmt");
                         }
                     }
@@ -2918,6 +3110,9 @@ impl Checker {
             ExprKind::Ident(name) => env
                 .get(name)
                 .map(|e| (e.var_id, name.clone(), e.scope_depth)),
+            ExprKind::SelfVal => env
+                .get("self")
+                .map(|e| (e.var_id, "self".to_string(), e.scope_depth)),
             ExprKind::StateField { field } => ctx
                 .state_field_vids
                 .and_then(|m| m.get(field))
@@ -2934,7 +3129,7 @@ impl Checker {
     }
 
     /// 只读前瞻左值路径的期望类型（不求值下标表达式、不产出诊断），用于赋值双向传播与 `match` 读写预判。
-    fn peek_place_ty(
+    pub(crate) fn peek_place_ty(
         &self,
         expr: &Expr,
         env: &HashMap<String, VarEntry>,
@@ -2942,6 +3137,7 @@ impl Checker {
     ) -> Option<Ty> {
         match &expr.kind {
             ExprKind::Ident(name) => env.get(name).map(|e| e.ty.clone()),
+            ExprKind::SelfVal => env.get("self").map(|e| e.ty.clone()),
             ExprKind::StateField { field } => {
                 ctx.state_fields.and_then(|(_, fs)| fs.get(field).cloned())
             }
@@ -2976,7 +3172,7 @@ impl Checker {
 
     /// 校验赋值目标或可变方法接收者：必须为 `let mut` 为根、不穿越 `StateView`/`Slice`，且未被活跃视图、`for` 迭代或同表达式借用冻结。
     /// `allow_whole_var_revive` 为 `true` 时，裸变量整体赋值允许覆盖已 Move 变量（并由调用方复活）。
-    fn check_lvalue_mutable(
+    pub(crate) fn check_lvalue_mutable(
         &mut self,
         target: &Expr,
         env: &HashMap<String, VarEntry>,
@@ -2984,7 +3180,7 @@ impl Checker {
         live_reads: &HashSet<usize>,
         allow_whole_var_revive: bool,
     ) -> (Option<Ty>, bool) {
-        let is_bare_ident = matches!(target.kind, ExprKind::Ident(_));
+        let is_bare_ident = matches!(target.kind, ExprKind::Ident(_) | ExprKind::SelfVal);
         let Some((ty, crossed_view, root_info_opt)) = self.inspect_place(target, env, ctx) else {
             return (None, false);
         };
@@ -3136,6 +3332,23 @@ impl Checker {
         ctx: &CheckCtx<'_>,
     ) -> PlaceInspectRes {
         match &expr.kind {
+            ExprKind::SelfVal => {
+                let Some(entry) = env.get("self") else {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_IDENT",
+                            "E_UNKNOWN_IDENT.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("name", "self")
+                        .with_symbol("self"),
+                    );
+                    return None;
+                };
+                self.info.expr_tys.insert(expr.id, entry.ty.clone());
+                Some((entry.ty.clone(), None, Some((entry.var_id, "self".to_string()))))
+            }
             ExprKind::Ident(name) => {
                 let Some(entry) = env.get(name) else {
                     self.diags.push(
@@ -3269,7 +3482,7 @@ impl Checker {
     }
 
     /// 判断表达式是否为纯无后缀整数字面量或其纯算术/取负树（支撑双向整型上下文推导）。
-    fn is_contextual_int_expr(expr: &Expr) -> bool {
+    pub(crate) fn is_contextual_int_expr(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::IntLit { suffix: None, .. } => true,
             ExprKind::Unary {
@@ -3674,7 +3887,7 @@ impl Checker {
         Some(result.map(|t| (t, vec![])))
     }
 
-    fn check_assignable(
+    pub(crate) fn check_assignable(
         &mut self,
         expected: &Ty,
         found: &Ty,
@@ -4026,7 +4239,7 @@ impl Checker {
         }
     }
 
-    fn check_expr(
+    pub(crate) fn check_expr(
         &mut self,
         expr: &Expr,
         env: &HashMap<String, VarEntry>,
@@ -4036,7 +4249,7 @@ impl Checker {
         self.check_expr_mode(expr, env, ctx, expected, true)
     }
 
-    fn check_expr_borrowed(
+    pub(crate) fn check_expr_borrowed(
         &mut self,
         expr: &Expr,
         env: &HashMap<String, VarEntry>,
@@ -4176,9 +4389,26 @@ impl Checker {
                 let fty = self.resolve_field_access(&bty, field, expr.span)?;
                 let rooted_in_view =
                     matches!(bty, Ty::StateView(_)) || self.expr_is_rooted_in_state_view(base, env);
+                let rooted_in_borrowed_self = self
+                    .expr_root_var(base, env, ctx)
+                    .and_then(|(_, rname, _)| env.get(&rname))
+                    .is_some_and(|e| e.is_borrowed_self);
                 if consume {
                     if fty.ownership_kind(self.tables()).is_move() {
-                        if rooted_in_view {
+                        if rooted_in_borrowed_self {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_MOVE_OUT_OF_BORROWED_SELF",
+                                    "E_MOVE_OUT_OF_BORROWED_SELF.msg",
+                                    &self.file,
+                                    expr.span,
+                                )
+                                .with_arg(
+                                    "detail",
+                                    format!("cannot move field `{}` out of read-only `self`", Self::format_place_label(expr)),
+                                ),
+                            );
+                        } else if rooted_in_view {
                             self.diags.push(
                                 Diagnostic::error_key(
                                     "E_STATE_VIEW_IMMUTABLE",
@@ -4330,12 +4560,32 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::FnCall { callee, args, .. } => {
+            ExprKind::FnCall {
+                callee,
+                type_args,
+                args,
+            } => {
                 let before_diags = self.diags.len();
                 if let Some((fn_key, SymKind::Fn)) =
                     self.resolve_symbol_head(std::slice::from_ref(callee), expr.span)
                 {
-                    self.check_fn_call_resolved(expr.id, &fn_key, callee, args, expr.span, env, ctx)
+                    if self.info.generic_fns.contains_key(&fn_key) {
+                        self.check_generic_fn_call(
+                            expr.id, &fn_key, callee, type_args, args, expr.span, env, ctx,
+                        )
+                    } else {
+                        if !type_args.is_empty() {
+                            self.emit_invalid_path_type_args(
+                                callee,
+                                "no type arguments",
+                                type_args.len(),
+                                expr.span,
+                            );
+                        }
+                        self.check_fn_call_resolved(
+                            expr.id, &fn_key, callee, args, expr.span, env, ctx,
+                        )
+                    }
                 } else {
                     if self.diags.len() == before_diags {
                         self.diags.push(
@@ -4363,9 +4613,11 @@ impl Checker {
             ExprKind::PathCall {
                 path,
                 type_args,
+                turbofish,
                 args,
-                ..
-            } => self.check_path_call(expr.id, path, type_args, args, expr.span, env, ctx, expected),
+            } => self.check_path_call(
+                expr.id, path, type_args, turbofish, args, expr.span, env, ctx, expected,
+            ),
             ExprKind::PathStruct {
                 path,
                 type_args,
@@ -4705,8 +4957,26 @@ impl Checker {
                 ));
                 None
             }
-            ExprKind::SelfVal
-            | ExprKind::EmbedBytes { .. }
+            ExprKind::SelfVal => match env.get("self").cloned() {
+                Some(entry) => {
+                    self.check_var_use_or_move(expr.id, "self", &entry, expr.span, ctx, consume);
+                    Some((entry.ty, vec![]))
+                }
+                None => {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_IDENT",
+                            "E_UNKNOWN_IDENT.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("name", "self")
+                        .with_symbol("self"),
+                    );
+                    None
+                }
+            },
+            ExprKind::EmbedBytes { .. }
             | ExprKind::EmbedStr { .. }
             | ExprKind::Format { .. } => None,
         };
@@ -5273,6 +5543,27 @@ impl Checker {
             return Some((ret_ty, vec![]));
         }
 
+        // 1b. 受控括号区间 `(a..b).iter()` / `(a..=b).iter()` 入口（禁止裸区间或非 `.iter()` 调用）
+        if let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &receiver.kind
+        {
+            if method == "iter" {
+                return self.check_range_iter_entry(
+                    expr_id, start, end, *inclusive, args, span, env, ctx,
+                );
+            }
+            self.diags.push(Diagnostic::error_key(
+                "E_RANGE_REQUIRES_ITER",
+                "E_RANGE_REQUIRES_ITER.msg",
+                &self.file,
+                receiver.span,
+            ));
+            return None;
+        }
+
         // 2. 普通值方法调用（按可变 / 消费 / 只读借用分类处理 Move 与视图冻结）
         if ctx.direct_await_expr_id == Some(expr_id) {
             if method == "sleep" {
@@ -5297,14 +5588,82 @@ impl Checker {
                 );
             }
         }
-        let is_mutating_method = matches!(
+        let is_builtin_mutating = matches!(
             method,
             "set" | "push_overwrite" | "try_push" | "pop_front" | "clear"
         );
-        let is_consuming_method = matches!(method, "step" | "unwrap_or");
+        let probed_trait_mut = !is_builtin_mutating
+            && self.probe_method_receiver_mode(receiver, method, env, ctx)
+                == Some(ReceiverKind::MutSelf);
+        let is_mutating_method = is_builtin_mutating || probed_trait_mut;
+        let is_iter_consuming = matches!(
+            method,
+            "take"
+                | "skip"
+                | "step_by"
+                | "filter"
+                | "map"
+                | "chain"
+                | "count"
+                | "sum"
+                | "any"
+                | "all"
+                | "find"
+                | "fold"
+        ) && self.peek_place_ty(receiver, env, ctx).is_some_and(|pt| {
+            match pt.strip_refinement() {
+                Ty::Iter(p) => !p.is_borrowed(),
+                other => self.type_implements_trait("Iterator", &other),
+            }
+        });
+        let is_consuming_method = matches!(method, "step" | "unwrap_or") || is_iter_consuming;
         let mut args_ctx = ctx.clone();
         let mut already_aliased = false;
-        let (rty, r_roots) = if is_mutating_method {
+        let (rty, r_roots) = if is_mutating_method && Self::is_place_expr(receiver) {
+            // 对特征 `mut self` 左值接收者执行精化不变性硬锁（闭环 Critical-04）
+            if probed_trait_mut {
+                if let Some(orig) = self.peek_place_ty(receiver, env, ctx) {
+                    if orig.is_refined() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_TYPE_MISMATCH",
+                                "E_TYPE_MISMATCH.assign.msg",
+                                &self.file,
+                                receiver.span,
+                            )
+                            .with_arg(
+                                "context",
+                                format!("{method} (mut self refinement invariance)"),
+                            )
+                            .with_arg("expected", self.fmt_ty(&orig.strip_refinement()))
+                            .with_arg("found", self.fmt_ty(&orig)),
+                        );
+                        return None;
+                    }
+                }
+            }
+            let vis = Self::visible_var_ids(env);
+            let mut cur_reads = ctx.future_reads.clone();
+            for a in args {
+                collect_read_var_ids_in_expr(a, &vis, &mut cur_reads);
+            }
+            let (ty_opt, aliased) =
+                self.check_lvalue_mutable(receiver, env, ctx, &cur_reads, false);
+            already_aliased = aliased;
+            let ty = ty_opt?;
+            if let Some((rvid, rname, _)) = self.expr_root_var(receiver, env, ctx) {
+                args_ctx
+                    .temp_frozen_roots
+                    .push((rvid, rname, ViewKind::Slice));
+            }
+            (ty, vec![])
+        } else if is_mutating_method && !is_builtin_mutating {
+            // 独立临时右值上的特征 `mut self`（如 `Counter { n: 0 }.next()` / `(0..5).iter().next()`）
+            let recv_ctx = self.ctx_with_extra_exprs(ctx, env, args);
+            let (ty, roots) = self.check_expr(receiver, env, &recv_ctx, None)?;
+            self.freeze_if_slice(&mut args_ctx, &ty, &roots);
+            (ty, roots)
+        } else if is_mutating_method {
             let vis = Self::visible_var_ids(env);
             let mut cur_reads = ctx.future_reads.clone();
             for a in args {
@@ -5369,10 +5728,17 @@ impl Checker {
             }
         };
 
-        // 通用显式 `.clone()`：允许 ValueCopy / MoveCloneable（禁止 StateView/Slice 与 MoveLinear）
+        // 通用显式 `.clone()`：允许 ValueCopy / MoveCloneable 及受限泛型 `<T: Clone>`（禁止 StateView/Slice 与 MoveLinear）
         if method == "clone" {
             let _ = check_arity(self, 0);
-            if matches!(base_rty, Ty::StateView(_) | Ty::Slice(_)) {
+            if let Ty::TypeParam { ref bound_trait, .. } = base_rty {
+                if bound_trait == "Clone" {
+                    return Some((rty, vec![]));
+                }
+                self.emit_unknown_method(&base_rty, method, span);
+                return None;
+            }
+            if matches!(base_rty, Ty::StateView(_) | Ty::Slice(_) | Ty::Iter(_)) {
                 self.emit_unknown_method(&base_rty, method, span);
                 return None;
             }
@@ -5392,22 +5758,17 @@ impl Checker {
             return Some((rty, vec![]));
         }
 
-        let res = match base_rty.clone() {
+        // 先匹配内置固有方法（始终优先于点号 trait 方法）；未命中返回 `None` 后转入迭代器 / Trait 统一决议
+        let inherent_opt: Option<ExprCheckRes> = match base_rty.clone() {
             Ty::StateBlock(skey) => match method {
                 "as_view" => {
                     let _ = check_arity(self, 0);
                     let roots = self.derive_view_roots(receiver, env, ctx);
-                    Some((Ty::StateView(skey), roots))
+                    Some(Some((Ty::StateView(skey), roots)))
                 }
-                _ => {
-                    self.emit_unknown_method(&Ty::StateBlock(skey), method, span);
-                    None
-                }
+                _ => None,
             },
-            Ty::StateView(skey) => {
-                self.emit_unknown_method(&Ty::StateView(skey), method, span);
-                None
-            }
+            Ty::StateView(_) => None,
             Ty::StateMachine(sm_key) => match method {
                 "step" => {
                     if self.scope.module_kind == ModuleKind::Hotfix {
@@ -5429,22 +5790,19 @@ impl Checker {
                             self.check_assignable(&ev_ty, &aty, &args[0], args[0].span, "step");
                         }
                     }
-                    Some((
+                    Some(Some((
                         Ty::Result(
                             Box::new(Ty::StateMachine(sm_key.clone())),
                             Box::new(Ty::StateMachineError(sm_key)),
                         ),
                         vec![],
-                    ))
+                    )))
                 }
                 "is_terminal" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
-                _ => {
-                    self.emit_unknown_method(&Ty::StateMachine(sm_key), method, span);
-                    None
-                }
+                _ => None,
             },
             Ty::Int { width, .. } => {
                 let int_ty = Ty::Int { width, range: None };
@@ -5457,7 +5815,7 @@ impl Checker {
                                 self.check_assignable(&int_ty, &aty, &args[0], args[0].span, method);
                             }
                         }
-                        Some((Ty::Option(Box::new(int_ty)), vec![]))
+                        Some(Some((Ty::Option(Box::new(int_ty)), vec![])))
                     }
                     "saturating_add" | "saturating_sub" | "saturating_mul" | "min" | "max"
                     | "rem_euclid" => {
@@ -5468,20 +5826,17 @@ impl Checker {
                                 self.check_assignable(&int_ty, &aty, &args[0], args[0].span, method);
                             }
                         }
-                        Some((int_ty, vec![]))
+                        Some(Some((int_ty, vec![])))
                     }
                     "abs" if width.is_signed() => {
                         let _ = check_arity(self, 0);
-                        Some((Ty::Option(Box::new(int_ty)), vec![]))
+                        Some(Some((Ty::Option(Box::new(int_ty)), vec![])))
                     }
                     "saturating_abs" if width.is_signed() => {
                         let _ = check_arity(self, 0);
-                        Some((int_ty, vec![]))
+                        Some(Some((int_ty, vec![])))
                     }
-                    _ => {
-                        self.emit_unknown_method(&base_rty, method, span);
-                        None
-                    }
+                    _ => None,
                 }
             }
             Ty::Fixed { name, scale, .. } => {
@@ -5493,7 +5848,7 @@ impl Checker {
                 match method {
                     "raw" => {
                         let _ = check_arity(self, 0);
-                        Some((Ty::i64(), vec![]))
+                        Some(Some((Ty::i64(), vec![])))
                     }
                     "checked_add" | "checked_sub" => {
                         if check_arity(self, 1) {
@@ -5503,7 +5858,7 @@ impl Checker {
                                 self.check_assignable(&u_ty, &aty, &args[0], args[0].span, method);
                             }
                         }
-                        Some((Ty::Option(Box::new(u_ty)), vec![]))
+                        Some(Some((Ty::Option(Box::new(u_ty)), vec![])))
                     }
                     "saturating_add" | "saturating_sub" => {
                         if check_arity(self, 1) {
@@ -5513,29 +5868,26 @@ impl Checker {
                                 self.check_assignable(&u_ty, &aty, &args[0], args[0].span, method);
                             }
                         }
-                        Some((u_ty, vec![]))
+                        Some(Some((u_ty, vec![])))
                     }
                     "abs" => {
                         let _ = check_arity(self, 0);
-                        Some((Ty::Option(Box::new(u_ty)), vec![]))
+                        Some(Some((Ty::Option(Box::new(u_ty)), vec![])))
                     }
                     "saturating_abs" => {
                         let _ = check_arity(self, 0);
-                        Some((u_ty, vec![]))
+                        Some(Some((u_ty, vec![])))
                     }
-                    _ => {
-                        self.emit_unknown_method(&u_ty, method, span);
-                        None
-                    }
+                    _ => None,
                 }
             }
             Ty::Option(inner) => match method {
                 "is_some" | "is_none" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
                 "unwrap_or" => {
-                    let mut roots = r_roots;
+                    let mut roots = r_roots.clone();
                     if check_arity(self, 1) {
                         if let Some((aty, aroots)) =
                             self.check_expr(&args[0], env, &args_ctx, Some(&inner))
@@ -5544,27 +5896,45 @@ impl Checker {
                             roots.extend(aroots);
                         }
                     }
-                    Some((*inner, roots))
+                    Some(Some((*inner, roots)))
                 }
-                _ => {
-                    self.emit_unknown_method(&Ty::Option(inner), method, span);
-                    None
-                }
+                _ => None,
             },
-            Ty::Result(ok, err) => match method {
+            Ty::Result(_ok, _err) => match method {
                 "is_ok" | "is_err" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
-                _ => {
-                    self.emit_unknown_method(&Ty::Result(ok, err), method, span);
-                    None
-                }
+                _ => None,
             },
-            Ty::Array(elem, _) => match method {
+            Ty::Array(elem, cap) => match method {
                 "len" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::u64(), vec![]))
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "iter" => {
+                    let _ = check_arity(self, 0);
+                    if elem.ownership_kind(self.tables()).is_move() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_MOVE_OUT_OF_CONTAINER",
+                                "E_MOVE_OUT_OF_CONTAINER.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", self.fmt_ty(&elem)),
+                        );
+                    }
+                    let pipe = IterPipeKind::ArrayRef { elem, cap };
+                    self.info.resolved_methods.insert(
+                        expr_id,
+                        ResolvedMethodTarget::IterOp {
+                            op: IterMethodOp::EnterArray,
+                            pipe: pipe.clone(),
+                        },
+                    );
+                    let roots = self.derive_view_roots(receiver, env, ctx);
+                    Some(Some((Ty::Iter(Box::new(pipe)), roots)))
                 }
                 "get" => {
                     if check_arity(self, 1) {
@@ -5585,7 +5955,7 @@ impl Checker {
                             .with_arg("ty", self.fmt_ty(&elem)),
                         );
                     }
-                    Some((Ty::Option(elem), vec![]))
+                    Some(Some((Ty::Option(elem), vec![])))
                 }
                 "set" => {
                     if check_arity(self, 2) {
@@ -5601,12 +5971,12 @@ impl Checker {
                             self.check_assignable(&elem, &vty, &args[1], args[1].span, method);
                         }
                     }
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
                 "as_slice" => {
                     let _ = check_arity(self, 0);
                     let roots = self.derive_view_roots(receiver, env, ctx);
-                    Some((Ty::Slice(elem), roots))
+                    Some(Some((Ty::Slice(elem), roots)))
                 }
                 "slice" => {
                     if check_arity(self, 2) {
@@ -5620,21 +5990,30 @@ impl Checker {
                         }
                     }
                     let roots = self.derive_view_roots(receiver, env, ctx);
-                    Some((Ty::Option(Box::new(Ty::Slice(elem))), roots))
+                    Some(Some((Ty::Option(Box::new(Ty::Slice(elem))), roots)))
                 }
-                _ => {
-                    self.emit_unknown_method(&base_rty, method, span);
-                    None
-                }
+                _ => None,
             },
             Ty::Slice(elem) => match method {
                 "len" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::u64(), vec![]))
+                    Some(Some((Ty::u64(), vec![])))
                 }
                 "is_empty" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "iter" => {
+                    let _ = check_arity(self, 0);
+                    let pipe = IterPipeKind::SliceRef { elem };
+                    self.info.resolved_methods.insert(
+                        expr_id,
+                        ResolvedMethodTarget::IterOp {
+                            op: IterMethodOp::EnterSlice,
+                            pipe: pipe.clone(),
+                        },
+                    );
+                    Some(Some((Ty::Iter(Box::new(pipe)), r_roots.clone())))
                 }
                 "get" => {
                     if check_arity(self, 1) {
@@ -5655,7 +6034,7 @@ impl Checker {
                             .with_arg("ty", self.fmt_ty(&elem)),
                         );
                     }
-                    Some((Ty::Option(elem), vec![]))
+                    Some(Some((Ty::Option(elem), vec![])))
                 }
                 "slice" => {
                     if check_arity(self, 2) {
@@ -5668,21 +6047,18 @@ impl Checker {
                             }
                         }
                     }
-                    Some((Ty::Option(Box::new(Ty::Slice(elem))), r_roots))
+                    Some(Some((Ty::Option(Box::new(Ty::Slice(elem))), r_roots.clone())))
                 }
-                _ => {
-                    self.emit_unknown_method(&Ty::Slice(elem), method, span);
-                    None
-                }
+                _ => None,
             },
             Ty::FixedStr(cap) => match method {
                 "len" | "cap" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::u64(), vec![]))
+                    Some(Some((Ty::u64(), vec![])))
                 }
                 "is_empty" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
                 "byte_at" => {
                     if check_arity(self, 1) {
@@ -5692,17 +6068,17 @@ impl Checker {
                             self.check_assignable(&Ty::u64(), &aty, &args[0], args[0].span, method);
                         }
                     }
-                    Some((
+                    Some(Some((
                         Ty::Option(Box::new(Ty::Int {
                             width: IntWidth::U8,
                             range: None,
                         })),
                         vec![],
-                    ))
+                    )))
                 }
                 "to_ascii_uppercase" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::FixedStr(cap), vec![]))
+                    Some(Some((Ty::FixedStr(cap), vec![])))
                 }
                 "eq_str" => {
                     if check_arity(self, 1) {
@@ -5712,21 +6088,42 @@ impl Checker {
                             self.check_assignable(&Ty::Str, &aty, &args[0], args[0].span, method);
                         }
                     }
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
-                _ => {
-                    self.emit_unknown_method(&Ty::FixedStr(cap), method, span);
-                    None
-                }
+                _ => None,
             },
-            Ty::RingBuf(elem, _) => match method {
+            Ty::RingBuf(elem, cap) => match method {
                 "len" | "cap" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::u64(), vec![]))
+                    Some(Some((Ty::u64(), vec![])))
                 }
                 "is_empty" | "is_full" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "iter" => {
+                    let _ = check_arity(self, 0);
+                    if elem.ownership_kind(self.tables()).is_move() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_MOVE_OUT_OF_CONTAINER",
+                                "E_MOVE_OUT_OF_CONTAINER.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("ty", self.fmt_ty(&elem)),
+                        );
+                    }
+                    let pipe = IterPipeKind::RingBufRef { elem, cap };
+                    self.info.resolved_methods.insert(
+                        expr_id,
+                        ResolvedMethodTarget::IterOp {
+                            op: IterMethodOp::EnterRingBuf,
+                            pipe: pipe.clone(),
+                        },
+                    );
+                    let roots = self.derive_view_roots(receiver, env, ctx);
+                    Some(Some((Ty::Iter(Box::new(pipe)), roots)))
                 }
                 "get" => {
                     if check_arity(self, 1) {
@@ -5747,7 +6144,7 @@ impl Checker {
                             .with_arg("ty", self.fmt_ty(&elem)),
                         );
                     }
-                    Some((Ty::Option(elem), vec![]))
+                    Some(Some((Ty::Option(elem), vec![])))
                 }
                 "last" => {
                     let _ = check_arity(self, 0);
@@ -5762,11 +6159,11 @@ impl Checker {
                             .with_arg("ty", self.fmt_ty(&elem)),
                         );
                     }
-                    Some((Ty::Option(elem), vec![]))
+                    Some(Some((Ty::Option(elem), vec![])))
                 }
                 "pop_front" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Option(elem), vec![]))
+                    Some(Some((Ty::Option(elem), vec![])))
                 }
                 "push_overwrite" => {
                     if check_arity(self, 1) {
@@ -5776,7 +6173,7 @@ impl Checker {
                             self.check_assignable(&elem, &vty, &args[0], args[0].span, method);
                         }
                     }
-                    Some((Ty::Option(elem), vec![]))
+                    Some(Some((Ty::Option(elem), vec![])))
                 }
                 "try_push" => {
                     if check_arity(self, 1) {
@@ -5786,21 +6183,50 @@ impl Checker {
                             self.check_assignable(&elem, &vty, &args[0], args[0].span, method);
                         }
                     }
-                    Some((Ty::Bool, vec![]))
+                    Some(Some((Ty::Bool, vec![])))
                 }
                 "clear" => {
                     let _ = check_arity(self, 0);
-                    Some((Ty::Unit, vec![]))
+                    Some(Some((Ty::Unit, vec![])))
                 }
-                _ => {
-                    self.emit_unknown_method(&base_rty, method, span);
-                    None
-                }
+                _ => None,
             },
-            other => {
-                self.emit_unknown_method(&other, method, span);
-                None
-            }
+            _ => None,
+        };
+
+        let res = if let Some(inherent_res) = inherent_opt {
+            inherent_res
+        } else if matches!(
+            method,
+            "take"
+                | "skip"
+                | "step_by"
+                | "filter"
+                | "map"
+                | "chain"
+                | "next"
+                | "count"
+                | "sum"
+                | "any"
+                | "all"
+                | "find"
+                | "fold"
+        ) && (matches!(base_rty, Ty::Iter(_))
+            || (method != "next" && self.type_implements_trait("Iterator", &base_rty)))
+        {
+            self.check_iter_method_call(expr_id, &rty, r_roots, method, args, span, env, &args_ctx)
+        } else {
+            self.check_trait_dot_call(
+                expr_id,
+                receiver,
+                &rty,
+                method,
+                args,
+                span,
+                env,
+                &args_ctx,
+                is_mutating_method,
+            )
         };
         // 可变方法实参求值期间可能重绑了外部 mut 视图指向接收者，实参检毕后须实时复核活跃别名冲突
         if is_mutating_method && !already_aliased {
@@ -5817,7 +6243,7 @@ impl Checker {
         res
     }
 
-    fn emit_unknown_method(&mut self, ty: &Ty, method: &str, span: Span) {
+    pub(crate) fn emit_unknown_method(&mut self, ty: &Ty, method: &str, span: Span) {
         let ts = self.fmt_ty(ty);
         self.diags.push(
             Diagnostic::error_key("E_UNKNOWN_METHOD", "E_UNKNOWN_METHOD.msg", &self.file, span)
@@ -5945,6 +6371,7 @@ impl Checker {
         expr_id: usize,
         path: &[String],
         type_args: &[PathArg],
+        turbofish: &[TypeRef],
         args: &[Expr],
         span: Span,
         env: &HashMap<String, VarEntry>,
@@ -5958,12 +6385,32 @@ impl Checker {
             String::new()
         };
 
-        // 0. 2 段模块限定函数调用 `alias::fn_name(args...)`
+        // 0. 2 段模块限定函数调用 `alias::fn_name(args...)` / `alias::fn_name::<T>(args...)`
         if path.len() == 2 && type_args.is_empty() && self.scope.imported_mods.contains_key(&path[0])
         {
             let before_diags = self.diags.len();
             if let Some((sym_key, kind)) = self.resolve_symbol_head(path, span) {
                 if kind == SymKind::Fn {
+                    if self.info.generic_fns.contains_key(&sym_key) {
+                        return self.check_generic_fn_call(
+                            expr_id,
+                            &sym_key,
+                            &path.join("::"),
+                            turbofish,
+                            args,
+                            span,
+                            env,
+                            ctx,
+                        );
+                    }
+                    if !turbofish.is_empty() {
+                        self.emit_invalid_path_type_args(
+                            &path.join("::"),
+                            "no type arguments",
+                            turbofish.len(),
+                            span,
+                        );
+                    }
                     return self.check_fn_call_resolved(
                         expr_id,
                         &sym_key,
@@ -5976,6 +6423,15 @@ impl Checker {
                 }
             } else if self.diags.len() > before_diags {
                 return None;
+            }
+        }
+
+        // 0b. 限定特征调用 `Trait::method(...)` / `alias::Trait::method(...)` / `T::method(...)`
+        if type_args.is_empty() && turbofish.is_empty() {
+            if let Some(res) =
+                self.try_check_trait_path_call(expr_id, path, args, span, env, ctx, expected)
+            {
+                return res;
             }
         }
 
@@ -6437,6 +6893,23 @@ impl Checker {
                         }
                         let ed = self.info.enums.get(&sym_key)?.clone();
                         let Some(v) = ed.variants.iter().find(|v| v.name == member) else {
+                            // 若非枚举变体，先尝试分派具体类型的特征关联函数（如 `Ticket::zero_out()` / `Ticket::from_json(...)`）
+                            if turbofish.is_empty()
+                                && self.has_concrete_assoc_method_candidate(
+                                    &Ty::Enum(sym_key.clone()),
+                                    member,
+                                )
+                            {
+                                return self.check_concrete_type_assoc_call(
+                                    expr_id,
+                                    &Ty::Enum(sym_key),
+                                    member,
+                                    args,
+                                    span,
+                                    env,
+                                    ctx,
+                                );
+                            }
                             self.diags.push(
                                 Diagnostic::error_key(
                                     "E_UNKNOWN_VARIANT",
@@ -6502,6 +6975,19 @@ impl Checker {
             } else if self.diags.len() > before_diags {
                 return None;
             }
+        }
+
+        // 兜底：具体类型关联函数调用 `Struct::make(...)` / `Header::from_bytes(...)` / `I64::from_json(...)`
+        if type_args.is_empty() && turbofish.is_empty() && path.len() >= 2 {
+            let head = &path[..path.len() - 1];
+            let saved = self.diags.len();
+            let resolved_head = self.resolve_named_or_qualified_type(head, None, span);
+            if let Some(target_ty) = resolved_head {
+                return self.check_concrete_type_assoc_call(
+                    expr_id, &target_ty, member, args, span, env, ctx,
+                );
+            }
+            self.diags.truncate(saved);
         }
 
         self.diags.push(
@@ -7075,7 +7561,30 @@ impl Checker {
         // 预判被匹配位置表达式是否为“全只读 Move 匹配”（若是则借用不消费，支持热更只读解构 `StateView` 下状态机）
         let consume_scrut = match self.peek_place_ty(scrutinee, env, ctx) {
             Some(pt) if pt.ownership_kind(self.tables()).is_move() => {
-                self.match_arms_bind_any_move(&pt, arms)
+                let binds_move = self.match_arms_bind_any_move(&pt, arms);
+                // 拦截只读 `self` 方法内的消费型 `match self`（闭环 Major-03 / T1-09）
+                if binds_move
+                    && self
+                        .expr_root_var(scrutinee, env, ctx)
+                        .and_then(|(_, rname, _)| env.get(&rname))
+                        .is_some_and(|e| e.is_borrowed_self)
+                {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_MOVE_OUT_OF_BORROWED_SELF",
+                            "E_MOVE_OUT_OF_BORROWED_SELF.msg",
+                            &self.file,
+                            scrutinee.span,
+                        )
+                        .with_arg(
+                            "detail",
+                            "cannot destructure Move bindings out of read-only `self` in `match`",
+                        ),
+                    );
+                    false
+                } else {
+                    binds_move
+                }
             }
             _ => true,
         };
@@ -7200,6 +7709,7 @@ impl Checker {
                             var_id: vid,
                             ty: bty,
                             mutable: false,
+                            is_borrowed_self: false,
                             scope_depth: arm_ctx.scope_depth,
                             slice_roots: broots,
                         },
@@ -7275,6 +7785,9 @@ impl Checker {
                                         }
                                     }
                                     let is_n = ty == Ty::Never;
+                                    if !is_n {
+                                        self.warn_if_unused_iterator(&ty, t.span);
+                                    }
                                     (Some(ty), is_n, is_n)
                                 }
                                 None => (None, false, false),
@@ -7305,6 +7818,7 @@ impl Checker {
                         if let Some((ty, _)) = self.check_expr(&arm.body, &arm_env, &arm_ctx, None)
                         {
                             if ty != Ty::Never {
+                                self.warn_if_unused_iterator(&ty, arm.body.span);
                                 all_arms_return = false;
                                 all_arms_diverge = false;
                             } else {
@@ -7589,6 +8103,7 @@ impl Checker {
                         var_id: vid,
                         ty: entry.ty.clone(),
                         mutable: false,
+                        is_borrowed_self: false,
                         scope_depth: 0,
                         slice_roots: vec![],
                     },
@@ -7612,7 +8127,8 @@ impl Checker {
                         VarEntry {
                             var_id: vid,
                             ty: pty.clone(),
-                            mutable: false,
+                            mutable: p.mutable,
+                            is_borrowed_self: false,
                             scope_depth: 0,
                             slice_roots: roots,
                         },

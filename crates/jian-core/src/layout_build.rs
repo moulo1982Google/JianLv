@@ -180,6 +180,19 @@ fn hash_ty_signature(h: &mut Sha256, ty: &Ty) {
             h.update(&(*cap as u64).to_le_bytes());
             hash_ty_signature(h, elem);
         }
+        Ty::TypeParam { name, .. } => {
+            h.update(&[20u8]);
+            hash_str(h, name);
+        }
+        Ty::AssocProj { param, assoc, .. } => {
+            h.update(&[21u8]);
+            hash_str(h, param);
+            hash_str(h, assoc);
+        }
+        Ty::Iter(p) => {
+            h.update(&[22u8]);
+            hash_str(h, &p.canon_key());
+        }
         Ty::Never => h.update(&[19u8]),
     }
 }
@@ -519,6 +532,37 @@ impl<'a> LayoutBuilder<'a> {
                         str_layout: str_lid,
                     },
                 )
+            }
+            Ty::Iter(p) => {
+                if p.is_borrowed() {
+                    return Err(format!(
+                        "borrowed iterator view '{}' cannot be placed in LayoutTable",
+                        p.canon_key()
+                    ));
+                }
+                if let crate::types::IterPipeKind::UserOwned { ty, .. } = p.as_ref() {
+                    return self.intern_ty(ty);
+                }
+                let fields_ty = p
+                    .owned_struct_fields()
+                    .ok_or_else(|| format!("invalid owned iterator '{}'", p.canon_key()))?;
+                let mut raw_fields = Vec::with_capacity(fields_ty.len());
+                for (fname, fty) in &fields_ty {
+                    let flid = self.intern_ty(fty)?;
+                    raw_fields.push((fname.clone(), flid, extract_field_refinement(fty)));
+                }
+                let (fields, _, _, _) = compute_fields_layout(&raw_fields, &self.layouts)?;
+                (p.canon_key(), LayoutKind::Struct { fields })
+            }
+            Ty::TypeParam { name, .. } => {
+                return Err(format!(
+                    "unmonomorphized type parameter '{name}' cannot be placed in LayoutTable"
+                ));
+            }
+            Ty::AssocProj { param, assoc, .. } => {
+                return Err(format!(
+                    "unmonomorphized associated projection '{param}::{assoc}' cannot be placed in LayoutTable"
+                ));
             }
             Ty::Slice(_) | Ty::StateView(_) => {
                 return Err(format!("view type '{base}' cannot be placed in LayoutTable"));
@@ -900,6 +944,9 @@ impl<'a> LayoutBuilder<'a> {
             Ty::RingBuf(e, n) => format!("RB<{};{n}>", self.ty_cache_key(e)),
             Ty::Slice(e) => format!("Sl<{}>", self.ty_cache_key(e)),
             Ty::StateView(k) => format!("SV:{k}"),
+            Ty::Iter(p) => format!("Iter:{}", p.canon_key()),
+            Ty::TypeParam { name, .. } => format!("TP:{name}"),
+            Ty::AssocProj { param, assoc, .. } => format!("AP:{param}::{assoc}"),
         }
     }
 
