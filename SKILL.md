@@ -1,15 +1,15 @@
 ---
 name: jian-lang
-description: 简律 (Jian) v0.4.0 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host、全量 Tier-1 Cranelift JIT / --aot、trait/impl/受限泛型、双层惰性 Iterator、@derive、const fn/embed_*/jian fmt 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
+description: 简律 (Jian) v0.5.0 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host、std::hot 隔离托管堆、同源在线热更引擎、全量 Tier-1 Cranelift JIT / --aot、trait/impl/受限泛型、双层惰性 Iterator、@derive、const fn/embed_*/jian fmt 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
 ---
 
-# Jian (简律) v0.4.0 · AI 编写与演进规范 (`SKILL.md`)
+# Jian (简律) v0.5.0 · AI 编写与演进规范 (`SKILL.md`)
 
 > 定位：Jian 是不在大语言模型预训练语料中的新生 AI-First 语言。写 `.jian` 源码、多包工程或改 `jian` 编译器前，**严格以本文件为唯一速查真源**，禁止凭 Rust / Go / TypeScript / Python 习惯脑补语法。
 
 ---
 
-## 一、`.jian` 源码硬语法速查（`v0.4.0` 唯一合法子集）
+## 一、`.jian` 源码硬语法速查（`v0.5.0` 唯一合法子集）
 
 ### 1. 内置类型体系与三档所有权（零裸浮点，禁止 `f64` / `f32` / `as` 截断）
 
@@ -76,6 +76,20 @@ description: 简律 (Jian) v0.4.0 语言编写、多文件工程、冷热状态�
   - 常量可用于数组/`FixedStr`/`RingBuf` 容量、精化区间边界与 `match` 常量/区间模式（`CONST`、`-CONST`、`LO..=HI`）；局部变量/形参/循环变量禁止遮蔽可见顶层 `const`（`E_CONST_SHADOWED`）；
   - `embed_bytes("rel/path") -> Array<U8, N>` 与 `embed_str("rel/path") -> Str` 经 5 层 `canonicalize` 路径沙盒校验（禁绝对路径/`..`/符号链接逃逸，单文件 `<= 64 KiB`、单模块 `<= 256 KiB`、`embed_bytes` 禁 0 字节、`embed_str` 强校验 UTF-8），自动纳入 `Jian.lock` / 离线 `vendor` 与编译缓存哈希。
 
+### 6. `std::hot` 隔离托管堆容器（Step 4 · 仅限 `hotfix module;`）
+
+- **按需导入与冷热物理防火墙**：
+  - 仅在声明 `hotfix module;` 的热更模块中允许 `import std::hot [as alias];`、`import std::hot::List [as L];` 或 `import std::hot::{ StrBuf, List, Map, Set, Json };`；非热更模块导入报 `E_STD_HOT_REQUIRES_HOTFIX`；
+  - 严禁用于 `const`/`const fn`、`requires`/`ensures`/`when` 守卫（`E_STD_HOT_FORBIDDEN_IN_PURE` / `E_CONST_INVALID_TYPE`）、`effect` 方法签名及 `StateBlock`/`state machine` 字段（`E_STD_HOT_FORBIDDEN_ELEM`）；
+  - 5 大类型均为 `OwnershipKind::MoveCloneable`：`.get()` / `for x in list` / `list.iter()` 对内部 `MoveCloneable` 元素执行受热堆配额保护的深克隆，`List::pop()` / `Map::remove()` 直接移出所有权；`list.iter()` 借用迭代期间静态冻结 `list` 禁止原地修改；
+  - 支持 `@derive(Eq, Clone, Debug)` 与 `format("...", x)`；**严禁**对含 `std::hot` 容器的类型使用 `@derive(Bytes, Json)`。
+- **5 大托管容器唯一规范 API**：
+  - `StrBuf`：`StrBuf::new()`、`StrBuf::with_cap(cap: U64)`、`StrBuf::from_str(s: Str)`；方法 `.len() -> U64`、`.is_empty() -> Bool`、`.push_str(s: Str)`、`.push_byte(b: U8)`、`.clear()`、`.as_str() -> Str`、`.clone()`；
+  - `List<T>`：`List::new()` / `List::<T>::new()`、`List::with_cap(cap: U64)`（禁止存入 `StateBlock`/`StateMachine`/`StateView`/`Slice`/`Iter`）；方法 `.len()`、`.is_empty()`、`.push(v)`、`.pop() -> Option<T>`、`.get(idx: U64) -> Option<T>`、`.set(idx: U64, v) -> Bool`、`.clear()`、`.iter()`、`.clone()`；
+  - `Map<K, V>`：`Map::new()` / `Map::<K, V>::new()`（`K` 须为可哈希值类型如整数/`Bool`/`Fixed`/`Bps`/`Str`/`FixedStr` 或无热句柄 `@derive(Eq)` 值聚合，否则报 `E_STD_HOT_UNHASHABLE_KEY`）；方法 `.len()`、`.is_empty()`、`.insert(k, v) -> Option<V>`、`.get(k) -> Option<V>`、`.contains_key(k) -> Bool`、`.remove(k) -> Option<V>`、`.clear()`、`.keys() -> List<K>`、`.clone()`；
+  - `Set<T>`：`Set::new()` / `Set::<T>::new()`（元素 `T` 同样受可哈希约束）；方法 `.len()`、`.is_empty()`、`.insert(v) -> Bool`、`.contains(v) -> Bool`、`.remove(v) -> Bool`、`.clear()`、`.to_list() -> List<T>`、`.clone()`；
+  - `Json`（零裸浮点，严格 RFC 8259，最大嵌套深度 64）：`Json::null()`、`Json::bool(b)`、`Json::int(n: I64)`、`Json::decimal_str(s: Str) -> Result<Json, Str>`、`Json::str(s: Str)`、`Json::array()`、`Json::object()`、`Json::parse(s: Str) -> Result<Json, Str>`；方法 `.stringify() -> Str`、`.is_null() -> Bool`、`.as_bool() -> Option<Bool>`、`.as_i64() -> Option<I64>`、`.as_decimal_str() -> Option<Str>`、`.as_str() -> Option<Str>`、`.len() -> U64`、`.get_index(i: U64) -> Option<Json>`、`.get_field(k: Str) -> Option<Json>`、`.push(v: Json) -> Bool`、`.set_field(k: Str, v: Json) -> Bool`、`.remove_field(k: Str) -> Bool`、`.keys() -> List<Str>`、`.clone()`。
+
 ---
 
 ## 二、纯声明式包管理（`Jian.toml` / `Jian.lock`）
@@ -98,23 +112,28 @@ description: 简律 (Jian) v0.4.0 语言编写、多文件工程、冷热状态�
 # 1. 静态检查（支持单文件、工程目录或 Jian.toml）
 cargo run --quiet -- check --format json <file.jian|dir|Jian.toml> [--lang zh|en] [--offline] [--frozen]
 
-# 2. 编译为安全 Rust 源码（仅限旧子集）、跨平台 .jbc v0.3 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
+# 2. 编译为安全 Rust 源码（仅限旧子集）、跨平台 .jbc v0.4 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
 cargo run --quiet -- compile [--emit rust|jbc|aot|obj] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out.rs|out.jbc|out.jaot|out.o> [-p <pkg>]
 
-# 3. 零 rustc/链接器打包单文件可执行体（JIAN_EXE_V1 52B 尾标；加 --aot 需 --features jit，写入 JIAN_EAO_V1 60B 双尾标 + 双 SHA-256 校验）
-cargo run --quiet -- build --exe [--aot] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out_exe> [-p <pkg>] [--offline] [--frozen]
+# 3. 零 rustc/链接器打包单文件可执行体（可选 --aot 嵌入原生码；--hotfix-pubkey 焊死只读热更信任公钥）
+cargo run --quiet -- build --exe [--aot] [--hotfix-pubkey <pubfile>] [--app-id <id>] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out_exe> [-p <pkg>] [--offline] [--frozen]
 
-# 4. 直接运行（默认纯 Rust Tier-0 虚拟机 jian-vm + StdHost/HostLoop；支持 --fuel、--wal-record/--wal-replay 与 --backend vm|tiered|jit|rust）
-cargo run --quiet -- run [--backend vm|tiered|jit|rust] [--fuel N] [--wal-record <f.jwal>|--wal-replay <f.jwal>] [--no-cache] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
+# 4. 直接运行（默认纯 Rust Tier-0 虚拟机 jian-vm + StdHost/HostLoop；支持 --fuel、--wal-record/--wal-replay、--hotfix-dir 与 --backend vm|tiered|jit|rust）
+cargo run --quiet -- run [--backend vm|tiered|jit|rust] [--fuel N] [--wal-record <f.jwal>|--wal-replay <f.jwal>] [--hotfix-dir <dir>] [--hotfix-pubkey <pubfile>] [--app-id <id>] [--no-cache] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
 
-# 5. 零配置注释保真确定性格式化与 CI 校验
+# 5. 同源热更包签名密钥生成、确定性 `.jhf` 打包与 Fail-Closed 校验（Step 4）
+cargo run --quiet -- hotfix keygen -o <prefix> [--seed-file <path>] [--force]
+cargo run --quiet -- hotfix build <file.jian|dir|Jian.toml> [-p <pkg>] --rev <N> [--app-id <id>] [--sign-key <keyfile>] [--key-id <id>] [-o <out.jhf>]
+cargo run --quiet -- hotfix verify <file.jhf> [--pubkey <pubfile>] [--app-id <id>] [--base <base.jbc>] [--allow-unsigned] [--format text|json] [--lang zh|en]
+
+# 6. 零配置注释保真确定性格式化与 CI 校验
 cargo run --quiet -- fmt [--check] [--lang zh|en] [--format text|json] [file.jian|dir]
 
-# 6. 字节码独立强制校验与人类可读反汇编
+# 7. 字节码独立强制校验与人类可读反汇编
 cargo run --quiet -- verify [--format json|text] [--lang zh|en] <file.jbc>
 cargo run --quiet -- disasm <file.jbc>
 
-# 7. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
+# 8. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
 cargo run --quiet -- lock [dir|Jian.toml]
 cargo run --quiet -- tree [dir|Jian.toml] [--duplicates]
 cargo run --quiet -- audit [dir|Jian.toml]
@@ -127,7 +146,7 @@ cargo run --quiet -- lsp --lang zh
 ## 五、编译器与虚拟机演进铁律（改 `crates/*/src/*.rs` / `src/*.rs` 时必守）
 
 1. **零硬编码诊断文案**：所有诊断与修复提示必须成对登记至 `locales/zh.messages` 与 `locales/en.messages`（英文目录零 CJK 泄露）。
-2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 138 指令 `.jbc` v0.3 Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
+2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 150 指令 `.jbc` v0.4 `0x00..=0xBB` Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
 3. **双阶段独立审卷门禁**：严格遵守 `AGENTS.md` §5（设计与测试规格 + 代码与测试均须过 `Gemini Carbon (High)` 独立对抗评审）。
 4. **提交前硬门禁**：
    ```powershell

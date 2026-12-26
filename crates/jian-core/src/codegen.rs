@@ -46,6 +46,17 @@ fn check_prog_rust_backend(
     diags: &mut Vec<Diagnostic>,
 ) {
     for imp in &prog.imports {
+        if crate::std_hot::is_std_hot_import(imp) {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    imp.span,
+                )
+                .with_arg("feature", "std::hot"),
+            );
+        }
         let is_std_host = imp.path.len() >= 2
             && imp.path[0] == "std"
             && imp.path[1] == "host"
@@ -295,7 +306,15 @@ fn scan_typeref_rust_backend(
             scan_typeref_rust_backend(file, a, fallback_span, diags);
             scan_typeref_rust_backend(file, b, fallback_span, diags);
         }
-        TypeRef::Named { range, .. } | TypeRef::Qualified { range, .. } => {
+        TypeRef::Named {
+            type_args, range, ..
+        }
+        | TypeRef::Qualified {
+            type_args, range, ..
+        } => {
+            for ta in type_args {
+                scan_typeref_rust_backend(file, ta, fallback_span, diags);
+            }
             if let Some(boxed) = range {
                 let (lo, hi) = boxed.as_ref();
                 if matches!(lo.kind, ScalarBoundKind::ConstPath(_))
@@ -416,6 +435,7 @@ fn scan_expr_rust_backend(
             ResolvedPathTarget::TypeBytesLen(_) => Some("BYTES_LEN"),
             ResolvedPathTarget::MonoFnCall(_) => Some("generic call"),
             ResolvedPathTarget::ConstRef(_) => Some("const"),
+            ResolvedPathTarget::StdHotCtor(..) => Some("std::hot"),
             _ => None,
         };
         if let Some(feat) = feat_opt {
@@ -1288,9 +1308,15 @@ impl std::ops::Neg for {rname} {{
             Ty::Slice(elem) => format!("&[{}]", self.rust_type(elem)),
             Ty::FixedStr(cap) => format!("JianFixedStr<{cap}>"),
             Ty::RingBuf(elem, cap) => format!("JianRingBuf<{}, {cap}>", self.rust_type(elem)),
-            Ty::Never | Ty::TypeParam { .. } | Ty::AssocProj { .. } | Ty::Iter(_) => {
-                "()".to_string()
-            }
+            Ty::Never
+            | Ty::TypeParam { .. }
+            | Ty::AssocProj { .. }
+            | Ty::Iter(_)
+            | Ty::HotStrBuf
+            | Ty::HotList(_)
+            | Ty::HotMap(_, _)
+            | Ty::HotSet(_)
+            | Ty::HotJson => "()".to_string(),
         }
     }
 

@@ -393,15 +393,17 @@ pub enum TypeRef {
     Unit,
     Bool,
     Str,
-    /// 单段命名类型（涵盖内置标量、用户 `unit`/`struct`/`enum`/`state`/`state machine`）。
+    /// 单段命名类型（涵盖内置标量、用户 `unit`/`struct`/`enum`/`state`/`state machine` 及 `std::hot` 泛型容器）。
     Named {
         name: String,
+        type_args: Vec<TypeRef>,
         range: Option<Box<(ScalarBound, ScalarBound)>>,
         span: Span,
     },
-    /// 多段限定类型路径（如 `alias::Tick<1.0_tk..=5.0_tk>`、`Order::Event`、`alias::Order::Error`）。
+    /// 多段限定类型路径（如 `alias::Tick<1.0_tk..=5.0_tk>`、`Order::Event`、`hot::List<I64>`）。
     Qualified {
         segments: Vec<String>,
+        type_args: Vec<TypeRef>,
         range: Option<Box<(ScalarBound, ScalarBound)>>,
         span: Span,
     },
@@ -434,8 +436,17 @@ impl fmt::Display for TypeRef {
             Self::Unit => write!(f, "Unit"),
             Self::Bool => write!(f, "Bool"),
             Self::Str => write!(f, "Str"),
-            Self::Named { name, range, .. } => {
+            Self::Named {
+                name,
+                type_args,
+                range,
+                ..
+            } => {
                 write!(f, "{name}")?;
+                if !type_args.is_empty() {
+                    let args: Vec<String> = type_args.iter().map(ToString::to_string).collect();
+                    write!(f, "<{}>", args.join(", "))?;
+                }
                 if let Some(bounds) = range {
                     let (min, max) = bounds.as_ref();
                     write!(f, "<{min}..={max}>")?;
@@ -443,9 +454,16 @@ impl fmt::Display for TypeRef {
                 Ok(())
             }
             Self::Qualified {
-                segments, range, ..
+                segments,
+                type_args,
+                range,
+                ..
             } => {
                 write!(f, "{}", segments.join("::"))?;
+                if !type_args.is_empty() {
+                    let args: Vec<String> = type_args.iter().map(ToString::to_string).collect();
+                    write!(f, "<{}>", args.join(", "))?;
+                }
                 if let Some(bounds) = range {
                     let (min, max) = bounds.as_ref();
                     write!(f, "<{min}..={max}>")?;

@@ -107,6 +107,15 @@ pub fn check_program_with_info_and_base_dir(
                 file,
                 &mut import_diags,
             );
+        } else if crate::std_hot::is_std_hot_import(imp) {
+            crate::std_hot::apply_std_hot_import(
+                imp,
+                &mut scope,
+                &mut info,
+                None,
+                file,
+                &mut import_diags,
+            );
         }
     }
 
@@ -224,6 +233,8 @@ pub(crate) struct Checker {
     pub(crate) known_fn_keys: HashSet<String>,
     /// 阶段 1b-0 预扫记录的全工程用户手写 `impl Debug` 目标类型规范键（供 `const` 阶段精准报 `E_CONST_CALL_NON_CONST`）。
     pub(crate) custom_debug_targets: HashSet<String>,
+    /// 阶段 1c (`validate_module_types_post_sigs`) 是否已启动，供函数体中内联类型即时校验 `std::hot` 容器。
+    pub(crate) post_sigs_done: bool,
 }
 
 pub(crate) fn is_reserved_type_name(name: &str) -> bool {
@@ -298,6 +309,7 @@ impl Checker {
             failed_const_nodes: HashSet::new(),
             known_fn_keys: HashSet::new(),
             custom_debug_targets: HashSet::new(),
+            post_sigs_done: false,
         }
     }
 
@@ -1062,9 +1074,10 @@ impl Checker {
 
     /// 阶段 1c：待所有类型签名填满后，统一校验非逃逸视图禁止入字段、冷态零堆穿透、复合 `MoveLinear` 禁进容器、递归环与 256KB 栈上限。
     pub(crate) fn validate_module_types_post_sigs(&mut self, prog: &Program) {
+        self.post_sigs_done = true;
         self.detect_recursive_types(prog);
 
-        for item in &prog.items {
+        for (item_idx, item) in prog.items.iter().enumerate() {
             match item {
                 Item::Struct(s) => {
                     let key = self.scope.canonicalize_local(&s.name);
@@ -1087,6 +1100,7 @@ impl Checker {
                             self.check_no_view_escape(fty, sp);
                             self.check_hotfix_no_direct_state_value(fty, sp);
                             self.check_nested_containers_not_linear(fty, sp);
+                            self.validate_hot_containers_in_ty(fty, sp);
                         }
                         if !self.cyclic_types.contains(&key) {
                             self.check_stack_size(&Ty::Struct(key), s.span);
@@ -1111,7 +1125,18 @@ impl Checker {
                         }
                         for (idx, (fname, fty)) in def.fields.iter().enumerate() {
                             let sp = sb.fields.get(idx).map_or(sb.span, |f| f.span);
-                            if fty.contains_non_cold_heap_or_view(self.tables()) {
+                            if fty.contains_hot_handle(self.tables()) {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_STD_HOT_FORBIDDEN_ELEM",
+                                        "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                                        &self.file,
+                                        sp,
+                                    )
+                                    .with_arg("ty", self.fmt_ty(fty))
+                                    .with_arg("container", format!("state {}", sb.name)),
+                                );
+                            } else if fty.contains_non_cold_heap_or_view(self.tables()) {
                                 self.diags.push(
                                     Diagnostic::error_key(
                                         "E_STATE_NON_COLD_FIELD",
@@ -1169,6 +1194,7 @@ impl Checker {
                                         self.check_no_view_escape(t, vsp);
                                         self.check_hotfix_no_direct_state_value(t, vsp);
                                         self.check_nested_containers_not_linear(t, vsp);
+                                        self.validate_hot_containers_in_ty(t, vsp);
                                     }
                                 }
                                 EnumVariantDefKind::Struct(fs) => {
@@ -1189,6 +1215,7 @@ impl Checker {
                                         self.check_no_view_escape(t, vsp);
                                         self.check_hotfix_no_direct_state_value(t, vsp);
                                         self.check_nested_containers_not_linear(t, vsp);
+                                        self.validate_hot_containers_in_ty(t, vsp);
                                     }
                                 }
                             }
@@ -1244,6 +1271,18 @@ impl Checker {
                             for (_, t) in fs {
                                 self.check_no_view_escape(t, sm.span);
                                 self.check_nested_containers_not_linear(t, sm.span);
+                                if t.contains_hot_handle(self.tables()) {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_STD_HOT_FORBIDDEN_ELEM",
+                                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                                            &self.file,
+                                            sm.span,
+                                        )
+                                        .with_arg("ty", self.fmt_ty(t))
+                                        .with_arg("container", format!("state machine {}", sm.name)),
+                                    );
+                                }
                             }
                         }
                         for (en, fs) in &sm_def.events {
@@ -1263,6 +1302,18 @@ impl Checker {
                             for (_, t) in fs {
                                 self.check_no_view_escape(t, sm.span);
                                 self.check_nested_containers_not_linear(t, sm.span);
+                                if t.contains_hot_handle(self.tables()) {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_STD_HOT_FORBIDDEN_ELEM",
+                                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                                            &self.file,
+                                            sm.span,
+                                        )
+                                        .with_arg("ty", self.fmt_ty(t))
+                                        .with_arg("container", format!("state machine {}", sm.name)),
+                                    );
+                                }
                             }
                         }
                         if !self.cyclic_types.contains(&key) {
@@ -1272,13 +1323,60 @@ impl Checker {
                 }
                 Item::Fn(f) => {
                     let key = self.scope.canonicalize_local(&f.name);
-                    if let Some((ptys, rty, _)) = self.info.fn_sigs.get(&key).cloned() {
+                    if !f.type_params.is_empty() {
+                        if let Some(gdef) = self.info.generic_fns.get(&key).cloned() {
+                            for (p, pt) in f.params.iter().zip(gdef.param_tys.iter()) {
+                                self.validate_hot_containers_in_ty(pt, p.span);
+                            }
+                            self.validate_hot_containers_in_ty(&gdef.ret_ty, f.span);
+                        }
+                    } else if let Some((ptys, rty, _)) = self.info.fn_sigs.get(&key).cloned() {
                         for (p, pt) in f.params.iter().zip(ptys.iter()) {
                             self.check_nested_containers_not_linear(pt, p.span);
                             self.check_stack_size(pt, p.span);
+                            self.validate_hot_containers_in_ty(pt, p.span);
                         }
                         self.check_nested_containers_not_linear(&rty, f.span);
                         self.check_stack_size(&rty, f.span);
+                        self.validate_hot_containers_in_ty(&rty, f.span);
+                    }
+                }
+                Item::Trait(t) => {
+                    let key = self.scope.canonicalize_local(&t.name);
+                    if let Some(td) = self.info.traits.get(&key).cloned() {
+                        for m in &t.methods {
+                            if let Some(msig) = td.methods.get(&m.name) {
+                                for (p, pt) in m.params.iter().zip(msig.params.iter()) {
+                                    self.validate_hot_containers_in_ty(pt, p.span);
+                                }
+                                self.validate_hot_containers_in_ty(&msig.ret_ty, m.span);
+                            }
+                        }
+                    }
+                }
+                Item::Impl(im) => {
+                    if let Some(im_def) = self
+                        .info
+                        .impls
+                        .values()
+                        .find(|d| d.ast_loc == Some((self.scope.mod_id, item_idx)))
+                        .cloned()
+                    {
+                        let target_sp = im.target_ty.span_opt().unwrap_or(im.span);
+                        self.validate_hot_containers_in_ty(&im_def.target_ty, target_sp);
+                        for ab in &im.assoc_types {
+                            if let Some(aty) = im_def.assoc_types.get(&ab.name) {
+                                self.validate_hot_containers_in_ty(aty, ab.span);
+                            }
+                        }
+                        for m in &im.methods {
+                            if let Some(minfo) = im_def.methods.get(&m.name) {
+                                for (p, pt) in m.params.iter().zip(minfo.params.iter()) {
+                                    self.validate_hot_containers_in_ty(pt, p.span);
+                                }
+                                self.validate_hot_containers_in_ty(&minfo.ret_ty, m.span);
+                            }
+                        }
                     }
                 }
                 Item::Effect(e) => {
@@ -1289,15 +1387,147 @@ impl Checker {
                                 for (p, pt) in m.params.iter().zip(ptys.iter()) {
                                     self.check_nested_containers_not_linear(pt, p.span);
                                     self.check_stack_size(pt, p.span);
+                                    if pt.contains_hot_handle(self.tables()) {
+                                        self.diags.push(
+                                            Diagnostic::error_key(
+                                                "E_STD_HOT_FORBIDDEN_ELEM",
+                                                "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                                                &self.file,
+                                                p.span,
+                                            )
+                                            .with_arg("ty", self.fmt_ty(pt))
+                                            .with_arg("container", format!("effect {}", e.name)),
+                                        );
+                                    }
                                 }
                                 self.check_nested_containers_not_linear(rty, m.span);
                                 self.check_stack_size(rty, m.span);
+                                if rty.contains_hot_handle(self.tables()) {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_STD_HOT_FORBIDDEN_ELEM",
+                                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                                            &self.file,
+                                            m.span,
+                                        )
+                                        .with_arg("ty", self.fmt_ty(rty))
+                                        .with_arg("container", format!("effect {}", e.name)),
+                                    );
+                                }
                             }
                         }
                     }
                 }
-                Item::Unit(_) | Item::Const(_) | Item::Trait(_) | Item::Impl(_) => {}
+                Item::Unit(_) | Item::Const(_) => {}
             }
+        }
+    }
+
+    /// 递归校验类型树内出现的所有 `std::hot` 容器（`List`/`Map`/`Set`）的元素禁用与键可哈希约束。
+    pub(crate) fn validate_hot_containers_in_ty(&mut self, ty: &Ty, span: Span) {
+        match ty {
+            Ty::Option(inner) | Ty::Array(inner, _) | Ty::Slice(inner) | Ty::RingBuf(inner, _) => {
+                self.validate_hot_containers_in_ty(inner, span);
+            }
+            Ty::Result(ok, err) => {
+                self.validate_hot_containers_in_ty(ok, span);
+                self.validate_hot_containers_in_ty(err, span);
+            }
+            Ty::HotList(elem) => {
+                if crate::std_hot::is_forbidden_hot_elem_ty(elem, self.tables()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_FORBIDDEN_ELEM",
+                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", self.fmt_ty(elem))
+                        .with_arg("container", "List<T>"),
+                    );
+                }
+                self.validate_hot_containers_in_ty(elem, span);
+            }
+            Ty::HotMap(k, v) => {
+                if crate::std_hot::is_forbidden_hot_elem_ty(k, self.tables()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_FORBIDDEN_ELEM",
+                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", self.fmt_ty(k))
+                        .with_arg("container", "Map<K, V>"),
+                    );
+                } else if !matches!(
+                    k.strip_refinement(),
+                    Ty::TypeParam { .. } | Ty::AssocProj { .. }
+                ) && !crate::std_hot::is_valid_hot_key_ty(
+                    k,
+                    self.tables(),
+                    &self.info.derived_traits,
+                ) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_UNHASHABLE_KEY",
+                            "E_STD_HOT_UNHASHABLE_KEY.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", self.fmt_ty(k))
+                        .with_arg("container", "Map<K, V>"),
+                    );
+                }
+                if crate::std_hot::is_forbidden_hot_elem_ty(v, self.tables()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_FORBIDDEN_ELEM",
+                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", self.fmt_ty(v))
+                        .with_arg("container", "Map<K, V>"),
+                    );
+                }
+                self.validate_hot_containers_in_ty(k, span);
+                self.validate_hot_containers_in_ty(v, span);
+            }
+            Ty::HotSet(elem) => {
+                if crate::std_hot::is_forbidden_hot_elem_ty(elem, self.tables()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_FORBIDDEN_ELEM",
+                            "E_STD_HOT_FORBIDDEN_ELEM.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", self.fmt_ty(elem))
+                        .with_arg("container", "Set<T>"),
+                    );
+                } else if !matches!(
+                    elem.strip_refinement(),
+                    Ty::TypeParam { .. } | Ty::AssocProj { .. }
+                ) && !crate::std_hot::is_valid_hot_key_ty(
+                    elem,
+                    self.tables(),
+                    &self.info.derived_traits,
+                ) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_UNHASHABLE_KEY",
+                            "E_STD_HOT_UNHASHABLE_KEY.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", self.fmt_ty(elem))
+                        .with_arg("container", "Set<T>"),
+                    );
+                }
+                self.validate_hot_containers_in_ty(elem, span);
+            }
+            _ => {}
         }
     }
 
@@ -1976,6 +2206,16 @@ impl Checker {
         range: Option<&(ScalarBound, ScalarBound)>,
         span: Span,
     ) -> Option<Ty> {
+        self.resolve_named_or_qualified_type_with_args(segments, &[], range, span)
+    }
+
+    pub(crate) fn resolve_named_or_qualified_type_with_args(
+        &mut self,
+        segments: &[String],
+        type_args: &[TypeRef],
+        range: Option<&(ScalarBound, ScalarBound)>,
+        span: Span,
+    ) -> Option<Ty> {
         // 0. 优先解析 `Self` / `Self::Assoc`、单态化替换 `T`/`T::Assoc` 及泛型类型参数 `T`/`T::Assoc`
         if segments.len() == 1 {
             let name = &segments[0];
@@ -2154,11 +2394,115 @@ impl Checker {
             }
         }
 
-        // 3. 普通 1~2 段用户类型（`T` / `alias::T`）及内置 3 段 `std::host::T`
+        // 3. 普通 1~2 段用户类型（`T` / `alias::T`）及内置 3 段 `std::host::T` / `std::hot::T`
         if segments.len() <= 2
-            || (segments.len() == 3 && segments[0] == "std" && segments[1] == "host")
+            || (segments.len() == 3
+                && segments[0] == "std"
+                && (segments[1] == "host" || segments[1] == "hot"))
         {
             if let Some((key, kind)) = self.resolve_symbol_head(segments, span) {
+                if let Some(hk) = crate::std_hot::hot_type_kind_from_key(&key) {
+                    if self.scope.module_kind != ModuleKind::Hotfix {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_STD_HOT_REQUIRES_HOTFIX",
+                                "E_STD_HOT_REQUIRES_HOTFIX.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("path", segments.join("::")),
+                        );
+                    }
+                    if range.is_some() {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_RANGE",
+                                "E_INVALID_RANGE.msg",
+                                &self.file,
+                                span,
+                            )
+                            .with_arg("min", "?")
+                            .with_arg("max", "?")
+                            .with_hint_key("E_INVALID_RANGE.hint"),
+                        );
+                    }
+                    use crate::std_hot::HotTypeKind;
+                    return match hk {
+                        HotTypeKind::StrBuf => {
+                            if !type_args.is_empty() {
+                                self.emit_invalid_path_type_args(
+                                    "StrBuf",
+                                    "no type arguments",
+                                    type_args.len(),
+                                    span,
+                                );
+                                return None;
+                            }
+                            Some(Ty::HotStrBuf)
+                        }
+                        HotTypeKind::Json => {
+                            if !type_args.is_empty() {
+                                self.emit_invalid_path_type_args(
+                                    "Json",
+                                    "no type arguments",
+                                    type_args.len(),
+                                    span,
+                                );
+                                return None;
+                            }
+                            Some(Ty::HotJson)
+                        }
+                        HotTypeKind::List => {
+                            if type_args.len() != 1 {
+                                self.emit_invalid_path_type_args(
+                                    "List",
+                                    "List<T>",
+                                    type_args.len(),
+                                    span,
+                                );
+                                return None;
+                            }
+                            let elem = self.resolve_type(&type_args[0], span, false)?;
+                            Some(Ty::HotList(Box::new(elem)))
+                        }
+                        HotTypeKind::Map => {
+                            if type_args.len() != 2 {
+                                self.emit_invalid_path_type_args(
+                                    "Map",
+                                    "Map<K, V>",
+                                    type_args.len(),
+                                    span,
+                                );
+                                return None;
+                            }
+                            let k = self.resolve_type(&type_args[0], span, false)?;
+                            let v = self.resolve_type(&type_args[1], span, false)?;
+                            Some(Ty::HotMap(Box::new(k), Box::new(v)))
+                        }
+                        HotTypeKind::Set => {
+                            if type_args.len() != 1 {
+                                self.emit_invalid_path_type_args(
+                                    "Set",
+                                    "Set<T>",
+                                    type_args.len(),
+                                    span,
+                                );
+                                return None;
+                            }
+                            let elem = self.resolve_type(&type_args[0], span, false)?;
+                            Some(Ty::HotSet(Box::new(elem)))
+                        }
+                    };
+                }
+                if !type_args.is_empty() {
+                    self.emit_invalid_path_type_args(
+                        &segments.join("::"),
+                        "no type arguments",
+                        type_args.len(),
+                        span,
+                    );
+                    return None;
+                }
                 match kind {
                     SymKind::Unit => {
                         if let Some(u) = self.info.units.get(&key).cloned() {
@@ -2301,19 +2645,35 @@ impl Checker {
                     }
                 }
             }
-            TypeRef::Named { name, range, span } => self.resolve_named_or_qualified_type(
+            TypeRef::Named {
+                name,
+                type_args,
+                range,
+                span,
+            } => self.resolve_named_or_qualified_type_with_args(
                 std::slice::from_ref(name),
+                type_args,
                 range.as_deref(),
                 *span,
             )?,
             TypeRef::Qualified {
                 segments,
+                type_args,
                 range,
                 span,
-            } => self.resolve_named_or_qualified_type(segments, range.as_deref(), *span)?,
+            } => self.resolve_named_or_qualified_type_with_args(
+                segments,
+                type_args,
+                range.as_deref(),
+                *span,
+            )?,
         };
+        let eff_span = tr.span_opt().unwrap_or(fallback_span);
         if check_size {
-            self.check_stack_size(&ty, tr.span_opt().unwrap_or(fallback_span));
+            if self.post_sigs_done {
+                self.validate_hot_containers_in_ty(&ty, eff_span);
+            }
+            self.check_stack_size(&ty, eff_span);
         }
         Some(ty)
     }
@@ -2989,6 +3349,9 @@ impl Checker {
                                         .with_arg("ty", self.fmt_ty(&et)),
                                     );
                                 }
+                                elem_ty = *et;
+                            }
+                            Ty::HotList(et) => {
                                 elem_ty = *et;
                             }
                             Ty::Iter(pipe) => {
@@ -5140,6 +5503,25 @@ impl Checker {
                     .with_arg("ty", self.fmt_ty(ty)),
                 );
             }
+            if (ctx.in_pure_predicate || ctx.in_const_ctx)
+                && matches!(
+                    expr.kind,
+                    ExprKind::Ident(_)
+                        | ExprKind::SelfVal
+                        | ExprKind::PathCall { .. }
+                        | ExprKind::FnCall { .. }
+                        | ExprKind::MethodCall { .. }
+                        | ExprKind::FieldAccess { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::Try { .. }
+                        | ExprKind::StructLit { .. }
+                        | ExprKind::PathStruct { .. }
+                        | ExprKind::ArrayLit { .. }
+                        | ExprKind::ArrayRepeat { .. }
+                )
+            {
+                self.check_hot_handle_in_pure_expr(ty, expr.span, &ctx.fn_name);
+            }
             self.info.expr_tys.insert(expr.id, ty.clone());
         }
         res
@@ -5760,7 +6142,18 @@ impl Checker {
         let is_builtin_mutating = matches!(
             method,
             "set" | "push_overwrite" | "try_push" | "pop_front" | "clear"
-        );
+        ) || (matches!(
+            method,
+            "push_str"
+                | "push_byte"
+                | "push"
+                | "pop"
+                | "insert"
+                | "remove"
+                | "set_field"
+                | "remove_field"
+        ) && self.probe_method_receiver_mode(receiver, method, env, ctx)
+            != Some(ReceiverKind::RefSelf));
         let probed_trait_mut = !is_builtin_mutating
             && self.probe_method_receiver_mode(receiver, method, env, ctx)
                 == Some(ReceiverKind::MutSelf);
@@ -6360,6 +6753,22 @@ impl Checker {
                 }
                 _ => None,
             },
+            Ty::HotStrBuf
+            | Ty::HotList(_)
+            | Ty::HotMap(_, _)
+            | Ty::HotSet(_)
+            | Ty::HotJson => self.check_std_hot_method_call(
+                expr_id,
+                receiver,
+                &base_rty,
+                &base_disp,
+                method,
+                args,
+                span,
+                env,
+                ctx,
+                &args_ctx,
+            ),
             _ => None,
         };
 
@@ -6605,6 +7014,13 @@ impl Checker {
             } else if self.diags.len() > before_diags {
                 return None;
             }
+        }
+
+        // 0a.5 `std::hot` 托管容器静态构造器（优先于 `trait Json` 分派 `Json::null/parse/...`）
+        if let Some(res) = self.try_check_std_hot_path_call(
+            expr_id, path, type_args, turbofish, args, span, env, ctx, expected,
+        ) {
+            return res;
         }
 
         // 0b. 限定特征调用 `Trait::method(...)` / `alias::Trait::method(...)` / `T::method(...)`
@@ -7165,6 +7581,730 @@ impl Checker {
                 .with_arg("method", member),
         );
         None
+    }
+
+    /// 独立冷路径检查纯谓词/常量上下文中禁止出现 `std::hot` 托管句柄（避免膨胀 `check_expr_mode` 栈帧）。
+    #[inline(never)]
+    fn check_hot_handle_in_pure_expr(&mut self, ty: &Ty, span: Span, fn_name: &str) {
+        if ty.contains_hot_handle(self.tables()) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_STD_HOT_FORBIDDEN_IN_PURE",
+                    "E_STD_HOT_FORBIDDEN_IN_PURE.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", fn_name),
+            );
+        }
+    }
+
+    /// 独立检查 `std::hot` 5 大容器类型的固有方法调用（`#[inline(never)]` 防止深层迭代器链在调试模式下栈溢出）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_std_hot_method_call(
+        &mut self,
+        expr_id: usize,
+        receiver: &Expr,
+        base_rty: &Ty,
+        base_disp: &str,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+        args_ctx: &CheckCtx<'_>,
+    ) -> Option<ExprCheckRes> {
+        let check_arity = |this: &mut Self, exp: usize| -> bool {
+            if args.len() != exp {
+                this.diags.push(
+                    Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &this.file, span)
+                        .with_arg("callee", format!("{base_disp}.{method}"))
+                        .with_arg("expected", exp.to_string())
+                        .with_arg("found", args.len().to_string()),
+                );
+                false
+            } else {
+                true
+            }
+        };
+
+        match base_rty.clone() {
+            Ty::HotStrBuf => match method {
+                "len" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "is_empty" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "push_str" => {
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &aty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "push_byte" => {
+                    let u8_ty = Ty::u8();
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&u8_ty))
+                        {
+                            self.check_assignable(&u8_ty, &aty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "clear" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "as_str" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Str, vec![])))
+                }
+                _ => None,
+            },
+            Ty::HotList(elem) => match method {
+                "len" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "is_empty" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "push" => {
+                    if check_arity(self, 1) {
+                        if let Some((vty, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&elem))
+                        {
+                            self.check_assignable(&elem, &vty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "pop" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Option(elem), vec![])))
+                }
+                "get" => {
+                    if check_arity(self, 1) {
+                        if let Some((ity, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&Ty::u64()))
+                        {
+                            self.check_assignable(&Ty::u64(), &ity, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(elem), vec![])))
+                }
+                "set" => {
+                    if check_arity(self, 2) {
+                        let a0_ctx = self.ctx_with_extra_exprs(args_ctx, env, &args[1..]);
+                        if let Some((ity, _)) =
+                            self.check_expr(&args[0], env, &a0_ctx, Some(&Ty::u64()))
+                        {
+                            self.check_assignable(&Ty::u64(), &ity, &args[0], args[0].span, method);
+                        }
+                        if let Some((vty, _)) =
+                            self.check_expr(&args[1], env, args_ctx, Some(&elem))
+                        {
+                            self.check_assignable(&elem, &vty, &args[1], args[1].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "clear" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "iter" => {
+                    let _ = check_arity(self, 0);
+                    let pipe = IterPipeKind::HotListRef { elem };
+                    self.info.resolved_methods.insert(
+                        expr_id,
+                        ResolvedMethodTarget::IterOp {
+                            op: IterMethodOp::EnterHotList,
+                            pipe: pipe.clone(),
+                        },
+                    );
+                    let roots = self.derive_view_roots(receiver, env, ctx);
+                    Some(Some((Ty::Iter(Box::new(pipe)), roots)))
+                }
+                _ => None,
+            },
+            Ty::HotMap(k_ty, v_ty) => match method {
+                "len" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "is_empty" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "insert" => {
+                    if check_arity(self, 2) {
+                        let a0_ctx = self.ctx_with_extra_exprs(args_ctx, env, &args[1..]);
+                        if let Some((kt, _)) =
+                            self.check_expr(&args[0], env, &a0_ctx, Some(&k_ty))
+                        {
+                            self.check_assignable(&k_ty, &kt, &args[0], args[0].span, method);
+                        }
+                        if let Some((vt, _)) =
+                            self.check_expr(&args[1], env, args_ctx, Some(&v_ty))
+                        {
+                            self.check_assignable(&v_ty, &vt, &args[1], args[1].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(v_ty), vec![])))
+                }
+                "get" | "remove" => {
+                    if check_arity(self, 1) {
+                        if let Some((kt, _)) =
+                            self.check_expr_borrowed(&args[0], env, args_ctx, Some(&k_ty))
+                        {
+                            self.check_assignable(&k_ty, &kt, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(v_ty), vec![])))
+                }
+                "contains_key" => {
+                    if check_arity(self, 1) {
+                        if let Some((kt, _)) =
+                            self.check_expr_borrowed(&args[0], env, args_ctx, Some(&k_ty))
+                        {
+                            self.check_assignable(&k_ty, &kt, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "clear" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "keys" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::HotList(k_ty), vec![])))
+                }
+                _ => None,
+            },
+            Ty::HotSet(elem) => match method {
+                "len" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "is_empty" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "insert" => {
+                    if check_arity(self, 1) {
+                        if let Some((vt, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&elem))
+                        {
+                            self.check_assignable(&elem, &vt, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "contains" | "remove" => {
+                    if check_arity(self, 1) {
+                        if let Some((vt, _)) =
+                            self.check_expr_borrowed(&args[0], env, args_ctx, Some(&elem))
+                        {
+                            self.check_assignable(&elem, &vt, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "clear" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Unit, vec![])))
+                }
+                "to_list" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::HotList(elem), vec![])))
+                }
+                _ => None,
+            },
+            Ty::HotJson => match method {
+                "stringify" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Str, vec![])))
+                }
+                "is_null" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "as_bool" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Option(Box::new(Ty::Bool)), vec![])))
+                }
+                "as_i64" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Option(Box::new(Ty::i64())), vec![])))
+                }
+                "as_decimal_str" | "as_str" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Option(Box::new(Ty::Str)), vec![])))
+                }
+                "len" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "get_index" => {
+                    if check_arity(self, 1) {
+                        if let Some((ity, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&Ty::u64()))
+                        {
+                            self.check_assignable(&Ty::u64(), &ity, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(Box::new(Ty::HotJson)), vec![])))
+                }
+                "get_field" => {
+                    if check_arity(self, 1) {
+                        if let Some((kt, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &kt, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(Box::new(Ty::HotJson)), vec![])))
+                }
+                "push" => {
+                    if check_arity(self, 1) {
+                        if let Some((vt, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&Ty::HotJson))
+                        {
+                            self.check_assignable(
+                                &Ty::HotJson,
+                                &vt,
+                                &args[0],
+                                args[0].span,
+                                method,
+                            );
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "set_field" => {
+                    if check_arity(self, 2) {
+                        let a0_ctx = self.ctx_with_extra_exprs(args_ctx, env, &args[1..]);
+                        if let Some((kt, _)) =
+                            self.check_expr(&args[0], env, &a0_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &kt, &args[0], args[0].span, method);
+                        }
+                        if let Some((vt, _)) =
+                            self.check_expr(&args[1], env, args_ctx, Some(&Ty::HotJson))
+                        {
+                            self.check_assignable(
+                                &Ty::HotJson,
+                                &vt,
+                                &args[1],
+                                args[1].span,
+                                method,
+                            );
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "remove_field" => {
+                    if check_arity(self, 1) {
+                        if let Some((kt, _)) =
+                            self.check_expr(&args[0], env, args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &kt, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "keys" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::HotList(Box::new(Ty::Str)), vec![])))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_check_std_hot_path_call(
+        &mut self,
+        expr_id: usize,
+        path: &[String],
+        type_args: &[PathArg],
+        turbofish: &[TypeRef],
+        args: &[Expr],
+        span: Span,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+        expected: Option<&Ty>,
+    ) -> Option<ExprCheckRes> {
+        use crate::std_hot::{hot_type_kind_from_key, HotTypeKind};
+        if path.len() < 2 {
+            return None;
+        }
+        let head = &path[..path.len() - 1];
+        let member = path.last().unwrap().as_str();
+        let before = self.diags.len();
+        let resolved = self.resolve_symbol_head(head, span);
+        if self.diags.len() > before {
+            return Some(None);
+        }
+        let (sym_key, SymKind::Struct) = resolved? else {
+            return None;
+        };
+        let hk = hot_type_kind_from_key(&sym_key)?;
+        if hk == HotTypeKind::Json && matches!(member, "to_json" | "from_json") {
+            return None;
+        }
+        if !turbofish.is_empty() {
+            self.emit_invalid_path_type_args(
+                &head.join("::"),
+                "no trailing turbofish arguments",
+                turbofish.len(),
+                span,
+            );
+            return Some(None);
+        }
+        if self.scope.module_kind != ModuleKind::Hotfix {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_STD_HOT_REQUIRES_HOTFIX",
+                    "E_STD_HOT_REQUIRES_HOTFIX.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("path", path.join("::")),
+            );
+        }
+
+        let check_arity = |this: &mut Self, exp: usize| -> bool {
+            if args.len() != exp {
+                this.diags.push(
+                    Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &this.file, span)
+                        .with_arg("callee", format!("{}::{member}", head.join("::")))
+                        .with_arg("expected", exp.to_string())
+                        .with_arg("found", args.len().to_string()),
+                );
+                false
+            } else {
+                true
+            }
+        };
+
+        let res_ty = match hk {
+            HotTypeKind::StrBuf => {
+                if !type_args.is_empty() {
+                    self.emit_invalid_path_type_args(
+                        "StrBuf",
+                        "no type arguments",
+                        type_args.len(),
+                        span,
+                    );
+                    return Some(None);
+                }
+                match member {
+                    "new" => {
+                        let _ = check_arity(self, 0);
+                        Ty::HotStrBuf
+                    }
+                    "with_cap" => {
+                        if check_arity(self, 1) {
+                            if let Some((aty, _)) =
+                                self.check_expr(&args[0], env, ctx, Some(&Ty::u64()))
+                            {
+                                self.check_assignable(
+                                    &Ty::u64(),
+                                    &aty,
+                                    &args[0],
+                                    args[0].span,
+                                    "with_cap",
+                                );
+                            }
+                        }
+                        Ty::HotStrBuf
+                    }
+                    "from_str" => {
+                        if check_arity(self, 1) {
+                            if let Some((aty, _)) =
+                                self.check_expr(&args[0], env, ctx, Some(&Ty::Str))
+                            {
+                                self.check_assignable(
+                                    &Ty::Str,
+                                    &aty,
+                                    &args[0],
+                                    args[0].span,
+                                    "from_str",
+                                );
+                            }
+                        }
+                        Ty::HotStrBuf
+                    }
+                    _ => {
+                        self.emit_unknown_method(&Ty::HotStrBuf, member, span);
+                        return Some(None);
+                    }
+                }
+            }
+            HotTypeKind::List => {
+                if !matches!(member, "new" | "with_cap") {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_METHOD",
+                            "E_UNKNOWN_METHOD.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", "List")
+                        .with_arg("method", member),
+                    );
+                    return Some(None);
+                }
+                let elem_ty = if !type_args.is_empty() {
+                    let [PathArg::Type(tr)] = type_args else {
+                        self.emit_invalid_path_type_args(
+                            "List",
+                            "List<T>",
+                            type_args.len(),
+                            span,
+                        );
+                        return Some(None);
+                    };
+                    let Some(et) = self.resolve_type(tr, tr.span_opt().unwrap_or(span), false)
+                    else {
+                        return Some(None);
+                    };
+                    et
+                } else if let Some(Ty::HotList(et)) = expected {
+                    (**et).clone()
+                } else {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_TYPE_ANNOTATION_NEEDED",
+                            "E_TYPE_ANNOTATION_NEEDED.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("expr", format!("List::{member}")),
+                    );
+                    return Some(None);
+                };
+                if member == "new" {
+                    let _ = check_arity(self, 0);
+                } else if check_arity(self, 1) {
+                    if let Some((aty, _)) =
+                        self.check_expr(&args[0], env, ctx, Some(&Ty::u64()))
+                    {
+                        self.check_assignable(
+                            &Ty::u64(),
+                            &aty,
+                            &args[0],
+                            args[0].span,
+                            "with_cap",
+                        );
+                    }
+                }
+                let lt = Ty::HotList(Box::new(elem_ty));
+                self.validate_hot_containers_in_ty(&lt, span);
+                lt
+            }
+            HotTypeKind::Map => {
+                if member != "new" {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_METHOD",
+                            "E_UNKNOWN_METHOD.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", "Map")
+                        .with_arg("method", member),
+                    );
+                    return Some(None);
+                }
+                let (k_ty, v_ty) = if !type_args.is_empty() {
+                    let [PathArg::Type(ktr), PathArg::Type(vtr)] = type_args else {
+                        self.emit_invalid_path_type_args(
+                            "Map",
+                            "Map<K, V>",
+                            type_args.len(),
+                            span,
+                        );
+                        return Some(None);
+                    };
+                    let Some(kt) = self.resolve_type(ktr, ktr.span_opt().unwrap_or(span), false)
+                    else {
+                        return Some(None);
+                    };
+                    let Some(vt) = self.resolve_type(vtr, vtr.span_opt().unwrap_or(span), false)
+                    else {
+                        return Some(None);
+                    };
+                    (kt, vt)
+                } else if let Some(Ty::HotMap(kt, vt)) = expected {
+                    ((**kt).clone(), (**vt).clone())
+                } else {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_TYPE_ANNOTATION_NEEDED",
+                            "E_TYPE_ANNOTATION_NEEDED.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("expr", "Map::new"),
+                    );
+                    return Some(None);
+                };
+                let _ = check_arity(self, 0);
+                let mt = Ty::HotMap(Box::new(k_ty), Box::new(v_ty));
+                self.validate_hot_containers_in_ty(&mt, span);
+                mt
+            }
+            HotTypeKind::Set => {
+                if member != "new" {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_METHOD",
+                            "E_UNKNOWN_METHOD.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("ty", "Set")
+                        .with_arg("method", member),
+                    );
+                    return Some(None);
+                }
+                let elem_ty = if !type_args.is_empty() {
+                    let [PathArg::Type(tr)] = type_args else {
+                        self.emit_invalid_path_type_args("Set", "Set<T>", type_args.len(), span);
+                        return Some(None);
+                    };
+                    let Some(et) = self.resolve_type(tr, tr.span_opt().unwrap_or(span), false)
+                    else {
+                        return Some(None);
+                    };
+                    et
+                } else if let Some(Ty::HotSet(et)) = expected {
+                    (**et).clone()
+                } else {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_TYPE_ANNOTATION_NEEDED",
+                            "E_TYPE_ANNOTATION_NEEDED.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("expr", "Set::new"),
+                    );
+                    return Some(None);
+                };
+                let _ = check_arity(self, 0);
+                let st = Ty::HotSet(Box::new(elem_ty));
+                self.validate_hot_containers_in_ty(&st, span);
+                st
+            }
+            HotTypeKind::Json => {
+                if !type_args.is_empty() {
+                    self.emit_invalid_path_type_args(
+                        "Json",
+                        "no type arguments",
+                        type_args.len(),
+                        span,
+                    );
+                    return Some(None);
+                }
+                match member {
+                    "null" | "array" | "object" => {
+                        let _ = check_arity(self, 0);
+                        Ty::HotJson
+                    }
+                    "bool" => {
+                        if check_arity(self, 1) {
+                            if let Some((aty, _)) =
+                                self.check_expr(&args[0], env, ctx, Some(&Ty::Bool))
+                            {
+                                self.check_assignable(
+                                    &Ty::Bool,
+                                    &aty,
+                                    &args[0],
+                                    args[0].span,
+                                    "bool",
+                                );
+                            }
+                        }
+                        Ty::HotJson
+                    }
+                    "int" => {
+                        if check_arity(self, 1) {
+                            if let Some((aty, _)) =
+                                self.check_expr(&args[0], env, ctx, Some(&Ty::i64()))
+                            {
+                                self.check_assignable(
+                                    &Ty::i64(),
+                                    &aty,
+                                    &args[0],
+                                    args[0].span,
+                                    "int",
+                                );
+                            }
+                        }
+                        Ty::HotJson
+                    }
+                    "str" => {
+                        if check_arity(self, 1) {
+                            if let Some((aty, _)) =
+                                self.check_expr(&args[0], env, ctx, Some(&Ty::Str))
+                            {
+                                self.check_assignable(
+                                    &Ty::Str,
+                                    &aty,
+                                    &args[0],
+                                    args[0].span,
+                                    "str",
+                                );
+                            }
+                        }
+                        Ty::HotJson
+                    }
+                    "decimal_str" | "parse" => {
+                        if check_arity(self, 1) {
+                            if let Some((aty, _)) =
+                                self.check_expr(&args[0], env, ctx, Some(&Ty::Str))
+                            {
+                                self.check_assignable(
+                                    &Ty::Str,
+                                    &aty,
+                                    &args[0],
+                                    args[0].span,
+                                    member,
+                                );
+                            }
+                        }
+                        Ty::Result(Box::new(Ty::HotJson), Box::new(Ty::Str))
+                    }
+                    _ => {
+                        self.emit_unknown_method(&Ty::HotJson, member, span);
+                        return Some(None);
+                    }
+                }
+            }
+        };
+
+        self.info.resolved_paths.insert(
+            expr_id,
+            ResolvedPathTarget::StdHotCtor(hk, member.to_string()),
+        );
+        Some(Some((res_ty, vec![])))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9504,9 +10644,10 @@ impl Checker {
             PathArg::ConstCap(c) => Some(c.clone()),
             PathArg::Type(TypeRef::Named {
                 name,
+                type_args,
                 range: None,
                 span,
-            }) => {
+            }) if type_args.is_empty() => {
                 if is_reserved_type_name(name) {
                     return None;
                 }
@@ -9519,9 +10660,10 @@ impl Checker {
             }
             PathArg::Type(TypeRef::Qualified {
                 segments,
+                type_args,
                 range: None,
                 span,
-            }) => {
+            }) if type_args.is_empty() => {
                 let is_bytes_len =
                     segments.len() >= 2 && segments.last().map(String::as_str) == Some("BYTES_LEN");
                 if is_bytes_len

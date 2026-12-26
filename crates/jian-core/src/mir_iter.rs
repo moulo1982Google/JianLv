@@ -43,6 +43,13 @@ enum BorrowedPipeState {
         elem_ty: Ty,
         elem_lid: LayoutId,
     },
+    HotListRef {
+        handle_reg: u16,
+        idx_reg: u16,
+        len_reg: u16,
+        elem_ty: Ty,
+        opt_elem_lid: LayoutId,
+    },
     Range {
         cur_reg: u16,
         end_reg: u16,
@@ -94,6 +101,7 @@ impl BorrowedPipeState {
             Self::ArrayRef { elem_ty, .. }
             | Self::SliceRef { elem_ty, .. }
             | Self::RingBufRef { elem_ty, .. }
+            | Self::HotListRef { elem_ty, .. }
             | Self::OwnedSlot { item_ty: elem_ty, .. }
             | Self::Chain { elem_ty, .. } => elem_ty.clone(),
             Self::Range { width, .. } => Ty::Int {
@@ -365,7 +373,12 @@ impl<'a> MirModuleBuilder<'a> {
         let opt_lid = self.lb.intern_ty(&opt_ty)?;
         let line = 1u32;
 
-        let mut fb = FnBuilder::new(self, "<builtin:iter>", "", ModuleKind::Normal, &sig, &opt_ty, false)?;
+        let mkind = if self.is_hotfix_pack {
+            ModuleKind::Hotfix
+        } else {
+            ModuleKind::Normal
+        };
+        let mut fb = FnBuilder::new(self, "<builtin:iter>", "", mkind, &sig, &opt_ty, false)?;
         let sret_r = 0u16;
         let self_r = 1u16;
 
@@ -1030,6 +1043,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
                 match self.mb.val_kind_of(target_ty)? {
                     ValKind::Unit => Ok(MirVal::Unit),
+                    ValKind::Scalar(RegTy::HotHandle(_)) => {
+                        let sr = self.expect_reg(lv)?;
+                        let dr = self.alloc_reg(self.reg_types[sr as usize]);
+                        self.emit_rrr(Opcode::HotClone, 0, dr, sr, 0, line);
+                        Ok(MirVal::Reg(dr))
+                    }
                     ValKind::Scalar(rt) => {
                         let sr = self.expect_reg(lv)?;
                         let dr = self.alloc_reg(rt);
@@ -1044,7 +1063,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     }
                     ValKind::Agg(lid) => {
                         let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
-                        self.copy_val_to_mem(dp, lid, lv, line)?;
+                        if self.mb.lb.layouts[lid as usize].contains_hot_handle() {
+                            let (src_reg, _, _) = self.expect_ptr(lv, line)?;
+                            self.emit_rrr(Opcode::HotCloneAgg, 0, dp, src_reg, 0, line);
+                        } else {
+                            self.copy_val_to_mem(dp, lid, lv, line)?;
+                        }
                         Ok(out_val)
                     }
                 }
@@ -1171,6 +1195,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let a = self.expect_reg(lv)?;
                 let b = self.expect_reg(rv)?;
                 self.emit_rrr(Opcode::OptSliceEq, ne_aux, dst, a, b, line);
+            }
+            ValKind::Scalar(RegTy::HotHandle(_)) => {
+                let a = self.expect_reg(lv)?;
+                let b = self.expect_reg(rv)?;
+                self.emit_rrr(Opcode::HotEq, ne_aux, dst, a, b, line);
             }
             ValKind::Scalar(_) => {
                 let w = match base {
@@ -1498,6 +1527,22 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     elem_lid,
                 })
             }
+            (IterMethodOp::EnterHotList, IterPipeKind::HotListRef { elem }) => {
+                let hv = self.lower_expr_val(receiver)?;
+                let handle_reg = self.expect_reg(hv)?;
+                let idx_reg = self.alloc_reg(RegTy::U64);
+                self.emit_ri(Opcode::ConstU32Zero, 0, idx_reg, 0, line);
+                let len_reg = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, len_reg, handle_reg, 0, line);
+                let opt_elem_lid = self.mb.lb.intern_ty(&Ty::Option(elem.clone()))?;
+                Ok(BorrowedPipeState::HotListRef {
+                    handle_reg,
+                    idx_reg,
+                    len_reg,
+                    elem_ty: (**elem).clone(),
+                    opt_elem_lid,
+                })
+            }
             (IterMethodOp::EnterRange, IterPipeKind::Range { width, inclusive }) => {
                 let ExprKind::Range { start, end, .. } = &receiver.kind else {
                     return Err("EnterRange expects Range".to_string());
@@ -1690,6 +1735,58 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let ep = self.alloc_reg(RegTy::ConstPtr(*elem_lid));
                 self.emit_rrr(Opcode::RingBufElemConstPtr, 0, ep, ptr_reg, *idx_reg, line);
                 let val = self.read_elem_from_const_ptr(ep, elem_ty, *elem_lid, line)?;
+                let one = self.emit_int_const(IntWidth::U64, 1, line);
+                self.emit_int_add_in_place(IntWidth::U64, MirVal::Reg(*idx_reg), one, line)?;
+                Ok(val)
+            }
+            BorrowedPipeState::HotListRef {
+                handle_reg,
+                idx_reg,
+                len_reg,
+                elem_ty,
+                opt_elem_lid,
+            } => {
+                let done_cmp = self.emit_int_cmp(
+                    IntWidth::U64,
+                    CmpCond::Ge,
+                    MirVal::Reg(*idx_reg),
+                    MirVal::Reg(*len_reg),
+                    line,
+                )?;
+                let br = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, done_cmp, 0, line);
+                done_patches.push(br);
+                let sidx = self.alloc_frame_slot(*opt_elem_lid);
+                let opt_p = self.alloc_reg(RegTy::MutPtr(*opt_elem_lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, opt_p, sidx, line);
+                self.emit_rrr(
+                    Opcode::HotListOp,
+                    crate::jbc::HotListOp::Get as u8,
+                    opt_p,
+                    *handle_reg,
+                    *idx_reg,
+                    line,
+                );
+                let is_some = self.emit_opt_is_some(
+                    MirVal::Ptr {
+                        reg: opt_p,
+                        lid: *opt_elem_lid,
+                        is_mut: true,
+                    },
+                    line,
+                )?;
+                let br_none = self.cur_pc();
+                self.emit_br(Opcode::BrIfFalse, 0, is_some, 0, line);
+                done_patches.push(br_none);
+                let val = self.extract_option_some_val(
+                    MirVal::Ptr {
+                        reg: opt_p,
+                        lid: *opt_elem_lid,
+                        is_mut: true,
+                    },
+                    elem_ty,
+                    line,
+                )?;
                 let one = self.emit_int_const(IntWidth::U64, 1, line);
                 self.emit_int_add_in_place(IntWidth::U64, MirVal::Reg(*idx_reg), one, line)?;
                 Ok(val)

@@ -408,6 +408,17 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
                 );
                 continue;
             }
+            if crate::std_hot::is_std_hot_import(imp) {
+                crate::std_hot::apply_std_hot_import(
+                    imp,
+                    &mut scope,
+                    &mut info,
+                    Some(&mut all_item_meta),
+                    &cur_display,
+                    &mut diags,
+                );
+                continue;
+            }
             let first = &imp.path[0];
             let target_pkg_id = if first == "pkg" {
                 cur_pkg_id
@@ -1070,10 +1081,15 @@ fn collect_ty_ref_keys(ty: &Ty, out: &mut Vec<String>) {
                 out.push(name.clone());
             }
         }
-        Ty::Option(i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::RingBuf(i, _) => {
+        Ty::Option(i)
+        | Ty::Array(i, _)
+        | Ty::Slice(i)
+        | Ty::RingBuf(i, _)
+        | Ty::HotList(i)
+        | Ty::HotSet(i) => {
             collect_ty_ref_keys(i, out);
         }
-        Ty::Result(ok, err) => {
+        Ty::Result(ok, err) | Ty::HotMap(ok, err) => {
             collect_ty_ref_keys(ok, out);
             collect_ty_ref_keys(err, out);
         }

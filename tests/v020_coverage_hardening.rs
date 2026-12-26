@@ -144,6 +144,7 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
     assert_eq!(
         TypeRef::Named {
             name: "I32".to_string(),
+            type_args: vec![],
             range: Some(Box::new((b_int.clone(), b_fix.clone()))),
             span: sp,
         }
@@ -153,6 +154,7 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
     assert_eq!(
         TypeRef::Qualified {
             segments: vec!["a".to_string(), "Price".to_string()],
+            type_args: vec![],
             range: Some(Box::new((b_int, b_fix))),
             span: sp,
         }
@@ -187,6 +189,7 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
         TypeRef::StateView(
             Box::new(TypeRef::Qualified {
                 segments: vec!["core".to_string(), "Book".to_string()],
+                type_args: vec![],
                 range: None,
                 span: sp,
             }),

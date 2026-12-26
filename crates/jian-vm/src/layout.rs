@@ -27,9 +27,14 @@ pub mod layout_flags {
     pub const CONTAINS_RINGBUF: u16 = 1 << 2;
     /// 直接或传递包含冷状态块 `StateBlock` 或一等状态机 `StateMachine`（供 `Hotfix` 防火墙传递执法）。
     pub const CONTAINS_STATE_OR_SM: u16 = 1 << 3;
+    /// 直接或传递包含 `std::hot` 隔离托管堆安全句柄（`HotHandle`，冷态/状态机/Bytes/Json 严禁携带）。
+    pub const CONTAINS_HOT_HANDLE: u16 = 1 << 4;
     /// 所有已知合法标志位掩码。
-    pub const ALL_KNOWN: u16 =
-        POD_BITWISE_EQ | CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM;
+    pub const ALL_KNOWN: u16 = POD_BITWISE_EQ
+        | CONTAINS_STR
+        | CONTAINS_RINGBUF
+        | CONTAINS_STATE_OR_SM
+        | CONTAINS_HOT_HANDLE;
 }
 
 /// 结构体、冷态块或和类型变体的单个字段元数据。
@@ -112,6 +117,23 @@ pub enum LayoutKind {
     StateMachineError {
         str_layout: LayoutId,
     },
+    /// `std::hot::StrBuf` 托管堆句柄（固定 8 字节代际句柄，仅限 `hotfix module`）。
+    HotStrBuf,
+    /// `std::hot::List<T>` 托管堆句柄。
+    HotList {
+        elem_layout: LayoutId,
+    },
+    /// `std::hot::Map<K, V>` 托管堆句柄。
+    HotMap {
+        key_layout: LayoutId,
+        val_layout: LayoutId,
+    },
+    /// `std::hot::Set<T>` 托管堆句柄。
+    HotSet {
+        elem_layout: LayoutId,
+    },
+    /// `std::hot::Json` 托管堆句柄。
+    HotJson,
 }
 
 /// 单个类型的完整扁平 `repr(C)` 布局描述符。
@@ -135,7 +157,17 @@ impl TypeLayout {
                 | LayoutKind::Fixed { .. }
                 | LayoutKind::Bps
                 | LayoutKind::Str
+                | LayoutKind::HotStrBuf
+                | LayoutKind::HotList { .. }
+                | LayoutKind::HotMap { .. }
+                | LayoutKind::HotSet { .. }
+                | LayoutKind::HotJson
         )
+    }
+
+    /// 是否直接或传递包含 `std::hot` 托管句柄。
+    pub const fn contains_hot_handle(&self) -> bool {
+        (self.flags & layout_flags::CONTAINS_HOT_HANDLE) != 0
     }
 
     /// 是否直接或传递包含不可变字符串句柄 `Str`。
@@ -486,12 +518,16 @@ pub fn recompute_layout_metrics(
                     .checked_add(fl.size as u64)
                     .ok_or_else(|| "raw size sum overflow".to_string())?;
                 all_pod &= fl.is_pod_bitwise_eq();
-                trans_flags |= fl.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
+                trans_flags |= fl.flags
+                    & (CONTAINS_STR
+                        | CONTAINS_RINGBUF
+                        | CONTAINS_STATE_OR_SM
+                        | CONTAINS_HOT_HANDLE);
             }
             let total = align_up_u64(off, max_align).ok_or_else(|| "total size overflow".to_string())?;
             let sz = u32::try_from(total).map_err(|_| "total size exceeds u32".to_string())?;
             let al = u32::try_from(max_align).map_err(|_| "align exceeds u32".to_string())?;
-            let pod = if all_pod && total == sum_sizes {
+            let pod = if all_pod && (trans_flags & CONTAINS_HOT_HANDLE) == 0 && total == sum_sizes {
                 POD_BITWISE_EQ
             } else {
                 0
@@ -520,12 +556,16 @@ pub fn recompute_layout_metrics(
                 .checked_mul(*cap as u64)
                 .ok_or_else(|| "Array total size overflow".to_string())?;
             let sz = u32::try_from(total).map_err(|_| "Array size exceeds u32".to_string())?;
-            let pod = if el.is_pod_bitwise_eq() && exp_stride == (el.size as u64) {
+            let trans = el.flags
+                & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM | CONTAINS_HOT_HANDLE);
+            let pod = if el.is_pod_bitwise_eq()
+                && (trans & CONTAINS_HOT_HANDLE) == 0
+                && exp_stride == (el.size as u64)
+            {
                 POD_BITWISE_EQ
             } else {
                 0
             };
-            let trans = el.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
             (sz, el.align.max(1), trans | pod)
         }
         LayoutKind::RingBuf {
@@ -560,8 +600,8 @@ pub fn recompute_layout_metrics(
                 .ok_or_else(|| "RingBuf total size overflow".to_string())?;
             let sz = u32::try_from(total).map_err(|_| "RingBuf total size exceeds u32".to_string())?;
             let al = u32::try_from(align).map_err(|_| "RingBuf align exceeds u32".to_string())?;
-            let trans =
-                CONTAINS_RINGBUF | (el.flags & (CONTAINS_STR | CONTAINS_STATE_OR_SM));
+            let trans = CONTAINS_RINGBUF
+                | (el.flags & (CONTAINS_STR | CONTAINS_STATE_OR_SM | CONTAINS_HOT_HANDLE));
             (sz, al, trans)
         }
         LayoutKind::Option {
@@ -582,7 +622,8 @@ pub fn recompute_layout_metrics(
                 .ok_or_else(|| "Option total size overflow".to_string())?;
             let sz = u32::try_from(total).map_err(|_| "Option total size exceeds u32".to_string())?;
             let al = u32::try_from(align).map_err(|_| "Option align exceeds u32".to_string())?;
-            let trans = sl.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
+            let trans = sl.flags
+                & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM | CONTAINS_HOT_HANDLE);
             (sz, al, trans)
         }
         LayoutKind::Result {
@@ -609,7 +650,7 @@ pub fn recompute_layout_metrics(
             let sz = u32::try_from(total).map_err(|_| "Result total size exceeds u32".to_string())?;
             let al = u32::try_from(align).map_err(|_| "Result align exceeds u32".to_string())?;
             let trans = (ol.flags | el.flags)
-                & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
+                & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM | CONTAINS_HOT_HANDLE);
             (sz, al, trans)
         }
         LayoutKind::Enum {
@@ -668,8 +709,11 @@ pub fn recompute_layout_metrics(
                     voff = voff
                         .checked_add(fl.size as u64)
                         .ok_or_else(|| "variant field size overflow".to_string())?;
-                    trans_flags |=
-                        fl.flags & (CONTAINS_STR | CONTAINS_RINGBUF | CONTAINS_STATE_OR_SM);
+                    trans_flags |= fl.flags
+                        & (CONTAINS_STR
+                            | CONTAINS_RINGBUF
+                            | CONTAINS_STATE_OR_SM
+                            | CONTAINS_HOT_HANDLE);
                 }
                 let vsz = align_up_u64(voff, valign).ok_or_else(|| "variant total size overflow".to_string())?;
                 max_payload = max_payload.max(vsz);
@@ -698,6 +742,25 @@ pub fn recompute_layout_metrics(
                 return Err("StateMachineError.str_layout must point to Str layout".to_string());
             }
             (24, 8, CONTAINS_STR)
+        }
+        LayoutKind::HotStrBuf | LayoutKind::HotJson => (8, 8, CONTAINS_HOT_HANDLE),
+        LayoutKind::HotList { elem_layout } | LayoutKind::HotSet { elem_layout } => {
+            if layouts.get(*elem_layout as usize).is_none() {
+                return Err(format!("invalid Hot container elem layout L{elem_layout}"));
+            }
+            (8, 8, CONTAINS_HOT_HANDLE)
+        }
+        LayoutKind::HotMap {
+            key_layout,
+            val_layout,
+        } => {
+            if layouts.get(*key_layout as usize).is_none() {
+                return Err(format!("invalid HotMap key layout L{key_layout}"));
+            }
+            if layouts.get(*val_layout as usize).is_none() {
+                return Err(format!("invalid HotMap val layout L{val_layout}"));
+            }
+            (8, 8, CONTAINS_HOT_HANDLE)
         }
     };
 
@@ -884,6 +947,24 @@ pub fn hash_layout_structural(
             hash_variants_structural(h, layouts, *tag_bytes, *payload_off, variants, visiting)?;
         }
         LayoutKind::StateMachineError { .. } => h.update(&[16u8]),
+        LayoutKind::HotStrBuf => h.update(&[17u8]),
+        LayoutKind::HotList { elem_layout } => {
+            h.update(&[18u8]);
+            hash_layout_structural(h, layouts, *elem_layout, visiting)?;
+        }
+        LayoutKind::HotMap {
+            key_layout,
+            val_layout,
+        } => {
+            h.update(&[19u8]);
+            hash_layout_structural(h, layouts, *key_layout, visiting)?;
+            hash_layout_structural(h, layouts, *val_layout, visiting)?;
+        }
+        LayoutKind::HotSet { elem_layout } => {
+            h.update(&[20u8]);
+            hash_layout_structural(h, layouts, *elem_layout, visiting)?;
+        }
+        LayoutKind::HotJson => h.update(&[21u8]),
     }
     visiting.remove(&lid);
     Ok(())
@@ -1031,6 +1112,17 @@ pub fn analyze_layout_derive_caps(layouts: &[TypeLayout]) -> LayoutDeriveCaps {
                 LayoutKind::StateMachineError { .. } => {
                     s_i = true;
                 }
+                LayoutKind::HotStrBuf | LayoutKind::HotJson => {}
+                LayoutKind::HotList { elem_layout } | LayoutKind::HotSet { elem_layout } => {
+                    absorb(*elem_layout);
+                }
+                LayoutKind::HotMap {
+                    key_layout,
+                    val_layout,
+                } => {
+                    absorb(*key_layout);
+                    absorb(*val_layout);
+                }
             }
             if e_i != empty[i] || s_i != sm[i] {
                 empty[i] = e_i;
@@ -1127,7 +1219,12 @@ fn compute_wire_bytes_inner(
         LayoutKind::Str
         | LayoutKind::StateMachine { .. }
         | LayoutKind::StateMachineEvent { .. }
-        | LayoutKind::StateMachineError { .. } => None,
+        | LayoutKind::StateMachineError { .. }
+        | LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => None,
     };
     *depth -= 1;
     res.filter(|&w| w <= MAX_STACK_TYPE_BYTES)

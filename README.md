@@ -58,9 +58,9 @@
 
 ---
 
-## 现在做到哪了？（`v0.4.0` Step 3A + Step 3B 全量收官：138 指令 Tier-1 JIT / `--aot`、`trait` / 惰性 `Iterator` / `@derive` / `const fn` / `embed_*` / `jian fmt`）
+## 现在做到哪了？（`v0.5.0` Step 4 收官：同源在线热更引擎、`std::hot` 隔离托管堆、桌面分级热更新与 L5 混沌压测网）
 
-目前已完成 **`v0.4.0` 全里程碑（Step 1 + Step 2A + Step 2B + Step 3A + Step 3B）**：四 Crate Workspace 物理隔离架构、纯 Rust 寄存器虚拟机 `jian-vm`（Tier-0）、有界无栈协程与词法 `with` 处理器、`std::host` 纯标准库 HTTP/1.1 服务、多协程 `JWAL_V1` 确定性录制回放、全量 138/138 指令 `.jbc` v0.3 Tier-1 Cranelift `0.138` JIT / `--aot` 共用编译与原生打包，以及零动态派发 `trait` / 受限泛型、双层零堆惰性 `Iterator`、内置 `@derive` / `format`、统一拓扑 `const fn` 沙盒、5 层沙盒 `embed_*` 与零配置注释保真 `jian fmt`：
+目前已完成 **`v0.5.0`（Step 1 + Step 2A + Step 2B + Step 3A + Step 3B + Step 4）**：四 Crate Workspace 物理隔离架构、纯 Rust 寄存器虚拟机 `jian-vm`（Tier-0）、有界无栈协程与词法 `with` 处理器、`std::host` 纯标准库 HTTP/1.1 服务、多协程 `JWAL_V1` 确定性录制回放、全量 `.jbc` v0.4 Tier-1 Cranelift `0.138` JIT / `--aot` 共用编译与原生打包、`trait` / 惰性 `Iterator` / `@derive` / `const fn` / `embed_*` / `jian fmt`，以及**零依赖 RFC 8032 Ed25519 验签与 `.jhf` 增量热更包、双槽安全点在线热更与 `< 1ms` 回滚、`std::hot` 隔离托管堆与桌面防变砖分级热更新**：
 * **精确类型、定点算术与零堆容器（Step 1A）**：精确位宽整数（`I8..I128` / `U8..U64`、`Int = I64`）、禁裸浮点与 `10^8` 定点量纲（`Price` / `Qty` / `Notional` 及自定义 `unit`）、广义区间精化（`Bps<min..=max>`）、`struct` / 三态 `enum` / `Option` / `Result` + `?`、面向表达式的穷尽 `if` / `match`、栈容器（`Array` / `FixedStr` / `RingBuf`）、有界 `for` 循环与非逃逸只读 `Slice<T>`；
 * **多文件模块防火墙与声明式包管理（Step 1B）**：目录即模块、三档可见性（私有 / `pub(pkg)` / `pub`）与 6 类签名防泄露、纯声明式 `Jian.toml` / 确定性 `Jian.lock`（内置纯 Rust FIPS 180-4 SHA-256）、`[workspace]`（含虚拟工作区与 `-p`）、`path` / `git` / `vendor`、迭代不动点 MVS + 根可达性剪枝、`allow_effects` 能力防火墙与冷态单主版本铁律；
 * **冷热物理隔离与一等状态机 Move 语义（Step 1B）**：`state module` / `hotfix module` 静态防火墙、冷块递归零堆穿透、只读非逃逸 `StateView<S>` + `reads [...]` 传递校验、一等 `state machine` 与三档控制流敏感 Move 检查器；
@@ -68,7 +68,8 @@
 * **无栈协程、`with` 效应处理器、`std::host` 与 `JWAL_V1`（Step 2B）**：单线程有界无栈协程池（7 条静态异步铁律 + ABA 代际防重用 + 结构化 `HostVal` 双向封送）、词法 `with` 效应处理器（支持跨 `await` 嵌套与零端口单元测试）、零文件虚拟标准库 `std::host`（`Console` / `Clock` / `Log` / `Timer` / `Process` / 纯标准库 HTTP/1.1 `Http`）跑通 [`examples/web_hello.jian`](./examples/web_hello.jian)，支持 `--wal-record` / `--wal-replay` 多协程确定性录制与离线零网络回放；
 * **单文件可执行体、全依赖缓存与全量 Tier-1 Cranelift JIT / `--aot` 共用编译（Step 2B + Step 3A + Step 3B）**：`jian build --exe` 零 `rustc`/链接器打包独立可执行文件（52B `JIAN_EXE_V1` 尾标；加 `--aot` 生成 60B `JIAN_EAO_V1\0` 双尾标与双 SHA-256 自校验）、全依赖内容寻址全局 `~/.jian/cache/` 缓存（自动纳入 `embed_*` 原始字节哈希）；`crates/jian-jit`（`--features jit`，`JIAN_AOT_ABI_VERSION = 2`）全量降级 `.jbc` v0.3 全部 138/138 指令、支持 `--backend tiered` 懒升级与后台热更 `BgCompileHandle`、硬件精确 `JitSourceMap` 与共用 `cranelift-object` `--aot`（纯安全 COFF/ELF 白名单审计 + W^X 装载器）。**`v0.4.0` Windows MSVC Release 实测：B1 200 万次定点结算 `12.80 ms` JIT / `12.73 ms` AOT（达 `rustc -O` 的 `85.2% / 85.6%`）、B2 100 万次状态机转移 `25.33 ms` JIT / `25.15 ms` AOT（`189.1% / 190.4%` of `rustc -O`）、B3 冷态视图扫描 `1.43 ms` JIT / `1.44 ms` AOT（`81.1% / 80.6%` of `rustc -O`），AOT 装载 `244 us`（较 JIT 编译快 `87.0x`），L2 101 万轮差分对拍（100 万高层 + 1 万底层 `.jbc`）`0` 偏差，L4 冷路径与借用迭代器/线协议编解码自定义分配器 `0` 次堆分配**；
 * **表达力与工程闭环（Step 3B）**：极简静态派发 `trait`/`impl` + 孤儿/子集效应定律 + 有界函数泛型单态化（零 `dyn` 虚表）、双层零堆惰性 `Iterator`（6 组合子 + 8 消费者 + `W_UNUSED_ITERATOR`）、编译器内置 `@derive(Eq, Clone, Debug, Bytes, Json)` + `T::BYTES_LEN` + `StateView<S>` 只读转发 + `format(...)`、统一 Tarjan-SCC 拓扑 `const fn` / `const` 沙盒求值与 `match` 常量模式、5 层 `canonicalize` 沙盒 `embed_bytes`/`embed_str`（接入 `Jian.lock`/`vendor`/缓存）与零配置注释保真 `jian fmt [--check]`；
-* **双语诊断、跨文件 LSP 与全覆盖对抗测试网**：外置中英文报错配置表（[`locales/zh.messages`](./locales/zh.messages) / [`locales/en.messages`](./locales/en.messages)，100% 键对等、全量英文零 CJK 泄露）、跨文件离线 `jian lsp`（含 `trait`/`const`/`const fn` 大纲、悬停与跳转定义）、73 组中英双语 UI 黄金快照、2,500 轮 L3 零 panic 模糊测试、双层 COFF/ELF 恶意载荷穿透矩阵与全量双特性测试网。
+* **同源在线热更引擎、`std::hot` 隔离托管堆与桌面防变砖分级热更新（Step 4）**：纯 Rust 零依赖严格无余因子 Ed25519（`ed25519.rs`）与 `JIAN_HTF_V1`（`.jhf`）增量热更包（`jian hotfix keygen | build | verify`）、跨包调用图剪枝与 `__hotfix_priv$` 私有化重命名、`Vm` 双槽安全点原子换表（在途协程排空 + 后台 Tier-1 编译 + RCU 回收 + 单步回滚 + `highest_seen_rev` 防故障包重放）、`std::hot` 5 大隔离容器（`StrBuf` / `List<T>` / `Map<K, V>` / `Set<T>` / `Json`，Shadow Hot Frame Stack 精确扫根 + `CallArena` / 有界步进三色增量 GC 双模回收）、桌面 3 态防变砖与内嵌不可覆写信任公钥单文件 `.exe`（`JIAN_EHC_V1` 68B 尾标），以及覆盖 Web / 桌面 / ATR 量化三场景与 30 组坏包混沌注入的 L5 压测网；
+* **双语诊断、跨文件 LSP 与全覆盖对抗测试网**：外置中英文报错配置表（[`locales/zh.messages`](./locales/zh.messages) / [`locales/en.messages`](./locales/en.messages)，100% 键对等、全量英文零 CJK 泄露）、跨文件离线 `jian lsp`（含 `trait`/`const`/`const fn` 大纲、悬停与跳转定义）、中英双语 UI 黄金快照、L3 零 panic 模糊测试、双层 COFF/ELF 恶意载荷穿透矩阵与全量双特性测试网。
 
 ### 本地跑一下试试
 
@@ -108,6 +109,12 @@ cargo run -- run examples/cold_hot_desk
 cargo run -- tree examples/cold_hot_desk
 cargo run -- audit examples/cold_hot_desk
 
+# 同源热更包签名密钥、增量 `.jhf` 打包、校验与绑定信任公钥的单文件打包（Step 4）
+cargo run -- hotfix keygen -o release_key
+cargo run -- hotfix build examples/cold_hot_desk -p risk_hotfix --rev 1 --app-id desk_app --sign-key release_key.key --key-id k1 -o risk_v1.jhf
+cargo run -- hotfix verify risk_v1.jhf --pubkey release_key.pub --app-id desk_app
+cargo run -- build --exe --hotfix-pubkey release_key.pub --app-id desk_app examples/cold_hot_desk -o desk_app.exe
+
 # 录制与离线零网络回放多协程确定性 WAL（如配合 examples/web_hello.jian）
 cargo run -- run --wal-record run.jwal examples/hello.jian
 cargo run -- run --wal-replay run.jwal examples/hello.jian
@@ -137,8 +144,8 @@ code --install-extension editors/vscode/jian-lang-0.4.0.vsix
 | **Step 2（✅ 已完成）** | `v0.3.0` | **纯 Rust 寄存器虚拟机 `jian-vm`（Tier-0）+ `.jbc` v0.2 字节码**、四 Crate Workspace、有界无栈协程、词法 `with`、`std::host` 纯标准库 **Web Hello World**、多协程 `JWAL_V1` 录制回放、零依赖单文件 `.exe` 打包、全依赖缓存与 Cranelift `0.138` 35 指令 JIT 冒烟通路（B1–B4 全胜 PUC-Lua 5.4） |
 | **Step 3A（✅ 已完成）** | `v0.4.0` Phase 1 | **全量 132 指令内置 Cranelift JIT（Tier-1）+ `tiered` 懒升级 + `--aot` 共用编译 + `build --exe --aot` + 硬件 `JitSourceMap` + L2 101 万轮零偏差对拍 + L4 零堆分配验证**（B1/B2/B3 均达 `rustc -O` 的 `80.5%–153.8%`） |
 | **Step 3B（✅ 已完成）** | `v0.4.0` Phase 2 | **静态派发 `trait`/`impl` + 有界单态化泛型、双层零堆惰性 `Iterator`、内置 `@derive(Eq, Clone, Debug, Bytes, Json)` + `format`、统一拓扑 `const fn` 沙盒、`embed_*` 5 层沙盒与零配置注释保真 `jian fmt`**，全量收官 `v0.4.0` |
-| **Step 4（下一步）** | `v0.5.0` | **上线 5 毫秒在线热更引擎**（冷态布局指纹强校验 + JIT 安全点换指针 + 隔离 Arena/有界步进 GC + 一键回滚），实测热更 Web 接口与量化策略 |
-| **Step 5–6** | `v0.6.0–0.7.0` | 接入可判定 SMT 静态证明，自动证明风控契约与状态机守卫完备性，并把已证明的运行时断言直接从 `.jbc` 里擦掉 |
+| **Step 4（✅ 已完成）** | `v0.5.0` | **同源在线热更引擎、`std::hot` 隔离托管堆、桌面防变砖分级热更新与 L5 混沌压测网**（零依赖 Ed25519 + `.jhf` 热更包 + 双槽安全点换表/单步回滚 + `StrBuf`/`List`/`Map`/`Set`/`Json` + Arena/步进三色增量 GC + Web/桌面/ATR 三场景与 30 组坏包混沌矩阵） |
+| **Step 5–6（下一步）** | `v0.6.0–0.7.0` | 接入可判定 SMT 静态证明，自动证明风控契约与状态机守卫完备性，并把已证明的运行时断言直接从 `.jbc` 里擦掉 |
 | **Step 7–9** | `v0.8.0–1.0.0` | 函数级增量编译 + LSP + DAP 源码断点调试 + AI 自动修复闭环 → 打包可嵌入 `rust_quant` 与 `TiangZ` 的 `jian-vm` SDK + 跨热更回放 → 冻结 1.0 规范与 72 小时压测验收 |
 
 ---
@@ -154,5 +161,6 @@ code --install-extension editors/vscode/jian-lang-0.4.0.vsix
 * [`docs/design/step-2b-workspace-coro-host-exe-and-jit-smoke.md`](./docs/design/step-2b-workspace-coro-host-exe-and-jit-smoke.md)：Step 2B 四 Crate Workspace、无栈协程、`with`/`std::host`/`JWAL_V1`、单文件打包与 Cranelift JIT 冒烟设计规格（Rev.2）
 * [`docs/design/step-3a-full-tier1-jit-aot-sourcemap-and-l2-l4.md`](./docs/design/step-3a-full-tier1-jit-aot-sourcemap-and-l2-l4.md)：Step 3A 全量 132 指令 Tier-1 Cranelift JIT、`--aot`、硬件 `JitSourceMap` 与 L2/L4 验收门禁设计规格（Rev.2）
 * [`docs/design/step-3b-traits-iterators-derive-const-fmt.md`](./docs/design/step-3b-traits-iterators-derive-const-fmt.md)：Step 3B 极简 `trait`/泛型、双层惰性 `Iterator`、内置 `@derive`/`format`、统一拓扑 `const fn` 沙盒、`embed_*` 5 层沙盒与 `jian fmt` 设计规格（Rev.2）
+* [`docs/design/step-4-hotfix-engine-std-hot-and-l5.md`](./docs/design/step-4-hotfix-engine-std-hot-and-l5.md)：Step 4 同源在线热更引擎、`std::hot` 隔离托管堆、桌面分级热更新与 L5 混沌压测网设计规格（Rev.3）
 * [`docs/roadmap-to-1.0.md`](./docs/roadmap-to-1.0.md)：`v0.1.0 -> v1.0.0` 九阶段工程路线图（Rev.5 · 一核三态、JIT 分层、包防火墙与零过程宏定案版）
 * [`locales/`](./locales)：外置中英文报错配置表

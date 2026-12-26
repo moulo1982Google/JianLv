@@ -129,6 +129,10 @@ pub enum IterPipeKind {
         elem: Box<Ty>,
         cap: usize,
     },
+    /// `list.iter()`：`std::hot::List<T>` 借用型管道视图（非逃逸，禁入 LayoutTable 与泛型参数）
+    HotListRef {
+        elem: Box<Ty>,
+    },
     Take {
         inner: Box<IterPipeKind>,
     },
@@ -160,10 +164,13 @@ pub enum IterPipeKind {
 }
 
 impl IterPipeKind {
-    /// 是否包含任何借用容器源（`ArrayRef` / `SliceRef` / `RingBufRef`）。
+    /// 是否包含任何借用容器源（`ArrayRef` / `SliceRef` / `RingBufRef` / `HotListRef`）。
     pub fn is_borrowed(&self) -> bool {
         match self {
-            Self::ArrayRef { .. } | Self::SliceRef { .. } | Self::RingBufRef { .. } => true,
+            Self::ArrayRef { .. }
+            | Self::SliceRef { .. }
+            | Self::RingBufRef { .. }
+            | Self::HotListRef { .. } => true,
             Self::Range { .. } | Self::UserOwned { .. } => false,
             Self::Take { inner }
             | Self::Skip { inner }
@@ -181,6 +188,7 @@ impl IterPipeKind {
             | Self::ArrayRef { .. }
             | Self::SliceRef { .. }
             | Self::RingBufRef { .. }
+            | Self::HotListRef { .. }
             | Self::UserOwned { .. } => 0,
             Self::Take { inner }
             | Self::Skip { inner }
@@ -201,6 +209,7 @@ impl IterPipeKind {
             Self::ArrayRef { elem, .. }
             | Self::SliceRef { elem }
             | Self::RingBufRef { elem, .. }
+            | Self::HotListRef { elem }
             | Self::Chain { elem, .. } => (**elem).clone(),
             Self::Take { inner }
             | Self::Skip { inner }
@@ -224,6 +233,9 @@ impl IterPipeKind {
             Self::SliceRef { elem } => format!("__iter_sliceref_{}", elem.target_type_key()),
             Self::RingBufRef { elem, cap } => {
                 format!("__iter_rbref_{}_{cap}", elem.target_type_key())
+            }
+            Self::HotListRef { elem } => {
+                format!("__iter_hotlistref_{}", elem.target_type_key())
             }
             Self::Take { inner } => format!("__iter_take_({})", inner.canon_key()),
             Self::Skip { inner } => format!("__iter_skip_({})", inner.canon_key()),
@@ -289,7 +301,8 @@ impl IterPipeKind {
             Self::UserOwned { .. }
             | Self::ArrayRef { .. }
             | Self::SliceRef { .. }
-            | Self::RingBufRef { .. } => None,
+            | Self::RingBufRef { .. }
+            | Self::HotListRef { .. } => None,
         }
     }
 
@@ -334,6 +347,16 @@ pub enum Ty {
     Slice(Box<Ty>),
     FixedStr(usize),
     RingBuf(Box<Ty>, usize),
+    /// `std::hot::StrBuf` 托管堆句柄（仅限 `ModuleKind::Hotfix`）
+    HotStrBuf,
+    /// `std::hot::List<T>` 托管堆句柄（仅限 `ModuleKind::Hotfix`）
+    HotList(Box<Ty>),
+    /// `std::hot::Map<K, V>` 托管堆句柄（仅限 `ModuleKind::Hotfix`）
+    HotMap(Box<Ty>, Box<Ty>),
+    /// `std::hot::Set<T>` 托管堆句柄（仅限 `ModuleKind::Hotfix`）
+    HotSet(Box<Ty>),
+    /// `std::hot::Json` 托管堆句柄（仅限 `ModuleKind::Hotfix`）
+    HotJson,
     /// 受限泛型函数声明处检查用的类型参数占位（单态化展开后 100% 消除）。
     TypeParam {
         name: String,
@@ -428,6 +451,11 @@ impl Ty {
             Self::Slice(e) => format!("Slice<{}>", e.target_type_key()),
             Self::FixedStr(n) => format!("FixedStr<{n}>"),
             Self::RingBuf(e, n) => format!("RingBuf<{};{n}>", e.target_type_key()),
+            Self::HotStrBuf => "HotStrBuf".to_string(),
+            Self::HotList(e) => format!("HotList<{}>", e.target_type_key()),
+            Self::HotMap(k, v) => format!("HotMap<{},{}>", k.target_type_key(), v.target_type_key()),
+            Self::HotSet(e) => format!("HotSet<{}>", e.target_type_key()),
+            Self::HotJson => "HotJson".to_string(),
             Self::TypeParam { name, .. } => format!("TP:{name}"),
             Self::AssocProj { param, assoc, .. } => format!("AP:{param}::{assoc}"),
             Self::Iter(p) => p.canon_key(),
@@ -479,6 +507,12 @@ impl Ty {
             Self::Array(elem, n) => Self::Array(Box::new(elem.strip_refinement_deep()), *n),
             Self::Slice(elem) => Self::Slice(Box::new(elem.strip_refinement_deep())),
             Self::RingBuf(elem, n) => Self::RingBuf(Box::new(elem.strip_refinement_deep()), *n),
+            Self::HotList(elem) => Self::HotList(Box::new(elem.strip_refinement_deep())),
+            Self::HotMap(k, v) => Self::HotMap(
+                Box::new(k.strip_refinement_deep()),
+                Box::new(v.strip_refinement_deep()),
+            ),
+            Self::HotSet(elem) => Self::HotSet(Box::new(elem.strip_refinement_deep())),
             other => other.clone(),
         }
     }
@@ -491,8 +525,10 @@ impl Ty {
             Self::Option(inner)
             | Self::Array(inner, _)
             | Self::Slice(inner)
-            | Self::RingBuf(inner, _) => inner.contains_inline_refinement(),
-            Self::Result(ok, err) => {
+            | Self::RingBuf(inner, _)
+            | Self::HotList(inner)
+            | Self::HotSet(inner) => inner.contains_inline_refinement(),
+            Self::Result(ok, err) | Self::HotMap(ok, err) => {
                 ok.contains_inline_refinement() || err.contains_inline_refinement()
             }
             _ => false,
@@ -529,8 +565,10 @@ impl Ty {
             Self::Option(inner)
             | Self::Array(inner, _)
             | Self::Slice(inner)
-            | Self::RingBuf(inner, _) => inner.contains_refinement_inner(tables, visiting, memo),
-            Self::Result(ok, err) => {
+            | Self::RingBuf(inner, _)
+            | Self::HotList(inner)
+            | Self::HotSet(inner) => inner.contains_refinement_inner(tables, visiting, memo),
+            Self::Result(ok, err) | Self::HotMap(ok, err) => {
                 ok.contains_refinement_inner(tables, visiting, memo)
                     || err.contains_refinement_inner(tables, visiting, memo)
             }
@@ -645,10 +683,12 @@ impl Ty {
         match self {
             Self::Slice(_) => true,
             Self::Iter(p) if p.is_borrowed() => true,
-            Self::Option(inner) | Self::Array(inner, _) | Self::RingBuf(inner, _) => {
-                inner.contains_slice_inner(tables, visiting, memo)
-            }
-            Self::Result(ok, err) => {
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::RingBuf(inner, _)
+            | Self::HotList(inner)
+            | Self::HotSet(inner) => inner.contains_slice_inner(tables, visiting, memo),
+            Self::Result(ok, err) | Self::HotMap(ok, err) => {
                 ok.contains_slice_inner(tables, visiting, memo)
                     || err.contains_slice_inner(tables, visiting, memo)
             }
@@ -765,8 +805,10 @@ impl Ty {
             Self::Option(inner)
             | Self::Array(inner, _)
             | Self::Slice(inner)
-            | Self::RingBuf(inner, _) => inner.contains_state_view_inner(tables, visiting, memo),
-            Self::Result(ok, err) => {
+            | Self::RingBuf(inner, _)
+            | Self::HotList(inner)
+            | Self::HotSet(inner) => inner.contains_state_view_inner(tables, visiting, memo),
+            Self::Result(ok, err) | Self::HotMap(ok, err) => {
                 ok.contains_state_view_inner(tables, visiting, memo)
                     || err.contains_state_view_inner(tables, visiting, memo)
             }
@@ -894,8 +936,10 @@ impl Ty {
             Self::Option(inner)
             | Self::Array(inner, _)
             | Self::Slice(inner)
-            | Self::RingBuf(inner, _) => inner.contains_state_or_sm_inner(tables, visiting, memo),
-            Self::Result(ok, err) => {
+            | Self::RingBuf(inner, _)
+            | Self::HotList(inner)
+            | Self::HotSet(inner) => inner.contains_state_or_sm_inner(tables, visiting, memo),
+            Self::Result(ok, err) | Self::HotMap(ok, err) => {
                 ok.contains_state_or_sm_inner(tables, visiting, memo)
                     || err.contains_state_or_sm_inner(tables, visiting, memo)
             }
@@ -961,6 +1005,138 @@ impl Ty {
         }
     }
 
+    /// 递归检查类型是否直接或间接包含 `std::hot` 隔离托管堆句柄。
+    pub fn contains_hot_handle(&self, tables: TypeTables<'_>) -> bool {
+        self.contains_hot_handle_inner(tables, &mut HashSet::new(), &mut HashMap::new())
+    }
+
+    fn contains_hot_handle_inner(
+        &self,
+        tables: TypeTables<'_>,
+        visiting: &mut HashSet<String>,
+        memo: &mut HashMap<String, bool>,
+    ) -> bool {
+        match self {
+            Self::HotStrBuf
+            | Self::HotList(_)
+            | Self::HotMap(_, _)
+            | Self::HotSet(_)
+            | Self::HotJson => true,
+            Self::Iter(p) => match p.as_ref() {
+                IterPipeKind::HotListRef { .. } => true,
+                IterPipeKind::UserOwned { ty, .. } => {
+                    ty.contains_hot_handle_inner(tables, visiting, memo)
+                }
+                _ => p.owned_struct_fields().is_some_and(|fs| {
+                    fs.iter()
+                        .any(|(_, t)| t.contains_hot_handle_inner(tables, visiting, memo))
+                }),
+            },
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::Slice(inner)
+            | Self::RingBuf(inner, _) => inner.contains_hot_handle_inner(tables, visiting, memo),
+            Self::Result(ok, err) => {
+                ok.contains_hot_handle_inner(tables, visiting, memo)
+                    || err.contains_hot_handle_inner(tables, visiting, memo)
+            }
+            Self::Struct(name) => {
+                let key = format!("S:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.structs.get(name).is_some_and(|sd| {
+                    sd.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_hot_handle_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateBlock(name) => {
+                let key = format!("SB:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_blocks.get(name).is_some_and(|sb| {
+                    sb.fields
+                        .iter()
+                        .any(|(_, t)| t.contains_hot_handle_inner(tables, visiting, memo))
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::Enum(name) => {
+                let key = format!("E:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.enums.get(name).is_some_and(|ed| {
+                    ed.variants.iter().any(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => false,
+                        EnumVariantDefKind::Tuple(ts) => ts
+                            .iter()
+                            .any(|t| t.contains_hot_handle_inner(tables, visiting, memo)),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .any(|(_, t)| t.contains_hot_handle_inner(tables, visiting, memo)),
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachine(name) => {
+                let key = format!("SM:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.states.iter().any(|(_, fs, _)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_hot_handle_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            Self::StateMachineEvent(name) => {
+                let key = format!("SME:{name}");
+                if let Some(&v) = memo.get(&key) {
+                    return v;
+                }
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = tables.state_machines.get(name).is_some_and(|sm| {
+                    sm.events.iter().any(|(_, fs)| {
+                        fs.iter()
+                            .any(|(_, t)| t.contains_hot_handle_inner(tables, visiting, memo))
+                    })
+                });
+                visiting.remove(&key);
+                memo.insert(key, res);
+                res
+            }
+            _ => false,
+        }
+    }
+
     /// 递归穿透全部复合载体（含 `StateMachine` 全部状态字段），检测冷状态块 `state <Name>` 中严禁出现的堆/视图类型（`Str`/`Slice`/`StateView`）。
     pub fn contains_non_cold_heap_or_view(&self, tables: TypeTables<'_>) -> bool {
         self.contains_non_cold_inner(tables, &mut HashSet::new(), &mut HashMap::new())
@@ -973,7 +1149,15 @@ impl Ty {
         memo: &mut HashMap<String, bool>,
     ) -> bool {
         match self {
-            Self::Str | Self::Slice(_) | Self::StateView(_) | Self::StateMachineError(_) => true,
+            Self::Str
+            | Self::Slice(_)
+            | Self::StateView(_)
+            | Self::StateMachineError(_)
+            | Self::HotStrBuf
+            | Self::HotList(_)
+            | Self::HotMap(_, _)
+            | Self::HotSet(_)
+            | Self::HotJson => true,
             Self::Iter(p) => {
                 if p.is_borrowed() {
                     true
@@ -1115,7 +1299,13 @@ impl Ty {
             | Self::StateMachineError(_)
             | Self::Never => OwnershipKind::ValueCopy,
             Self::StateMachine(_) => OwnershipKind::MoveLinear,
-            Self::TypeParam { .. } | Self::AssocProj { .. } => OwnershipKind::MoveCloneable,
+            Self::TypeParam { .. }
+            | Self::AssocProj { .. }
+            | Self::HotStrBuf
+            | Self::HotList(_)
+            | Self::HotMap(_, _)
+            | Self::HotSet(_)
+            | Self::HotJson => OwnershipKind::MoveCloneable,
             Self::Iter(p) => {
                 if p.is_borrowed() {
                     OwnershipKind::ValueCopy
@@ -1356,7 +1546,14 @@ impl Ty {
                 let sz = width.byte_size();
                 (sz, sz)
             }
-            Self::Fixed { .. } | Self::Bps { .. } | Self::StateView(_) => (8, 8),
+            Self::Fixed { .. }
+            | Self::Bps { .. }
+            | Self::StateView(_)
+            | Self::HotStrBuf
+            | Self::HotList(_)
+            | Self::HotMap(_, _)
+            | Self::HotSet(_)
+            | Self::HotJson => (8, 8),
             Self::Slice(_) => (16, 8),
             Self::StateMachineError(_) => (56, 8),
             Self::FixedStr(n) => (Self::align_up(n.saturating_add(8), 8), 8),
@@ -1549,6 +1746,15 @@ impl Ty {
             Self::RingBuf(elem, cap) => {
                 format!("RingBuf<{}, {cap}>", elem.display_with(display_map))
             }
+            Self::HotStrBuf => "StrBuf".to_string(),
+            Self::HotList(elem) => format!("List<{}>", elem.display_with(display_map)),
+            Self::HotMap(k, v) => format!(
+                "Map<{}, {}>",
+                k.display_with(display_map),
+                v.display_with(display_map)
+            ),
+            Self::HotSet(elem) => format!("Set<{}>", elem.display_with(display_map)),
+            Self::HotJson => "Json".to_string(),
             Self::TypeParam { name, .. } => name.clone(),
             Self::AssocProj { param, assoc, .. } => format!("{param}::{assoc}"),
             Self::Iter(p) => {
@@ -1595,6 +1801,8 @@ pub enum ResolvedPathTarget {
     TypeBytesLen(Ty),
     /// 单态化后的具体函数调用键
     MonoFnCall(String),
+    /// `std::hot` 内置托管容器构造器（`HotTypeKind`, 构造器方法名）
+    StdHotCtor(crate::std_hot::HotTypeKind, String),
 }
 
 /// 特征方法静态定义。
@@ -1696,6 +1904,7 @@ pub enum IterMethodOp {
     EnterArray,
     EnterSlice,
     EnterRingBuf,
+    EnterHotList,
     Take,
     Skip,
     StepBy,
@@ -1863,6 +2072,10 @@ pub fn encode_host_val_canonical(val: &jian_vm::vm::HostVal, out: &mut Vec<u8>) 
             for e in elems {
                 encode_host_val_canonical(e, out);
             }
+        }
+        HostVal::HotHandle(h) => {
+            out.push(19);
+            out.extend_from_slice(&h.to_le_bytes());
         }
     }
 }

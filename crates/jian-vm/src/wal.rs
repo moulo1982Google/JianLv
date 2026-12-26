@@ -91,8 +91,16 @@ impl std::fmt::Display for WalError {
     }
 }
 
-/// 确定性小端编码结构化 `HostVal`（UTF-8 原文，不依赖瞬态字符串池句柄）。
+/// 确定性小端编码结构化 `HostVal`（UTF-8 原文，不依赖瞬态字符串池句柄；遇瞬态热堆句柄写入受拒哨兵标签）。
 pub fn encode_host_val(out: &mut Vec<u8>, v: &HostVal) {
+    if try_encode_host_val(out, v).is_err() {
+        // WAL 确定性冷回放不支持瞬态 `HotHandle`，写入非法哨兵标签 `255` 确保解码必拒。
+        out.push(255);
+    }
+}
+
+/// 严格校验并编码结构化 `HostVal`（遇到瞬态 `HotHandle` 时返回 `WalError::BadFormat`）。
+fn try_encode_host_val(out: &mut Vec<u8>, v: &HostVal) -> Result<(), WalError> {
     match v {
         HostVal::Unit => out.push(0),
         HostVal::Bool(b) => {
@@ -159,7 +167,7 @@ pub fn encode_host_val(out: &mut Vec<u8>, v: &HostVal) {
             out.push(14);
             out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
             for f in fields {
-                encode_host_val(out, f);
+                try_encode_host_val(out, f)?;
             }
         }
         HostVal::Sum { tag, fields } => {
@@ -167,14 +175,14 @@ pub fn encode_host_val(out: &mut Vec<u8>, v: &HostVal) {
             out.extend_from_slice(&tag.to_le_bytes());
             out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
             for f in fields {
-                encode_host_val(out, f);
+                try_encode_host_val(out, f)?;
             }
         }
         HostVal::Array(elems) => {
             out.push(16);
             out.extend_from_slice(&(elems.len() as u32).to_le_bytes());
             for e in elems {
-                encode_host_val(out, e);
+                try_encode_host_val(out, e)?;
             }
         }
         HostVal::FixedStr(s) => {
@@ -185,10 +193,17 @@ pub fn encode_host_val(out: &mut Vec<u8>, v: &HostVal) {
             out.push(18);
             out.extend_from_slice(&(elems.len() as u32).to_le_bytes());
             for e in elems {
-                encode_host_val(out, e);
+                try_encode_host_val(out, e)?;
             }
         }
+        HostVal::HotHandle(_) => {
+            // WAL 确定性冷回放严禁序列化瞬态热堆句柄，直接返回格式错误。
+            return Err(WalError::BadFormat(
+                "WAL deterministic cold replay does not support transient HotHandle".to_string(),
+            ));
+        }
     }
+    Ok(())
 }
 
 /// 计算宿主调用实参列表的确定性 SHA-256 指纹。
@@ -209,17 +224,18 @@ fn encode_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(b);
 }
 
-fn encode_outcome(out: &mut Vec<u8>, res: &Result<HostVal, String>) {
+fn try_encode_outcome(out: &mut Vec<u8>, res: &Result<HostVal, String>) -> Result<(), WalError> {
     match res {
         Ok(v) => {
             out.push(0);
-            encode_host_val(out, v);
+            try_encode_host_val(out, v)?;
         }
         Err(msg) => {
             out.push(1);
             encode_str(out, msg);
         }
     }
+    Ok(())
 }
 
 struct WalReader<'a> {
@@ -425,7 +441,7 @@ pub fn encode_wal(
                 encode_str(&mut rec, effect_id);
                 encode_str(&mut rec, method);
                 rec.extend_from_slice(args_sha256);
-                encode_outcome(&mut rec, outcome);
+                try_encode_outcome(&mut rec, outcome)?;
             }
             WalEvent::AsyncCallReady {
                 seq,
@@ -439,7 +455,7 @@ pub fn encode_wal(
                 encode_str(&mut rec, effect_id);
                 encode_str(&mut rec, method);
                 rec.extend_from_slice(args_sha256);
-                encode_outcome(&mut rec, outcome);
+                try_encode_outcome(&mut rec, outcome)?;
             }
             WalEvent::AsyncCallPending {
                 seq,
@@ -463,7 +479,7 @@ pub fn encode_wal(
                 rec.push(4);
                 rec.extend_from_slice(&seq.to_le_bytes());
                 rec.extend_from_slice(&wait_token.to_le_bytes());
-                encode_outcome(&mut rec, outcome);
+                try_encode_outcome(&mut rec, outcome)?;
             }
         }
         if rec.len() > MAX_WAL_RECORD_BYTES {

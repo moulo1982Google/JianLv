@@ -14,8 +14,9 @@ use crate::abi::is_forbidden_hotfix_effect_name;
 use crate::diag::{Diagnostic, Span};
 use crate::jbc::{
     code_to_int_width, dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr,
-    decode_jbc, fn_flags, jbc_flags, jbc_limits, ArithOp, CmpCond, IntMethodOp, JbcFunc, JbcModule,
-    Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
+    decode_jbc, fn_flags, jbc_flags, jbc_limits, ArithOp, CmpCond, HotJsonOp, HotListOp,
+    HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, IntMethodOp, JbcFunc, JbcModule, Opcode, RegTy,
+    TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{
     analyze_layout_derive_caps, compute_cold_schema_hash, compute_cold_table_hash,
@@ -129,6 +130,7 @@ impl<'a> Verifier<'a> {
             "E_JBC_CALL_MISMATCH" => "E_JBC_CALL_MISMATCH.msg",
             "E_JBC_EFFECT_VIOLATION" => "E_JBC_EFFECT_VIOLATION.msg",
             "E_JBC_HOTFIX_VIOLATION" => "E_JBC_HOTFIX_VIOLATION.msg",
+            "E_JBC_HOT_HANDLE_FORBIDDEN" => "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
             "E_JBC_ASYNC_VIOLATION" => "E_JBC_ASYNC_VIOLATION.msg",
             "E_JBC_HANDLER_BALANCE" => "E_JBC_HANDLER_BALANCE.msg",
             _ => "E_JBC_INVALID_OPCODE.msg",
@@ -291,6 +293,75 @@ impl<'a> Verifier<'a> {
                     );
                 }
             }
+            if l.contains_hot_handle() && l.is_pod_bitwise_eq() {
+                self.err(
+                    "E_JBC_INVALID_LAYOUT",
+                    "E_JBC_INVALID_LAYOUT.msg",
+                    &[(
+                        "detail",
+                        format!("L{lid}({}) cannot combine CONTAINS_HOT_HANDLE with POD_BITWISE_EQ", l.canonical_name),
+                    )],
+                );
+            }
+            match &l.kind {
+                LayoutKind::StateBlock { .. }
+                | LayoutKind::StateMachine { .. }
+                | LayoutKind::StateMachineEvent { .. }
+                    if l.contains_hot_handle() =>
+                {
+                    self.err(
+                        "E_JBC_HOT_HANDLE_FORBIDDEN",
+                        "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                        &[(
+                            "detail",
+                            format!("L{lid}({}) cold state/state machine forbids CONTAINS_HOT_HANDLE", l.canonical_name),
+                        )],
+                    );
+                }
+                LayoutKind::HotList { elem_layout } => {
+                    if self.m.layouts[*elem_layout as usize].contains_state_or_sm() {
+                        self.err(
+                            "E_JBC_HOT_HANDLE_FORBIDDEN",
+                            "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                            &[(
+                                "detail",
+                                format!("HotList L{lid} forbids CONTAINS_STATE_OR_SM element L{elem_layout}"),
+                            )],
+                        );
+                    }
+                }
+                LayoutKind::HotSet { elem_layout } => {
+                    let el = &self.m.layouts[*elem_layout as usize];
+                    if el.contains_state_or_sm() || el.contains_hot_handle() {
+                        self.err(
+                            "E_JBC_HOT_HANDLE_FORBIDDEN",
+                            "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                            &[(
+                                "detail",
+                                format!("HotSet L{lid} forbids State/HotHandle element L{elem_layout}"),
+                            )],
+                        );
+                    }
+                }
+                LayoutKind::HotMap {
+                    key_layout,
+                    val_layout,
+                } => {
+                    let kl = &self.m.layouts[*key_layout as usize];
+                    let vl = &self.m.layouts[*val_layout as usize];
+                    if kl.contains_state_or_sm() || kl.contains_hot_handle() || vl.contains_state_or_sm() {
+                        self.err(
+                            "E_JBC_HOT_HANDLE_FORBIDDEN",
+                            "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                            &[(
+                                "detail",
+                                format!("HotMap L{lid} forbids State/HotHandle key L{key_layout} or State val L{val_layout}"),
+                            )],
+                        );
+                    }
+                }
+                _ => {}
+            }
             if let LayoutKind::StateMachine { step_fn_id, .. } = l.kind {
                 if step_fn_id != u32::MAX {
                     match self.m.functions.get(step_fn_id as usize) {
@@ -352,6 +423,14 @@ impl<'a> Verifier<'a> {
                     "E_JBC_COLD_SCHEMA_INVALID",
                     "E_JBC_COLD_SCHEMA_INVALID.msg",
                     &[("detail", format!("cold state '{}' contains non-zero-heap Str", cs.canonical_name))],
+                );
+                continue;
+            }
+            if l.contains_hot_handle() {
+                self.err(
+                    "E_JBC_HOT_HANDLE_FORBIDDEN",
+                    "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                    &[("detail", format!("cold state '{}' forbids CONTAINS_HOT_HANDLE", cs.canonical_name))],
                 );
                 continue;
             }
@@ -476,6 +555,21 @@ impl<'a> Verifier<'a> {
                         "E_JBC_INVALID_FN",
                         "E_JBC_INVALID_FN.msg",
                         &[("detail", format!("{}.{}: ret_reg_ty={:?}", eff.canonical_id, m.name, m.ret_reg_ty))],
+                    );
+                }
+                if matches!(m.ret_reg_ty, RegTy::HotHandle(_))
+                    || (m.has_sret
+                        && self
+                            .m
+                            .layouts
+                            .get(m.sret_layout_id as usize)
+                            .is_some_and(|l| l.contains_hot_handle()))
+                    || m.param_reg_tys.iter().any(|pt| self.reg_ty_contains_hot_handle(*pt))
+                {
+                    self.err(
+                        "E_JBC_HOT_HANDLE_FORBIDDEN",
+                        "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                        &[("detail", format!("effect method '{}.{}' forbids HotHandle", eff.canonical_id, m.name))],
                     );
                 }
                 if m.has_sret
@@ -687,6 +781,34 @@ impl<'a> Verifier<'a> {
                             )],
                         );
                     }
+                }
+            }
+
+            // 非 Hotfix 函数严禁使用 HotHandle / CONTAINS_HOT_HANDLE 栈槽 / sret
+            if f.module_kind != ModuleKind::Hotfix {
+                let bad_ret = self.reg_ty_contains_hot_handle(f.ret_reg_ty);
+                let bad_sret = f.has_sret
+                    && self
+                        .m
+                        .layouts
+                        .get(f.sret_layout_id as usize)
+                        .is_some_and(|l| l.contains_hot_handle());
+                let bad_slot = f.frame_slots.iter().any(|sl| {
+                    self.m
+                        .layouts
+                        .get(sl.layout_id as usize)
+                        .is_some_and(|l| l.contains_hot_handle())
+                });
+                let bad_reg = f
+                    .reg_types
+                    .iter()
+                    .any(|&rt| self.reg_ty_contains_hot_handle(rt));
+                if bad_ret || bad_sret || bad_slot || bad_reg {
+                    self.err(
+                        "E_JBC_HOT_HANDLE_FORBIDDEN",
+                        "E_JBC_HOT_HANDLE_FORBIDDEN.msg",
+                        &[("detail", format!("non-hotfix fn '{}' forbids HotHandle", f.name))],
+                    );
                 }
             }
 
@@ -950,6 +1072,7 @@ impl<'a> Verifier<'a> {
                 | RegTy::U64
                 | RegTy::I128Lo
                 | RegTy::Str
+                | RegTy::HotHandle(_)
         )
     }
 
@@ -963,7 +1086,33 @@ impl<'a> Verifier<'a> {
                 .layouts
                 .get(l as usize)
                 .is_some_and(|lay| matches!(lay.kind, LayoutKind::StateBlock { .. })),
+            RegTy::HotHandle(l) => self.m.layouts.get(l as usize).is_some_and(|lay| {
+                matches!(
+                    lay.kind,
+                    LayoutKind::HotStrBuf
+                        | LayoutKind::HotList { .. }
+                        | LayoutKind::HotMap { .. }
+                        | LayoutKind::HotSet { .. }
+                        | LayoutKind::HotJson
+                )
+            }),
             _ => true,
+        }
+    }
+
+    fn reg_ty_contains_hot_handle(&self, rt: RegTy) -> bool {
+        match rt {
+            RegTy::HotHandle(_) => true,
+            RegTy::MutPtr(l)
+            | RegTy::ConstPtr(l)
+            | RegTy::StateView(l)
+            | RegTy::Slice(l)
+            | RegTy::OptSlice(l) => self
+                .m
+                .layouts
+                .get(l as usize)
+                .is_some_and(|lay| lay.contains_hot_handle()),
+            _ => false,
         }
     }
 
@@ -1824,7 +1973,7 @@ impl<'a> Verifier<'a> {
                     if aux != 0 || b != 0 {
                         self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LoadVal invalid aux/b");
                     } else if let (Some(dt), Some(at)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, a, pc)) {
-                        match at.ptr_layout().and_then(|lid| RegTy::from_leaf_layout_kind(&self.m.layouts[lid as usize].kind)) {
+                        match at.ptr_layout().and_then(|lid| RegTy::from_leaf_layout(lid, &self.m.layouts[lid as usize].kind)) {
                             Some(RegTy::I128Lo) => {
                                 self.check_i128_pair(f, dst, pc);
                                 read_handles.push(a);
@@ -1850,7 +1999,7 @@ impl<'a> Verifier<'a> {
                         if dt.is_readonly_ptr() {
                             self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "StoreVal forbids ConstPtr/StateView dst");
                         } else if let RegTy::MutPtr(lid) = dt {
-                            match RegTy::from_leaf_layout_kind(&self.m.layouts[lid as usize].kind) {
+                            match RegTy::from_leaf_layout(lid, &self.m.layouts[lid as usize].kind) {
                                 Some(RegTy::I128Lo) => {
                                     self.check_i128_pair(f, a, pc);
                                     read_handles.push(dst);
@@ -2057,14 +2206,14 @@ impl<'a> Verifier<'a> {
                                 self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, "hotfix forbids VariantStoreField on cold state/state machine");
                             } else if let Some((_, fld_lid)) = sum_lay.sum_variant_field(var12 as usize, fld12 as usize) {
                                 let fld_lay = &self.m.layouts[fld_lid as usize];
-                                if let Some(leaf_rt) = RegTy::from_leaf_layout_kind(&fld_lay.kind) {
+                                if let Some(leaf_rt) = RegTy::from_leaf_layout(fld_lid, &fld_lay.kind) {
                                     if leaf_rt == RegTy::I128Lo {
                                         self.check_i128_pair(f, src_reg, pc);
                                     } else {
                                         self.expect_reg_ty(f, src_reg, leaf_rt, pc);
                                     }
                                     read_handles.push(base);
-                                    if leaf_rt == RegTy::Str {
+                                    if leaf_rt.is_handle() {
                                         read_handles.push(src_reg);
                                     }
                                 } else if st.ptr_layout() == Some(fld_lid) {
@@ -2091,14 +2240,14 @@ impl<'a> Verifier<'a> {
                             let sum_lay = &self.m.layouts[sum_lid as usize];
                             if let Some((_, fld_lid)) = sum_lay.sum_variant_field(var12 as usize, fld12 as usize) {
                                 let fld_lay = &self.m.layouts[fld_lid as usize];
-                                if let Some(leaf_rt) = RegTy::from_leaf_layout_kind(&fld_lay.kind) {
+                                if let Some(leaf_rt) = RegTy::from_leaf_layout(fld_lid, &fld_lay.kind) {
                                     if leaf_rt == RegTy::I128Lo {
                                         self.check_i128_pair(f, dst, pc);
                                     } else {
                                         self.expect_reg_ty(f, dst, leaf_rt, pc);
                                     }
                                     read_handles.push(base);
-                                    if leaf_rt == RegTy::Str {
+                                    if leaf_rt.is_handle() {
                                         def_handles.push(dst);
                                     }
                                 } else if dt == RegTy::MutPtr(fld_lid) {
@@ -2564,8 +2713,9 @@ impl<'a> Verifier<'a> {
                         self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToJson invalid layout L{lid}"));
                     } else if self.derive_caps.contains_sm[lid as usize]
                         || self.derive_caps.contains_empty_enum[lid as usize]
+                        || self.m.layouts[lid as usize].contains_hot_handle()
                     {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToJson forbids StateMachine/empty enum L{lid}"));
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToJson forbids StateMachine/empty enum/HotHandle L{lid}"));
                     } else {
                         if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
                             def_handles.push(dst);
@@ -2591,8 +2741,9 @@ impl<'a> Verifier<'a> {
                         self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromJson invalid layout L{target_lid}"));
                     } else if self.derive_caps.contains_sm[target_lid as usize]
                         || self.derive_caps.contains_empty_enum[target_lid as usize]
+                        || self.m.layouts[target_lid as usize].contains_hot_handle()
                     {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromJson forbids StateMachine/empty enum L{target_lid}"));
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromJson forbids StateMachine/empty enum/HotHandle L{target_lid}"));
                     } else if forbid_state
                         && (self.m.layouts[target_lid as usize].flags
                             & layout_flags::CONTAINS_STATE_OR_SM)
@@ -2624,8 +2775,9 @@ impl<'a> Verifier<'a> {
                     } else if self.derive_caps.contains_sm[src_lid as usize]
                         || self.derive_caps.contains_empty_enum[src_lid as usize]
                         || (self.m.layouts[src_lid as usize].flags & layout_flags::CONTAINS_STR) != 0
+                        || self.m.layouts[src_lid as usize].contains_hot_handle()
                     {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToBytes forbids Str/StateMachine/empty enum L{src_lid}"));
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToBytes forbids Str/StateMachine/empty enum/HotHandle L{src_lid}"));
                     } else if let Some(raw_wire) = compute_wire_bytes(&self.m.layouts, src_lid) {
                         let exp_len = raw_wire.max(1) as u32;
                         if self.expect_mut_u8_array_of_len(f, dst, exp_len, pc, op) {
@@ -2656,9 +2808,10 @@ impl<'a> Verifier<'a> {
                         || self.derive_caps.contains_empty_enum[target_lid as usize]
                         || (self.m.layouts[target_lid as usize].flags & layout_flags::CONTAINS_STR)
                             != 0
+                        || self.m.layouts[target_lid as usize].contains_hot_handle()
                         || compute_wire_bytes(&self.m.layouts, target_lid).is_none()
                     {
-                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromBytes forbids Str/StateMachine/empty enum L{target_lid}"));
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromBytes forbids Str/StateMachine/empty enum/HotHandle L{target_lid}"));
                     } else if forbid_state
                         && (self.m.layouts[target_lid as usize].flags
                             & layout_flags::CONTAINS_STATE_OR_SM)
@@ -2960,6 +3113,31 @@ impl<'a> Verifier<'a> {
                         self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("AssertTrue invalid aux={aux} kind={imm}"));
                     } else {
                         self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+
+                // v0.4 `std::hot` 隔离托管堆指令
+                Opcode::HotNew
+                | Opcode::HotClone
+                | Opcode::HotCloneAgg
+                | Opcode::HotLen
+                | Opcode::HotClear
+                | Opcode::HotStrBufOp
+                | Opcode::HotListOp
+                | Opcode::HotMapOp
+                | Opcode::HotSetOp
+                | Opcode::HotJsonOp
+                | Opcode::HotEq
+                | Opcode::HotGcSafepoint => {
+                    if self.m.format_minor < 4 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("{op:?} requires JBC v0.4+"));
+                    } else if !is_hotfix {
+                        self.err_inst("E_JBC_HOT_HANDLE_FORBIDDEN", &fname, pc, format!("{op:?} forbidden outside hotfix module"));
+                    } else {
+                        self.verify_hot_op(f, op, ins, pc, &mut read_handles, &mut def_handles);
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);
@@ -3703,7 +3881,7 @@ impl<'a> Verifier<'a> {
         op: Opcode,
     ) -> bool {
         let el = &self.m.layouts[elem_lid as usize];
-        if let Some(leaf_rt) = RegTy::from_leaf_layout_kind(&el.kind) {
+        if let Some(leaf_rt) = RegTy::from_leaf_layout(elem_lid, &el.kind) {
             if leaf_rt == RegTy::Void {
                 // Unit 零大小类型无运行期寄存器承载，约定操作数固定为 0 占位，严禁要求 reg_types[0] == Void
                 if val_r != 0 {
@@ -3860,6 +4038,572 @@ impl<'a> Verifier<'a> {
             }
         }
     }
+
+    fn layout_reg_slots(&self, lid: LayoutId) -> u16 {
+        match self.m.layouts.get(lid as usize).map(|l| &l.kind) {
+            Some(LayoutKind::Unit) => 0,
+            Some(LayoutKind::Int(IntWidth::I128)) => 2,
+            _ => 1,
+        }
+    }
+
+    fn expect_hot_handle_matching(
+        &mut self,
+        f: &JbcFunc,
+        r: u16,
+        pc: usize,
+        pred: impl FnOnce(&LayoutKind) -> bool,
+    ) -> Option<LayoutId> {
+        let rt = self.reg_ty(f, r, pc)?;
+        if let RegTy::HotHandle(lid) = rt {
+            if let Some(lay) = self.m.layouts.get(lid as usize) {
+                if pred(&lay.kind) {
+                    return Some(lid);
+                }
+            }
+        }
+        self.err_inst(
+            "E_JBC_TYPE_MISMATCH",
+            &f.name,
+            pc,
+            format!("r{r} expected matching HotHandle, got {rt:?}"),
+        );
+        None
+    }
+
+    fn verify_hot_op(
+        &mut self,
+        f: &JbcFunc,
+        op: Opcode,
+        ins: u64,
+        pc: usize,
+        read_handles: &mut Vec<u16>,
+        def_handles: &mut Vec<u16>,
+    ) {
+        let fname = f.name.clone();
+        match op {
+            Opcode::HotNew => {
+                let (sub, dst, a, b) = dec_rrr(ins);
+                if b != 0 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotNew b must be 0");
+                    return;
+                }
+                let Some(kind) = HotNewKind::from_u8(sub) else {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("HotNew invalid sub_kind={sub}"));
+                    return;
+                };
+                let ok_dst = match kind {
+                    HotNewKind::StrBufNew => {
+                        if a != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotNew StrBufNew a must be 0");
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotStrBuf)).is_some()
+                    }
+                    HotNewKind::StrBufWithCap => {
+                        self.expect_reg_ty(f, a, RegTy::U64, pc);
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotStrBuf)).is_some()
+                    }
+                    HotNewKind::StrBufFromStr => {
+                        if self.expect_reg_ty(f, a, RegTy::Str, pc) {
+                            read_handles.push(a);
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotStrBuf)).is_some()
+                    }
+                    HotNewKind::ListNew => {
+                        if a != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotNew ListNew a must be 0");
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotList { .. })).is_some()
+                    }
+                    HotNewKind::ListWithCap => {
+                        self.expect_reg_ty(f, a, RegTy::U64, pc);
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotList { .. })).is_some()
+                    }
+                    HotNewKind::MapNew => {
+                        if a != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotNew MapNew a must be 0");
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotMap { .. })).is_some()
+                    }
+                    HotNewKind::SetNew => {
+                        if a != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotNew SetNew a must be 0");
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotSet { .. })).is_some()
+                    }
+                    HotNewKind::JsonNull | HotNewKind::JsonArray | HotNewKind::JsonObject => {
+                        if a != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotNew Json unit ctor a must be 0");
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotJson)).is_some()
+                    }
+                    HotNewKind::JsonBool => {
+                        self.expect_reg_ty(f, a, RegTy::Bool, pc);
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotJson)).is_some()
+                    }
+                    HotNewKind::JsonInt => {
+                        self.expect_reg_ty(f, a, RegTy::I64, pc);
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotJson)).is_some()
+                    }
+                    HotNewKind::JsonStr => {
+                        if self.expect_reg_ty(f, a, RegTy::Str, pc) {
+                            read_handles.push(a);
+                        }
+                        self.expect_hot_handle_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotJson)).is_some()
+                    }
+                };
+                if ok_dst {
+                    def_handles.push(dst);
+                }
+            }
+            Opcode::HotClone => {
+                let (aux, dst, src, b) = dec_rrr(ins);
+                if aux != 0 || b != 0 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotClone unused fields non-zero");
+                    return;
+                }
+                if let (Some(dt), Some(st)) = (self.reg_ty(f, dst, pc), self.reg_ty(f, src, pc)) {
+                    match (dt, st) {
+                        (RegTy::HotHandle(dl), RegTy::HotHandle(sl)) if dl == sl => {
+                            read_handles.push(src);
+                            def_handles.push(dst);
+                        }
+                        _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("HotClone requires matching HotHandle: {st:?} -> {dt:?}")),
+                    }
+                }
+            }
+            Opcode::HotCloneAgg => {
+                let (aux, dst_ptr, src_ptr, b) = dec_rrr(ins);
+                if aux != 0 || b != 0 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotCloneAgg unused fields non-zero");
+                    return;
+                }
+                if let (Some(dt), Some(st)) = (self.reg_ty(f, dst_ptr, pc), self.reg_ty(f, src_ptr, pc)) {
+                    if dt.is_readonly_ptr() {
+                        self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "HotCloneAgg forbids readonly dst");
+                    } else if let (RegTy::MutPtr(dl), Some(sl)) = (dt, st.ptr_layout()) {
+                        if dl == sl {
+                            read_handles.push(dst_ptr);
+                            read_handles.push(src_ptr);
+                        } else {
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("HotCloneAgg layout mismatch L{sl} -> L{dl}"));
+                        }
+                    } else {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("HotCloneAgg requires ptr operands: {st:?} -> {dt:?}"));
+                    }
+                }
+            }
+            Opcode::HotLen => {
+                let (aux, dst, handle, b) = dec_rrr(ins);
+                if aux > 1 || b != 0 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotLen invalid aux/b");
+                    return;
+                }
+                let exp_dst = if aux == 0 { RegTy::U64 } else { RegTy::Bool };
+                self.expect_reg_ty(f, dst, exp_dst, pc);
+                if self.expect_hot_handle_matching(f, handle, pc, |_| true).is_some() {
+                    read_handles.push(handle);
+                }
+            }
+            Opcode::HotClear => {
+                let (aux, dst, handle, b) = dec_rrr(ins);
+                if aux != 0 || dst != 0 || b != 0 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotClear unused fields non-zero");
+                    return;
+                }
+                if self
+                    .expect_hot_handle_matching(f, handle, pc, |k| {
+                        matches!(
+                            k,
+                            LayoutKind::HotStrBuf
+                                | LayoutKind::HotList { .. }
+                                | LayoutKind::HotMap { .. }
+                                | LayoutKind::HotSet { .. }
+                        )
+                    })
+                    .is_some()
+                {
+                    read_handles.push(handle);
+                }
+            }
+            Opcode::HotStrBufOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                let Some(sop) = HotStrBufOp::from_u8(sub) else {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("HotStrBufOp invalid sub={sub}"));
+                    return;
+                };
+                if self
+                    .expect_hot_handle_matching(f, handle, pc, |k| matches!(k, LayoutKind::HotStrBuf))
+                    .is_some()
+                {
+                    read_handles.push(handle);
+                }
+                match sop {
+                    HotStrBufOp::PushStr => {
+                        if dst != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotStrBufOp::PushStr dst must be 0");
+                        }
+                        if self.expect_reg_ty(f, arg, RegTy::Str, pc) {
+                            read_handles.push(arg);
+                        }
+                    }
+                    HotStrBufOp::PushByte => {
+                        if dst != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotStrBufOp::PushByte dst must be 0");
+                        }
+                        self.expect_reg_ty(f, arg, RegTy::U8, pc);
+                    }
+                    HotStrBufOp::AsStr => {
+                        if arg != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotStrBufOp::AsStr arg must be 0");
+                        }
+                        if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                            def_handles.push(dst);
+                        }
+                    }
+                }
+            }
+            Opcode::HotListOp => {
+                let (sub, dst_or_val, handle, arg) = dec_rrr(ins);
+                let Some(lop) = HotListOp::from_u8(sub) else {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("HotListOp invalid sub={sub}"));
+                    return;
+                };
+                let Some(hlid) = self.expect_hot_handle_matching(f, handle, pc, |k| {
+                    matches!(k, LayoutKind::HotList { .. })
+                }) else {
+                    return;
+                };
+                read_handles.push(handle);
+                let LayoutKind::HotList { elem_layout } = self.m.layouts[hlid as usize].kind else {
+                    return;
+                };
+                match lop {
+                    HotListOp::Push => {
+                        if dst_or_val != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotListOp::Push dst must be 0");
+                        }
+                        if self.check_val_or_ptr_for_layout(f, arg, elem_layout, pc, op) {
+                            read_handles.push(arg);
+                        }
+                    }
+                    HotListOp::Pop => {
+                        if arg != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotListOp::Pop arg must be 0");
+                        }
+                        if self.expect_mut_opt_of(f, dst_or_val, elem_layout, pc) {
+                            read_handles.push(dst_or_val);
+                        }
+                    }
+                    HotListOp::Get => {
+                        self.expect_reg_ty(f, arg, RegTy::U64, pc);
+                        if self.expect_mut_opt_of(f, dst_or_val, elem_layout, pc) {
+                            read_handles.push(dst_or_val);
+                        }
+                    }
+                    HotListOp::Set => {
+                        self.expect_reg_ty(f, dst_or_val, RegTy::Bool, pc);
+                        self.expect_reg_ty(f, arg, RegTy::U64, pc);
+                        if self.layout_reg_slots(elem_layout) > 0 {
+                            let Some(val_reg) = arg.checked_add(1) else {
+                                self.err_inst("E_JBC_REG_OOB", &fname, pc, "HotListOp::Set pair_base overflow");
+                                return;
+                            };
+                            if self.check_val_or_ptr_for_layout(f, val_reg, elem_layout, pc, op) {
+                                read_handles.push(val_reg);
+                            }
+                        }
+                    }
+                }
+            }
+            Opcode::HotMapOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                let Some(mop) = HotMapOp::from_u8(sub) else {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("HotMapOp invalid sub={sub}"));
+                    return;
+                };
+                let Some(hlid) = self.expect_hot_handle_matching(f, handle, pc, |k| {
+                    matches!(k, LayoutKind::HotMap { .. })
+                }) else {
+                    return;
+                };
+                read_handles.push(handle);
+                let LayoutKind::HotMap {
+                    key_layout,
+                    val_layout,
+                } = self.m.layouts[hlid as usize].kind
+                else {
+                    return;
+                };
+                let k_slots = self.layout_reg_slots(key_layout);
+                let v_slots = self.layout_reg_slots(val_layout);
+                match mop {
+                    HotMapOp::Insert => {
+                        if self.expect_mut_opt_of(f, dst, val_layout, pc) {
+                            read_handles.push(dst);
+                        }
+                        if k_slots > 0 && self.check_val_or_ptr_for_layout(f, arg, key_layout, pc, op) {
+                            read_handles.push(arg);
+                        }
+                        if v_slots > 0 {
+                            let Some(val_reg) = arg.checked_add(k_slots) else {
+                                self.err_inst("E_JBC_REG_OOB", &fname, pc, "HotMapOp::Insert kv_base overflow");
+                                return;
+                            };
+                            if self.check_val_or_ptr_for_layout(f, val_reg, val_layout, pc, op) {
+                                read_handles.push(val_reg);
+                            }
+                        }
+                    }
+                    HotMapOp::Get | HotMapOp::Remove => {
+                        if self.expect_mut_opt_of(f, dst, val_layout, pc) {
+                            read_handles.push(dst);
+                        }
+                        if k_slots > 0 {
+                            if self.check_val_or_ptr_for_layout(f, arg, key_layout, pc, op) {
+                                read_handles.push(arg);
+                            }
+                        } else if arg != 0 {
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "HotMapOp Unit key expects placeholder r0");
+                        }
+                    }
+                    HotMapOp::ContainsKey => {
+                        self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                        if k_slots > 0 {
+                            if self.check_val_or_ptr_for_layout(f, arg, key_layout, pc, op) {
+                                read_handles.push(arg);
+                            }
+                        } else if arg != 0 {
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "HotMapOp Unit key expects placeholder r0");
+                        }
+                    }
+                    HotMapOp::Keys => {
+                        if arg != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotMapOp::Keys arg must be 0");
+                        }
+                        if self
+                            .expect_hot_handle_matching(f, dst, pc, |k| {
+                                matches!(k, LayoutKind::HotList { elem_layout } if *elem_layout == key_layout)
+                            })
+                            .is_some()
+                        {
+                            def_handles.push(dst);
+                        }
+                    }
+                }
+            }
+            Opcode::HotSetOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                let Some(sop) = HotSetOp::from_u8(sub) else {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("HotSetOp invalid sub={sub}"));
+                    return;
+                };
+                let Some(hlid) = self.expect_hot_handle_matching(f, handle, pc, |k| {
+                    matches!(k, LayoutKind::HotSet { .. })
+                }) else {
+                    return;
+                };
+                read_handles.push(handle);
+                let LayoutKind::HotSet { elem_layout } = self.m.layouts[hlid as usize].kind else {
+                    return;
+                };
+                let e_slots = self.layout_reg_slots(elem_layout);
+                match sop {
+                    HotSetOp::Insert | HotSetOp::Contains | HotSetOp::Remove => {
+                        self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                        if e_slots > 0 {
+                            if self.check_val_or_ptr_for_layout(f, arg, elem_layout, pc, op) {
+                                read_handles.push(arg);
+                            }
+                        } else if arg != 0 {
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, "HotSetOp Unit elem expects placeholder r0");
+                        }
+                    }
+                    HotSetOp::ToList => {
+                        if arg != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotSetOp::ToList arg must be 0");
+                        }
+                        if self
+                            .expect_hot_handle_matching(f, dst, pc, |k| {
+                                matches!(k, LayoutKind::HotList { elem_layout: el } if *el == elem_layout)
+                            })
+                            .is_some()
+                        {
+                            def_handles.push(dst);
+                        }
+                    }
+                }
+            }
+            Opcode::HotJsonOp => {
+                let (sub, dst, handle_or_str, arg) = dec_rrr(ins);
+                let Some(jop) = HotJsonOp::from_u8(sub) else {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("HotJsonOp invalid sub={sub}"));
+                    return;
+                };
+                match jop {
+                    HotJsonOp::Parse | HotJsonOp::DecimalStr => {
+                        if arg != 0 {
+                            self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp Parse/DecimalStr arg must be 0");
+                        }
+                        if self.expect_reg_ty(f, handle_or_str, RegTy::Str, pc) {
+                            read_handles.push(handle_or_str);
+                        }
+                        let Some(dt) = self.reg_ty(f, dst, pc) else {
+                            return;
+                        };
+                        if dt.is_readonly_ptr() {
+                            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &fname, pc, "HotJsonOp forbids readonly dst");
+                        } else if let RegTy::MutPtr(res_lid) = dt {
+                            let ok = matches!(
+                                self.m.layouts.get(res_lid as usize).map(|l| &l.kind),
+                                Some(LayoutKind::Result { ok_layout, err_layout, .. })
+                                if matches!(self.m.layouts.get(*ok_layout as usize).map(|l| &l.kind), Some(LayoutKind::HotJson))
+                                    && matches!(self.m.layouts.get(*err_layout as usize).map(|l| &l.kind), Some(LayoutKind::Str))
+                            );
+                            if ok {
+                                read_handles.push(dst);
+                            } else {
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("HotJsonOp dst L{res_lid} must be Result<Json, Str>"));
+                            }
+                        } else {
+                            self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("HotJsonOp dst must be MutPtr(Result<Json, Str>), got {dt:?}"));
+                        }
+                    }
+                    _ => {
+                        if self
+                            .expect_hot_handle_matching(f, handle_or_str, pc, |k| {
+                                matches!(k, LayoutKind::HotJson)
+                            })
+                            .is_some()
+                        {
+                            read_handles.push(handle_or_str);
+                        }
+                        match jop {
+                            HotJsonOp::Stringify => {
+                                if arg != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp::Stringify arg must be 0");
+                                }
+                                if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                                    def_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::IsNull => {
+                                if arg != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp::IsNull arg must be 0");
+                                }
+                                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                            }
+                            HotJsonOp::AsBool => {
+                                if arg != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp::AsBool arg must be 0");
+                                }
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::Bool)) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::AsI64 => {
+                                if arg != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp::AsI64 arg must be 0");
+                                }
+                                if self.expect_mut_opt_int_or_fixed(f, dst, IntWidth::I64, pc) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::AsDecimalStr | HotJsonOp::AsStr => {
+                                if arg != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp::AsStr/DecimalStr arg must be 0");
+                                }
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::Str)) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::GetIndex => {
+                                self.expect_reg_ty(f, arg, RegTy::U64, pc);
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotJson)) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::GetField => {
+                                if self.expect_reg_ty(f, arg, RegTy::Str, pc) {
+                                    read_handles.push(arg);
+                                }
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::HotJson)) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::Push => {
+                                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                                if self.expect_hot_handle_matching(f, arg, pc, |k| matches!(k, LayoutKind::HotJson)).is_some() {
+                                    read_handles.push(arg);
+                                }
+                            }
+                            HotJsonOp::SetField => {
+                                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                                if self.expect_reg_ty(f, arg, RegTy::Str, pc) {
+                                    read_handles.push(arg);
+                                }
+                                if let Some(val_reg) = arg.checked_add(1) {
+                                    if self.expect_hot_handle_matching(f, val_reg, pc, |k| matches!(k, LayoutKind::HotJson)).is_some() {
+                                        read_handles.push(val_reg);
+                                    }
+                                } else {
+                                    self.err_inst("E_JBC_REG_OOB", &fname, pc, "HotJsonOp::SetField kv_base overflow");
+                                }
+                            }
+                            HotJsonOp::RemoveField => {
+                                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                                if self.expect_reg_ty(f, arg, RegTy::Str, pc) {
+                                    read_handles.push(arg);
+                                }
+                            }
+                            HotJsonOp::Keys => {
+                                if arg != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotJsonOp::Keys arg must be 0");
+                                }
+                                let ok = self
+                                    .expect_hot_handle_matching(f, dst, pc, |k| match k {
+                                        LayoutKind::HotList { elem_layout } => matches!(
+                                            self.m.layouts.get(*elem_layout as usize).map(|l| &l.kind),
+                                            Some(LayoutKind::Str)
+                                        ),
+                                        _ => false,
+                                    })
+                                    .is_some();
+                                if ok {
+                                    def_handles.push(dst);
+                                }
+                            }
+                            HotJsonOp::Parse | HotJsonOp::DecimalStr => unreachable!(),
+                        }
+                    }
+                }
+            }
+            Opcode::HotEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                if aux > 1 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotEq aux must be 0/1");
+                    return;
+                }
+                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                if let (Some(at), Some(bt)) = (self.reg_ty(f, a, pc), self.reg_ty(f, b, pc)) {
+                    match (at, bt) {
+                        (RegTy::HotHandle(al), RegTy::HotHandle(bl)) if al == bl => {
+                            read_handles.push(a);
+                            read_handles.push(b);
+                        }
+                        _ => self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("HotEq requires matching HotHandle: {at:?}, {bt:?}")),
+                    }
+                }
+            }
+            Opcode::HotGcSafepoint => {
+                let (aux, dst, imm) = dec_ri(ins);
+                if aux != 0 || dst != 0 || imm != 0 {
+                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "HotGcSafepoint unused fields must be 0");
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn layout_children(kind: &LayoutKind) -> Vec<LayoutId> {
@@ -3888,8 +4632,18 @@ fn layout_children(kind: &LayoutKind) -> Vec<LayoutId> {
             out.push(*ok_layout);
             out.push(*err_layout);
         }
-        LayoutKind::Array { elem_layout, .. } | LayoutKind::RingBuf { elem_layout, .. } => {
+        LayoutKind::Array { elem_layout, .. }
+        | LayoutKind::RingBuf { elem_layout, .. }
+        | LayoutKind::HotList { elem_layout }
+        | LayoutKind::HotSet { elem_layout } => {
             out.push(*elem_layout);
+        }
+        LayoutKind::HotMap {
+            key_layout,
+            val_layout,
+        } => {
+            out.push(*key_layout);
+            out.push(*val_layout);
         }
         LayoutKind::StateMachineError { str_layout } => out.push(*str_layout),
         _ => {}

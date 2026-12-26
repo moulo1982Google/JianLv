@@ -6,8 +6,12 @@
 
 pub mod abi;
 pub mod derive_codec;
+pub mod desktop_update;
 pub mod diag;
+pub mod ed25519;
 pub mod exe_pack;
+pub mod hot_heap;
+pub mod hotfix_pack;
 pub mod i18n;
 pub mod jbc;
 pub mod jbc_verify;
@@ -16,6 +20,7 @@ pub mod layout;
 pub mod sha256;
 pub mod vm;
 pub mod vm_coro;
+pub mod vm_hotfix;
 mod vm_jit_bridge;
 mod vm_marshal;
 pub mod wal;

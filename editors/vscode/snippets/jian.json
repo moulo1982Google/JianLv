@@ -57,5 +57,18 @@
       "}"
     ],
     "description": "声明一等公民 Typestate 状态机骨架"
+  },
+  "Jian Hotfix Module": {
+    "prefix": "hotfix",
+    "body": [
+      "hotfix module;",
+      "",
+      "import std::hot::{ ${1:StrBuf, List, Map, Json} };",
+      "",
+      "pub fn ${2:handle_request}(${3:payload}: Str) -> Str uses [] {",
+      "    ${0:return payload;}",
+      "}"
+    ],
+    "description": "生成支持 std::hot 隔离容器的热更模块骨架"
   }
 }

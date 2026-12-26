@@ -408,8 +408,8 @@ fn main() -> I64 uses [Console] {
     assert_eq!(logs, vec!["hello-aot|55|10"]);
     assert_eq!(code, i64::from(blob[100]) + 10);
 
-    // T3-09：旧版 JIAN_AOT_ABI_VERSION = 1 的 `.jaot` 产物（即便 SHA-256 重签）必被 `AotEngine::load_verified` 拒绝
-    assert_eq!(JIAN_AOT_ABI_VERSION, 2);
+    // T3-09：校验当前 ABI 版本已升至 v3，且旧版 JIAN_AOT_ABI_VERSION = 1 的 `.jaot` 产物（即便 SHA-256 重签）必被 `AotEngine::load_verified` 拒绝
+    assert_eq!(JIAN_AOT_ABI_VERSION, 3);
     let (jbc_bytes, _) = compile_to_jbc_with_base_dir("p4_abi.jian", src, Some(&tmp)).unwrap();
     let verified = verify_jbc_bytes("p4_abi.jian", &jbc_bytes).unwrap();
     let mut jaot_v1 = AotCompiler::compile_module_to_jaot(&verified, &jbc_bytes).unwrap();
@@ -417,7 +417,7 @@ fn main() -> I64 uses [Console] {
     assert_eq!(&jaot_v1[0..12], b"JIAN_AOT_V1\0");
     assert_eq!(
         u32::from_le_bytes([jaot_v1[12], jaot_v1[13], jaot_v1[14], jaot_v1[15]]),
-        2
+        3
     );
     jaot_v1[12..16].copy_from_slice(&1u32.to_le_bytes());
     let body_len = jaot_v1.len() - 32;

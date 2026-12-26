@@ -1920,6 +1920,80 @@ pub fn select_target_app(
     }
 }
 
+/// 根据 `-p / --package` 或层属性自动选择热更目标成员（支持 `layer = "hotfix"` 的 `lib` 与 `app`）。
+pub fn select_target_hotfix(
+    graph: &ResolvedGraph,
+    requested: Option<&str>,
+) -> Result<usize, Vec<Diagnostic>> {
+    if let Some(req_name) = requested {
+        if let Some(&id) = graph
+            .workspace_member_ids
+            .iter()
+            .find(|&&id| graph.packages[id].name == req_name)
+        {
+            return Ok(id);
+        }
+        return Err(vec![Diagnostic::error_key(
+            "E_WORKSPACE_AMBIGUOUS_TARGET",
+            "E_WORKSPACE_AMBIGUOUS_TARGET.msg",
+            &graph.root_manifest_display,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", format!("unknown member '{req_name}'"))]);
+    }
+
+    let hotfix_members: Vec<usize> = graph
+        .workspace_member_ids
+        .iter()
+        .copied()
+        .filter(|&id| graph.packages[id].layer == PkgLayer::Hotfix)
+        .collect();
+    match hotfix_members.len() {
+        1 => return Ok(hotfix_members[0]),
+        n if n > 1 => {
+            let names = hotfix_members
+                .iter()
+                .map(|&id| graph.packages[id].name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(vec![Diagnostic::error_key(
+                "E_WORKSPACE_AMBIGUOUS_TARGET",
+                "E_WORKSPACE_AMBIGUOUS_TARGET.msg",
+                &graph.root_manifest_display,
+                Span::new(1, 1, 1),
+            )
+            .with_arg("detail", &names)]);
+        }
+        _ => {}
+    }
+
+    let app_members: Vec<usize> = graph
+        .workspace_member_ids
+        .iter()
+        .copied()
+        .filter(|&id| graph.packages[id].kind == PkgKind::App)
+        .collect();
+    if app_members.len() == 1 {
+        return Ok(app_members[0]);
+    }
+    if graph.workspace_member_ids.len() == 1 {
+        return Ok(graph.workspace_member_ids[0]);
+    }
+    let names = graph
+        .workspace_member_ids
+        .iter()
+        .map(|&id| graph.packages[id].name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(vec![Diagnostic::error_key(
+        "E_WORKSPACE_AMBIGUOUS_TARGET",
+        "E_WORKSPACE_AMBIGUOUS_TARGET.msg",
+        &graph.root_manifest_display,
+        Span::new(1, 1, 1),
+    )
+    .with_arg("detail", &names)])
+}
+
 /// 渲染 `jian tree [--duplicates]` 输出文本。
 pub fn render_tree(graph: &ResolvedGraph, duplicates_only: bool) -> String {
     let mut out = String::new();

@@ -21,8 +21,8 @@ use std::fmt::Write as _;
 pub const JBC_MAGIC: [u8; 4] = *b"JBC\0";
 /// 当前格式主版本号。
 pub const JBC_FORMAT_MAJOR: u16 = 0;
-/// 当前格式次版本号（v0.3 兼容解码 v0.1/v0.2，并新增 @derive 编解码与字符串拼接 6 条指令）。
-pub const JBC_FORMAT_MINOR: u16 = 3;
+/// 当前格式次版本号（v0.4 兼容解码 v0.1/v0.2/v0.3，并新增 `std::hot` 托管堆句柄与 `0xB0..=0xBB` 指令）。
+pub const JBC_FORMAT_MINOR: u16 = 4;
 /// 固定文件头字节长度。
 pub const JBC_HEADER_LEN: usize = 120;
 
@@ -85,6 +85,8 @@ pub enum RegTy {
     StateView(LayoutId),
     Slice(LayoutId),
     OptSlice(LayoutId),
+    /// Step 4 (v0.4)：`std::hot` 隔离托管堆安全代际句柄（仅限 `ModuleKind::Hotfix`）。
+    HotHandle(LayoutId),
 }
 
 impl RegTy {
@@ -98,6 +100,7 @@ impl RegTy {
                 | Self::StateView(_)
                 | Self::Slice(_)
                 | Self::OptSlice(_)
+                | Self::HotHandle(_)
         )
     }
 
@@ -105,6 +108,14 @@ impl RegTy {
     pub const fn ptr_layout(self) -> Option<LayoutId> {
         match self {
             Self::MutPtr(l) | Self::ConstPtr(l) | Self::StateView(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// 是否为 `std::hot` 隔离热堆句柄（携带目标 `LayoutId`）。
+    pub const fn hot_layout(self) -> Option<LayoutId> {
+        match self {
+            Self::HotHandle(l) => Some(l),
             _ => None,
         }
     }
@@ -168,6 +179,188 @@ impl RegTy {
             LayoutKind::Int(w) => Some(Self::from_int_width(*w)),
             LayoutKind::Fixed { .. } | LayoutKind::Bps => Some(Self::I64),
             LayoutKind::Str => Some(Self::Str),
+            _ => None,
+        }
+    }
+
+    /// 结合 `LayoutId` 与 `LayoutKind` 映射叶类型寄存器类型（包含 5 类 `std::hot` `HotHandle(lid)`）。
+    pub const fn from_leaf_layout(lid: LayoutId, kind: &LayoutKind) -> Option<Self> {
+        match kind {
+            LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => Some(Self::HotHandle(lid)),
+            _ => Self::from_leaf_layout_kind(kind),
+        }
+    }
+}
+
+/// `HotNew (0xB0)` 子操作编码（0..=12）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotNewKind {
+    StrBufNew = 0,
+    StrBufWithCap = 1,
+    StrBufFromStr = 2,
+    ListNew = 3,
+    ListWithCap = 4,
+    MapNew = 5,
+    SetNew = 6,
+    JsonNull = 7,
+    JsonBool = 8,
+    JsonInt = 9,
+    JsonStr = 10,
+    JsonArray = 11,
+    JsonObject = 12,
+}
+
+impl HotNewKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::StrBufNew),
+            1 => Some(Self::StrBufWithCap),
+            2 => Some(Self::StrBufFromStr),
+            3 => Some(Self::ListNew),
+            4 => Some(Self::ListWithCap),
+            5 => Some(Self::MapNew),
+            6 => Some(Self::SetNew),
+            7 => Some(Self::JsonNull),
+            8 => Some(Self::JsonBool),
+            9 => Some(Self::JsonInt),
+            10 => Some(Self::JsonStr),
+            11 => Some(Self::JsonArray),
+            12 => Some(Self::JsonObject),
+            _ => None,
+        }
+    }
+}
+
+/// `HotStrBufOp (0xB5)` 子操作编码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotStrBufOp {
+    PushStr = 0,
+    PushByte = 1,
+    AsStr = 2,
+}
+
+impl HotStrBufOp {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::PushStr),
+            1 => Some(Self::PushByte),
+            2 => Some(Self::AsStr),
+            _ => None,
+        }
+    }
+}
+
+/// `HotListOp (0xB6)` 子操作编码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotListOp {
+    Push = 0,
+    Pop = 1,
+    Get = 2,
+    Set = 3,
+}
+
+impl HotListOp {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Push),
+            1 => Some(Self::Pop),
+            2 => Some(Self::Get),
+            3 => Some(Self::Set),
+            _ => None,
+        }
+    }
+}
+
+/// `HotMapOp (0xB7)` 子操作编码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotMapOp {
+    Insert = 0,
+    Get = 1,
+    ContainsKey = 2,
+    Remove = 3,
+    Keys = 4,
+}
+
+impl HotMapOp {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Insert),
+            1 => Some(Self::Get),
+            2 => Some(Self::ContainsKey),
+            3 => Some(Self::Remove),
+            4 => Some(Self::Keys),
+            _ => None,
+        }
+    }
+}
+
+/// `HotSetOp (0xB8)` 子操作编码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotSetOp {
+    Insert = 0,
+    Contains = 1,
+    Remove = 2,
+    ToList = 3,
+}
+
+impl HotSetOp {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Insert),
+            1 => Some(Self::Contains),
+            2 => Some(Self::Remove),
+            3 => Some(Self::ToList),
+            _ => None,
+        }
+    }
+}
+
+/// `HotJsonOp (0xB9)` 子操作编码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HotJsonOp {
+    Parse = 0,
+    DecimalStr = 1,
+    Stringify = 2,
+    IsNull = 3,
+    AsBool = 4,
+    AsI64 = 5,
+    AsDecimalStr = 6,
+    AsStr = 7,
+    GetIndex = 8,
+    GetField = 9,
+    Push = 10,
+    SetField = 11,
+    RemoveField = 12,
+    Keys = 13,
+}
+
+impl HotJsonOp {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Parse),
+            1 => Some(Self::DecimalStr),
+            2 => Some(Self::Stringify),
+            3 => Some(Self::IsNull),
+            4 => Some(Self::AsBool),
+            5 => Some(Self::AsI64),
+            6 => Some(Self::AsDecimalStr),
+            7 => Some(Self::AsStr),
+            8 => Some(Self::GetIndex),
+            9 => Some(Self::GetField),
+            10 => Some(Self::Push),
+            11 => Some(Self::SetField),
+            12 => Some(Self::RemoveField),
+            13 => Some(Self::Keys),
             _ => None,
         }
     }
@@ -487,6 +680,20 @@ pub enum Opcode {
     LayoutFromBytes = 0xAD,
     /// Step 3B (v0.3)：受配额保护的不可变字符串拼接 `dst = concat(a, b)`。
     StrConcat = 0xAE,
+
+    // 11. `std::hot` 隔离托管堆指令（v0.4 扩展 0xB0..=0xBB，仅限 ModuleKind::Hotfix）
+    HotNew = 0xB0,
+    HotClone = 0xB1,
+    HotCloneAgg = 0xB2,
+    HotLen = 0xB3,
+    HotClear = 0xB4,
+    HotStrBufOp = 0xB5,
+    HotListOp = 0xB6,
+    HotMapOp = 0xB7,
+    HotSetOp = 0xB8,
+    HotJsonOp = 0xB9,
+    HotEq = 0xBA,
+    HotGcSafepoint = 0xBB,
 }
 
 impl Opcode {
@@ -630,6 +837,18 @@ impl Opcode {
             0xAC => Some(Self::LayoutToBytes),
             0xAD => Some(Self::LayoutFromBytes),
             0xAE => Some(Self::StrConcat),
+            0xB0 => Some(Self::HotNew),
+            0xB1 => Some(Self::HotClone),
+            0xB2 => Some(Self::HotCloneAgg),
+            0xB3 => Some(Self::HotLen),
+            0xB4 => Some(Self::HotClear),
+            0xB5 => Some(Self::HotStrBufOp),
+            0xB6 => Some(Self::HotListOp),
+            0xB7 => Some(Self::HotMapOp),
+            0xB8 => Some(Self::HotSetOp),
+            0xB9 => Some(Self::HotJsonOp),
+            0xBA => Some(Self::HotEq),
+            0xBB => Some(Self::HotGcSafepoint),
             _ => None,
         }
     }
@@ -1048,6 +1267,24 @@ pub fn encode_jbc(module: &JbcModule) -> Result<Vec<u8>, String> {
                 s3.push(16);
                 write_u32(&mut s3, *str_layout);
             }
+            LayoutKind::HotStrBuf => s3.push(17),
+            LayoutKind::HotList { elem_layout } => {
+                s3.push(18);
+                write_u32(&mut s3, *elem_layout);
+            }
+            LayoutKind::HotMap {
+                key_layout,
+                val_layout,
+            } => {
+                s3.push(19);
+                write_u32(&mut s3, *key_layout);
+                write_u32(&mut s3, *val_layout);
+            }
+            LayoutKind::HotSet { elem_layout } => {
+                s3.push(20);
+                write_u32(&mut s3, *elem_layout);
+            }
+            LayoutKind::HotJson => s3.push(21),
         }
     }
     write_section(&mut payload, SEC_LAYOUTS, &s3)?;
@@ -1246,6 +1483,10 @@ fn encode_reg_ty(out: &mut Vec<u8>, rt: RegTy) {
         }
         RegTy::OptSlice(l) => {
             out.push(17);
+            write_u32(out, l);
+        }
+        RegTy::HotHandle(l) => {
+            out.push(18);
             write_u32(out, l);
         }
     }
@@ -1672,6 +1913,18 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
             16 => LayoutKind::StateMachineError {
                 str_layout: r3.read_u32()?,
             },
+            17 => LayoutKind::HotStrBuf,
+            18 => LayoutKind::HotList {
+                elem_layout: r3.read_u32()?,
+            },
+            19 => LayoutKind::HotMap {
+                key_layout: r3.read_u32()?,
+                val_layout: r3.read_u32()?,
+            },
+            20 => LayoutKind::HotSet {
+                elem_layout: r3.read_u32()?,
+            },
+            21 => LayoutKind::HotJson,
             other => {
                 return Err(Box::new(
                     Diagnostic::error_key(
@@ -2040,6 +2293,7 @@ fn decode_reg_ty(r: &mut Reader<'_>) -> Result<RegTy, Box<Diagnostic>> {
         15 => Ok(RegTy::StateView(r.read_u32()?)),
         16 => Ok(RegTy::Slice(r.read_u32()?)),
         17 => Ok(RegTy::OptSlice(r.read_u32()?)),
+        18 => Ok(RegTy::HotHandle(r.read_u32()?)),
         other => Err(r.err_trunc(format!("invalid RegTy tag {other}"))),
     }
 }
@@ -2121,9 +2375,42 @@ pub fn disasm_module(m: &JbcModule) -> String {
         );
         for (pc, &ins) in f.code.iter().enumerate() {
             let op_raw = dec_op_raw(ins);
-            let op_name = Opcode::from_u8(op_raw)
+            let op_opt = Opcode::from_u8(op_raw);
+            let op_name = op_opt
                 .map(|o| format!("{o:?}"))
                 .unwrap_or_else(|| format!("UNKNOWN(0x{op_raw:02x})"));
+            if let Some(op) = op_opt {
+                if (0xB0..=0xBB).contains(&op_raw) {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let sub_info = match op {
+                        Opcode::HotNew => HotNewKind::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
+                        Opcode::HotStrBufOp => HotStrBufOp::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
+                        Opcode::HotListOp => HotListOp::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
+                        Opcode::HotMapOp => HotMapOp::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
+                        Opcode::HotSetOp => HotSetOp::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
+                        Opcode::HotJsonOp => HotJsonOp::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
+                        Opcode::HotLen => if aux == 0 { "len" } else { "is_empty" }.to_string(),
+                        _ => format!("aux={aux}"),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    {pc:04}: {op_name:<22} 0x{ins:016x} ; {sub_info} dst=r{dst} a=r{a} b=r{b}"
+                    );
+                    continue;
+                }
+            }
             let _ = writeln!(out, "    {pc:04}: {op_name:<22} 0x{ins:016x}");
         }
     }

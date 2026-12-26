@@ -28,6 +28,7 @@ pub const TRAP_STACK_OVERFLOW: u32 = 10;
 pub const TRAP_HOST_ERROR: u32 = 11;
 pub const TRAP_COLD_SCHEMA_MISMATCH: u32 = 12;
 pub const TRAP_CORO_POOL_EXHAUSTED: u32 = 13;
+pub const TRAP_HOT_HEAP_OOM: u32 = 14;
 /// 仅协程分段执行模式返回：全部寄存器已回写 `reg_stack`、`coro_since_safepoint` 已刷新、停在 `suspend_pc`。
 pub const EXEC_SUSPEND_AWAIT: u32 = 0xFFFF_FFFE;
 
@@ -84,6 +85,9 @@ pub struct JitRtTable {
     pub append_trap_frame: extern "C" fn(*mut JitVmCtx, u32, u32),
     /// Step 3B (`.jbc` v0.3)：`@derive(Debug, Bytes, Json)` 与 `StrConcat` 单源 4 槽桥接（`op_aux = (op << 8) | aux`）。
     pub derive_or_str_op:
+        extern "C" fn(*mut JitVmCtx, u32, u32, *const u64, *mut u64, u32) -> u32,
+    /// Step 4 (`.jbc` v0.4)：`std::hot` 隔离热堆指令 `0xB0..=0xBB` 与 Shadow Hot Frame Stack（`0xFFFF_0001` / `0xFFFF_0002`）桥接。
+    pub hot_heap_op:
         extern "C" fn(*mut JitVmCtx, u32, u32, *const u64, *mut u64, u32) -> u32,
 }
 
@@ -219,6 +223,7 @@ pub fn vm_trap_to_jit_code(trap: &VmTrap) -> u32 {
         VmTrap::HostError(_) => TRAP_HOST_ERROR,
         VmTrap::ColdSchemaMismatch(_) => TRAP_COLD_SCHEMA_MISMATCH,
         VmTrap::CoroPoolExhausted | VmTrap::InvalidCoroHandle => TRAP_CORO_POOL_EXHAUSTED,
+        VmTrap::HotHeapOom => TRAP_HOT_HEAP_OOM,
     }
 }
 
@@ -238,6 +243,7 @@ pub fn jit_code_to_vm_trap(code: u32) -> VmTrap {
         TRAP_HOST_ERROR => VmTrap::HostError("JIT host error".to_string()),
         TRAP_COLD_SCHEMA_MISMATCH => VmTrap::ColdSchemaMismatch("JIT cold schema mismatch".to_string()),
         TRAP_CORO_POOL_EXHAUSTED => VmTrap::CoroPoolExhausted,
+        TRAP_HOT_HEAP_OOM => VmTrap::HotHeapOom,
         _ => VmTrap::Unreachable,
     }
 }
@@ -259,7 +265,7 @@ mod tests {
         assert_eq!(offset_of!(JitVmCtx, suspend_pc) % 4, 0);
         assert_eq!(offset_of!(JitVmCtx, trap_aux0) % 8, 0);
         assert_eq!(offset_of!(JitVmCtx, trap_aux1) % 8, 0);
-        assert_eq!(size_of::<JitRtTable>(), 17 * size_of::<usize>());
+        assert_eq!(size_of::<JitRtTable>(), 18 * size_of::<usize>());
     }
 
     #[test]
@@ -275,6 +281,7 @@ mod tests {
             (TRAP_REFINEMENT_VIOLATION, VmTrap::RefinementViolation),
             (TRAP_UNREACHABLE, VmTrap::Unreachable),
             (TRAP_STACK_OVERFLOW, VmTrap::StackOverflow),
+            (TRAP_HOT_HEAP_OOM, VmTrap::HotHeapOom),
         ];
         for (code, trap) in pairs {
             assert_eq!(vm_trap_to_jit_code(&trap), code);

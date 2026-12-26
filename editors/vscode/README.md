@@ -2,7 +2,7 @@
 
 为 **简律 (Jian / JianLv)** 编程语言提供开箱即用的 VS Code 支持：
 
-- **语法高亮**：完整高亮 `v0.2.0` 全部关键字（`pub`、`import`、`as`、`module`、`hotfix`、`reads`、`struct`、`enum`、`unit`、`match`、`for`、`in`、`mut`、`fn`、`uses`、`requires` / `ensures`、`effect`、`state machine`、`initial` / `terminal`、`on` / `when` / `deny`）及定宽整数、`Price` / `Qty` / `Notional` / `Bps`、`StateView` / `Slice` / `Array` / `FixedStr` / `RingBuf`、`Option` / `Result` 与 `Console`。
+- **语法高亮**：完整高亮 `v0.5.0` 全部关键字（`pub`、`import`、`as`、`module`、`hotfix`、`reads`、`struct`、`enum`、`unit`、`match`、`for`、`in`、`mut`、`fn`、`uses`、`requires` / `ensures`、`effect`、`state machine`、`initial` / `terminal`、`on` / `when` / `deny`、`trait` / `impl`、`async` / `await`、`with`）及定宽整数、`Price` / `Qty` / `Notional` / `Bps`、`StateView` / `Slice` / `Array` / `FixedStr` / `RingBuf`、`std::hot` 隔离容器（`StrBuf` / `List` / `Map` / `Set` / `Json`）、`Option` / `Result` 与 `Console` / `Http` / `Timer`。
 - **实时 LSP 诊断**：内置零依赖跨文件离线 `jian lsp`（支持中英文即时切换，设置 `jian.lang` 为 `zh` 或 `en`），编辑时实时标出红/黄波浪线与修复建议，支持未存盘内存叠加与同工程多文件联动刷新。
 - **悬停文档、跨文件跳转定义（`F12`）、大纲（`Ctrl+Shift+O`）与限定符补全**（如 `Console.`、`Order::`、`alias::` 按可见性过滤）。
 - **一键运行与 `F5` 启动配置**：

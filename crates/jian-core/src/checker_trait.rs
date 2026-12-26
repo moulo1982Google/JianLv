@@ -313,6 +313,24 @@ pub fn subst_ty(
             Box::new(subst_ty(e, self_ty, self_assocs, tp_subst, assoc_subst)),
             *n,
         ),
+        Ty::HotList(e) => Ty::HotList(Box::new(subst_ty(
+            e,
+            self_ty,
+            self_assocs,
+            tp_subst,
+            assoc_subst,
+        ))),
+        Ty::HotMap(k, v) => Ty::HotMap(
+            Box::new(subst_ty(k, self_ty, self_assocs, tp_subst, assoc_subst)),
+            Box::new(subst_ty(v, self_ty, self_assocs, tp_subst, assoc_subst)),
+        ),
+        Ty::HotSet(e) => Ty::HotSet(Box::new(subst_ty(
+            e,
+            self_ty,
+            self_assocs,
+            tp_subst,
+            assoc_subst,
+        ))),
         other => other.clone(),
     }
 }
@@ -1607,6 +1625,16 @@ impl Checker {
             Ty::Unit | Ty::Bool | Ty::Int { .. } | Ty::Fixed { .. } | Ty::Bps { .. } => true,
             Ty::Str => trait_key != "Bytes",
             Ty::FixedStr(_) => true,
+            Ty::HotStrBuf | Ty::HotJson => matches!(trait_key, "Eq" | "Clone" | "Debug"),
+            Ty::HotList(elem) | Ty::HotSet(elem) => {
+                matches!(trait_key, "Eq" | "Clone" | "Debug")
+                    && self.type_implements_trait(trait_key, elem)
+            }
+            Ty::HotMap(k, v) => {
+                matches!(trait_key, "Eq" | "Clone" | "Debug")
+                    && self.type_implements_trait(trait_key, k)
+                    && self.type_implements_trait(trait_key, v)
+            }
             Ty::Array(elem, _) => {
                 if matches!(trait_key, "Bytes" | "Json") && elem.is_refined() {
                     return false;
@@ -2340,10 +2368,12 @@ impl Checker {
     fn find_view_or_slice_field(&self, ty: &Ty, visiting: &mut HashSet<String>) -> Option<String> {
         match ty.strip_refinement() {
             Ty::StateView(_) | Ty::Slice(_) => Some(self.fmt_ty(ty)),
-            Ty::Array(e, _) | Ty::RingBuf(e, _) | Ty::Option(e) => {
-                self.find_view_or_slice_field(&e, visiting)
-            }
-            Ty::Result(a, b) => self
+            Ty::Array(e, _)
+            | Ty::RingBuf(e, _)
+            | Ty::Option(e)
+            | Ty::HotList(e)
+            | Ty::HotSet(e) => self.find_view_or_slice_field(&e, visiting),
+            Ty::Result(a, b) | Ty::HotMap(a, b) => self
                 .find_view_or_slice_field(&a, visiting)
                 .or_else(|| self.find_view_or_slice_field(&b, visiting)),
             Ty::Struct(k) => {
@@ -2435,6 +2465,15 @@ impl Checker {
                 "<sm>".to_string(),
                 ty.clone(),
                 "state machine cannot be serialized in @derive(Bytes)".to_string(),
+            )),
+            Ty::HotStrBuf
+            | Ty::HotList(_)
+            | Ty::HotMap(_, _)
+            | Ty::HotSet(_)
+            | Ty::HotJson => Some((
+                "<hot>".to_string(),
+                ty.clone(),
+                "std::hot managed handle cannot derive Bytes".to_string(),
             )),
             Ty::Array(e, _) | Ty::RingBuf(e, _) | Ty::Option(e) => {
                 self.check_bytes_fields_rec(&e, true, visiting)
@@ -2533,6 +2572,13 @@ impl Checker {
             | Ty::StateMachineEvent(_)
             | Ty::StateMachineError(_) => {
                 Some("state machine cannot be serialized in @derive(Json)".to_string())
+            }
+            Ty::HotStrBuf
+            | Ty::HotList(_)
+            | Ty::HotMap(_, _)
+            | Ty::HotSet(_)
+            | Ty::HotJson => {
+                Some("std::hot managed handle cannot derive Json".to_string())
             }
             Ty::Array(e, _) | Ty::RingBuf(e, _) | Ty::Option(e) => {
                 self.check_json_fields_rec(&e, true, visiting)
@@ -4323,10 +4369,13 @@ impl Checker {
     pub(crate) fn ty_contains_type_param(ty: &Ty) -> bool {
         match ty {
             Ty::TypeParam { .. } | Ty::AssocProj { .. } => true,
-            Ty::Option(i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::RingBuf(i, _) => {
-                Self::ty_contains_type_param(i)
-            }
-            Ty::Result(o, e) => {
+            Ty::Option(i)
+            | Ty::Array(i, _)
+            | Ty::Slice(i)
+            | Ty::RingBuf(i, _)
+            | Ty::HotList(i)
+            | Ty::HotSet(i) => Self::ty_contains_type_param(i),
+            Ty::Result(o, e) | Ty::HotMap(o, e) => {
                 Self::ty_contains_type_param(o) || Self::ty_contains_type_param(e)
             }
             _ => false,
@@ -4343,8 +4392,10 @@ impl Checker {
             (Ty::Option(p), Ty::Option(a))
             | (Ty::Slice(p), Ty::Slice(a))
             | (Ty::Array(p, _), Ty::Array(a, _))
-            | (Ty::RingBuf(p, _), Ty::RingBuf(a, _)) => Self::unify_type_params(p, a, map),
-            (Ty::Result(po, pe), Ty::Result(ao, ae)) => {
+            | (Ty::RingBuf(p, _), Ty::RingBuf(a, _))
+            | (Ty::HotList(p), Ty::HotList(a))
+            | (Ty::HotSet(p), Ty::HotSet(a)) => Self::unify_type_params(p, a, map),
+            (Ty::Result(po, pe), Ty::Result(ao, ae)) | (Ty::HotMap(po, pe), Ty::HotMap(ao, ae)) => {
                 Self::unify_type_params(po, ao, map);
                 Self::unify_type_params(pe, ae, map);
             }
@@ -4430,6 +4481,10 @@ impl Checker {
             self.current_assoc_subst = assoc_subst;
             self.current_mono_pinned_traits = pinned_traits;
             self.current_mono_depth = task.depth;
+            for (p, pt) in cloned_fn.params.iter().zip(concrete_params.iter()) {
+                self.validate_hot_containers_in_ty(pt, p.span);
+            }
+            self.validate_hot_containers_in_ty(&concrete_ret, cloned_fn.span);
             self.check_fn_with_explicit_sig(
                 &cloned_fn,
                 &task.mono_key,
@@ -4497,7 +4552,8 @@ impl Checker {
             }
             IterPipeKind::ArrayRef { .. }
             | IterPipeKind::SliceRef { .. }
-            | IterPipeKind::RingBufRef { .. } => {}
+            | IterPipeKind::RingBufRef { .. }
+            | IterPipeKind::HotListRef { .. } => {}
         }
     }
 

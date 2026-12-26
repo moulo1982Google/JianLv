@@ -339,6 +339,21 @@ fn hash_ty_signature(h: &mut Sha256, ty: &Ty) {
             h.update(&[22u8]);
             hash_str(h, &p.canon_key());
         }
+        Ty::HotStrBuf => h.update(&[23u8]),
+        Ty::HotList(elem) => {
+            h.update(&[24u8]);
+            hash_ty_signature(h, elem);
+        }
+        Ty::HotMap(k, v) => {
+            h.update(&[25u8]);
+            hash_ty_signature(h, k);
+            hash_ty_signature(h, v);
+        }
+        Ty::HotSet(elem) => {
+            h.update(&[26u8]);
+            hash_ty_signature(h, elem);
+        }
+        Ty::HotJson => h.update(&[27u8]),
         Ty::Never => h.update(&[19u8]),
     }
 }
@@ -700,6 +715,43 @@ impl<'a> LayoutBuilder<'a> {
                 let (fields, _, _, _) = compute_fields_layout(&raw_fields, &self.layouts)?;
                 (p.canon_key(), LayoutKind::Struct { fields })
             }
+            Ty::HotStrBuf => ("std::hot::StrBuf".to_string(), LayoutKind::HotStrBuf),
+            Ty::HotList(elem) => {
+                let elid = self.intern_ty(elem)?;
+                (
+                    format!(
+                        "std::hot::List<{}>",
+                        self.layouts[elid as usize].canonical_name
+                    ),
+                    LayoutKind::HotList { elem_layout: elid },
+                )
+            }
+            Ty::HotMap(k, v) => {
+                let klid = self.intern_ty(k)?;
+                let vlid = self.intern_ty(v)?;
+                (
+                    format!(
+                        "std::hot::Map<{}, {}>",
+                        self.layouts[klid as usize].canonical_name,
+                        self.layouts[vlid as usize].canonical_name
+                    ),
+                    LayoutKind::HotMap {
+                        key_layout: klid,
+                        val_layout: vlid,
+                    },
+                )
+            }
+            Ty::HotSet(elem) => {
+                let elid = self.intern_ty(elem)?;
+                (
+                    format!(
+                        "std::hot::Set<{}>",
+                        self.layouts[elid as usize].canonical_name
+                    ),
+                    LayoutKind::HotSet { elem_layout: elid },
+                )
+            }
+            Ty::HotJson => ("std::hot::Json".to_string(), LayoutKind::HotJson),
             Ty::TypeParam { name, .. } => {
                 return Err(format!(
                     "unmonomorphized type parameter '{name}' cannot be placed in LayoutTable"
@@ -1160,6 +1212,17 @@ impl<'a> LayoutBuilder<'a> {
             }
         }
 
+        if let Some(pid) = hotfix_only_pkg_id {
+            // 跨包调用图静态 BFS 传递收集热更包实际牵引到的全部冷态块（含跨包 Normal/MonoFn/ImplMethod 助函数 `reads`）
+            let closure = crate::mir::compute_hotfix_reachable_closure(modules, self.info, pid);
+            if !closure.errors.is_empty() {
+                return Err(closure.errors.join("; "));
+            }
+            for rk in closure.required_states {
+                required_states.insert(rk);
+            }
+        }
+
         let fallback_role = if hotfix_only_pkg_id.is_some() {
             ColdSchemaRole::RequiredByHotfix
         } else {
@@ -1266,6 +1329,12 @@ impl<'a> LayoutBuilder<'a> {
             Ty::Array(e, n) => Ty::Array(Box::new(self.canonicalize_ty(e)), *n),
             Ty::Slice(e) => Ty::Slice(Box::new(self.canonicalize_ty(e))),
             Ty::RingBuf(e, n) => Ty::RingBuf(Box::new(self.canonicalize_ty(e)), *n),
+            Ty::HotList(e) => Ty::HotList(Box::new(self.canonicalize_ty(e))),
+            Ty::HotMap(k, v) => Ty::HotMap(
+                Box::new(self.canonicalize_ty(k)),
+                Box::new(self.canonicalize_ty(v)),
+            ),
+            Ty::HotSet(e) => Ty::HotSet(Box::new(self.canonicalize_ty(e))),
             other => other.clone(),
         }
     }
@@ -1294,6 +1363,13 @@ impl<'a> LayoutBuilder<'a> {
             Ty::Slice(e) => format!("Sl<{}>", self.ty_cache_key(e)),
             Ty::StateView(k) => format!("SV:{k}"),
             Ty::Iter(p) => format!("Iter:{}", p.canon_key()),
+            Ty::HotStrBuf => "HotStrBuf".to_string(),
+            Ty::HotList(e) => format!("HotList<{}>", self.ty_cache_key(e)),
+            Ty::HotMap(k, v) => {
+                format!("HotMap<{},{}>", self.ty_cache_key(k), self.ty_cache_key(v))
+            }
+            Ty::HotSet(e) => format!("HotSet<{}>", self.ty_cache_key(e)),
+            Ty::HotJson => "HotJson".to_string(),
             Ty::TypeParam { name, .. } => format!("TP:{name}"),
             Ty::AssocProj { param, assoc, .. } => format!("AP:{param}::{assoc}"),
         }

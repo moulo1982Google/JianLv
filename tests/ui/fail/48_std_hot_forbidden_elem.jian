@@ -1,0 +1,6 @@
+hotfix module;
+import std::hot::{List};
+
+effect BadEff {
+    fn bad(x: List<I64>) -> Unit;
+}

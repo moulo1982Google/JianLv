@@ -89,6 +89,9 @@ fn is_builtin_generic_head(name: &str) -> bool {
             | "RingBuf"
             | "StateView"
             | "Iterator"
+            | "List"
+            | "Map"
+            | "Set"
     )
 }
 

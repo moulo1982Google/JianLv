@@ -262,7 +262,7 @@ E_ENSURES_MOVED_PARAM.msg = postcondition `ensures` references parameter '{name}
 
 # .jbc Bytecode Verifier diagnostics
 E_JBC_BAD_MAGIC.msg = invalid `.jbc` magic header (expected `JBC\0`)
-E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1 / 0.2 / 0.3)
+E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1 / 0.2 / 0.3 / 0.4)
 E_JBC_TRUNCATED.msg = truncated `.jbc` container, malformed section boundary, or trailing garbage: {detail}
 E_JBC_BAD_CHECKSUM.msg = `.jbc` payload SHA-256 checksum mismatch (bytecode corrupted or tampered)
 E_JBC_LIMIT_EXCEEDED.msg = `.jbc` exceeds security resource quota: {detail}
@@ -381,3 +381,23 @@ ui.fmt_check_failed = found {count} unformatted file(s); run `jian fmt` to forma
 ui.fmt_no_files = no .jian files found at '{path}'
 ui.fmt_read_failed = failed to read '{path}'
 ui.fmt_write_failed = failed to write '{path}': {err}
+
+# Step 4: std::hot isolated containers, hotfix pack verification, dual-slot hotfix & hot heap quota
+E_STD_HOT_REQUIRES_HOTFIX.msg = importing or using `std::hot` container `{path}` is only allowed inside `hotfix module;`
+E_STD_HOT_FORBIDDEN_ELEM.msg = type '{ty}' cannot be stored inside or combined with `{container}`
+E_STD_HOT_UNHASHABLE_KEY.msg = key/element type '{ty}' in {container} is not hashable or equatable
+E_STD_HOT_FORBIDDEN_IN_PURE.msg = pure or compile-time context '{context}' cannot use `std::hot` managed containers
+E_JBC_HOT_HANDLE_FORBIDDEN.msg = `.jbc` bytecode illegally holds or operates on `std::hot` managed handle: {detail}
+E_HOTFIX_INVALID_PACK.msg = invalid or corrupted `.jhf` hotfix package: {detail}
+E_HOTFIX_SIGNATURE_INVALID.msg = hotfix Ed25519 signature verification failed or unsigned package rejected: {detail}
+E_HOTFIX_VERSION_DOWNGRADE.msg = rejected hotfix version replay or downgrade: found rev {found} <= highest seen rev {highest}
+E_HOTFIX_SHADOWS_COLD_FN.msg = hotfix exported function '{name}' illegally shadows a cold baseline function
+E_HOTFIX_ABI_INCOMPATIBLE.msg = hotfix package is ABI-incompatible with baseline application: {detail}
+E_HOTFIX_DRAIN_PENDING.msg = hotfix commit rejected by safepoint drain gate: {detail}
+E_VM_HOT_HEAP_OOM.msg = hotfix isolated managed heap quota exhausted: {detail}
+ui.hotfix_keygen_ok = generated Ed25519 keypair: private key {key_path}, public key {pub_path}
+ui.hotfix_build_ok = built hotfix package rev={rev}: {out}
+ui.hotfix_verify_ok = ok: verified hotfix package {path} (rev={rev})
+ui.hotfix_err_missing_rev = building a hotfix package requires --rev <N> with N > 0
+ui.hotfix_err_invalid_keyfile = invalid key or public key file '{path}': {detail}
+ui.hotfix_err_pubkey_override = standalone executable has an embedded trusted public key; --hotfix-pubkey override is forbidden

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/48_std_hot_forbidden_elem.jian:5:12: 错误 [E_STD_HOT_FORBIDDEN_ELEM]: 禁止在 `effect BadEff` 中持有或嵌套冷态/视图/借用类型 'List<I64>'

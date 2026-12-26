@@ -24,8 +24,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::Module;
 use jian_vm::abi::{IntWidth, OPT_SLICE_NONE, REGION_COLD, REGION_STACK};
 use jian_vm::jbc::{
-    code_to_int_width, dec_br, dec_call, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, JbcModule,
-    Opcode, RegTy,
+    code_to_int_width, dec_br, dec_call, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, HotJsonOp,
+    HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, JbcModule, Opcode, RegTy,
 };
 use jian_vm::layout::LayoutKind;
 use std::collections::{BTreeSet, HashMap};
@@ -116,6 +116,7 @@ struct RtSigRefs {
     restore_handler_mark: SigRef,
     append_trap_frame: SigRef,
     derive_or_str_op: SigRef,
+    hot_heap_op: SigRef,
 }
 
 impl RtSigRefs {
@@ -213,6 +214,10 @@ impl RtSigRefs {
             &[ptr_ty, types::I32, types::I32, ptr_ty, ptr_ty, types::I32],
             Some(types::I32),
         ));
+        let hot_heap_op = fb.import_signature(mk(
+            &[ptr_ty, types::I32, types::I32, ptr_ty, ptr_ty, types::I32],
+            Some(types::I32),
+        ));
 
         Self {
             sync_entry,
@@ -231,6 +236,7 @@ impl RtSigRefs {
             restore_handler_mark,
             append_trap_frame,
             derive_or_str_op,
+            hot_heap_op,
         }
     }
 }
@@ -756,6 +762,20 @@ fn analyze_entry_block_constants(
     (const_i64, const_u64)
 }
 
+/// 判定函数是否持有或操作 `std::hot` 热堆句柄（驱动 Shadow Hot Frame Stack 与写/刷回屏障）。
+fn func_uses_hot_handles(m: &JbcModule, func: &jian_vm::jbc::JbcFunc) -> bool {
+    func.reg_types.iter().any(|rt| matches!(rt, RegTy::HotHandle(_)))
+        || func.frame_slots.iter().any(|s| {
+            m.layouts
+                .get(s.layout_id as usize)
+                .is_some_and(|l| l.contains_hot_handle())
+        })
+        || (func.has_sret
+            && m.layouts
+                .get(func.sret_layout_id as usize)
+                .is_some_and(|l| l.contains_hot_handle()))
+}
+
 /// 严格纯内联叶函数判定（白名单制，闭环 Critical-03）：
 /// 仅当函数为同步函数、栈帧 `<= 64B` 且函数体全部指令均为 100% 纯内联降级（零 `rt_table` 调用、零 `Call`、
 /// 零 `EffectCall`/`Handler`/`Await*`）时返回 `true`，彻底保证整个执行期无 `with_vm_and_bridge` 重建 `&mut VmCore`。
@@ -764,7 +784,7 @@ fn fn_is_strictly_pure_leaf(
     func: &jian_vm::jbc::JbcFunc,
     is_coro_mode: bool,
 ) -> bool {
-    if is_coro_mode || func.frame_mem_bytes as usize > 64 {
+    if is_coro_mode || func.frame_mem_bytes as usize > 64 || func_uses_hot_handles(m, func) {
         return false;
     }
     for &ins in &func.code {
@@ -1201,6 +1221,8 @@ struct LowerEnv<'a, 'b> {
     nonneg_i64: Vec<bool>,
     valid_region: Vec<bool>,
     coro_reg_base: Option<Value>,
+    hot_reg_base_var: Variable,
+    hot_handle_regs: Vec<usize>,
     frame_base_val: Value,
     v_since: Variable,
     reg_vars: Vec<Variable>,
@@ -1246,6 +1268,33 @@ impl LowerEnv<'_, '_> {
         self.fb
             .ins()
             .load(self.ptr_ty, self.mem_trusted, rt_ptr, field_off as i32)
+    }
+
+    /// 在可能分配或触发 `HotHeap` GC 的调用前，将活跃 `HotHandle` 寄存器变量刷回 `VmCore.reg_stack` 镜像窗。
+    fn emit_flush_hot_handles(&mut self) {
+        if self.hot_handle_regs.is_empty() {
+            return;
+        }
+        let reg_base_ptr = if self.is_coro {
+            self.coro_reg_base.unwrap()
+        } else {
+            self.fb.use_var(self.hot_reg_base_var)
+        };
+        let reg_ptr = self.fb.ins().load(
+            self.ptr_ty,
+            self.mem_trusted,
+            self.ctx_ptr,
+            offset_of!(JitVmCtx, reg_ptr) as i32,
+        );
+        let byte_base = self.fb.ins().ishl_imm_u(reg_base_ptr, 3);
+        let frame_regs_ptr = self.fb.ins().iadd(reg_ptr, byte_base);
+        for i in 0..self.hot_handle_regs.len() {
+            let r = self.hot_handle_regs[i];
+            let v = self.fb.use_var(self.reg_vars[r]);
+            self.fb
+                .ins()
+                .store(self.mem_trusted, v, frame_regs_ptr, (r * 8) as i32);
+        }
     }
 
     /// 随指令步进精确维护流敏感常量状态（每条指令降级后调用，闭环 Critical-01）。
@@ -1985,7 +2034,12 @@ impl LowerEnv<'_, '_> {
             }
             LayoutKind::Int(IntWidth::I64 | IntWidth::U64)
             | LayoutKind::Fixed { .. }
-            | LayoutKind::Bps => {
+            | LayoutKind::Bps
+            | LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
                 let addr = self.emit_checked_read_addr(raw_ptr, extra_off, 8, pc);
                 let v = self.fb.ins().load(types::I64, self.mem_le, addr, 0);
                 self.fb.def_var(self.reg_vars[dst as usize], v);
@@ -2051,7 +2105,12 @@ impl LowerEnv<'_, '_> {
             }
             LayoutKind::Int(IntWidth::I64 | IntWidth::U64)
             | LayoutKind::Fixed { .. }
-            | LayoutKind::Bps => {
+            | LayoutKind::Bps
+            | LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
                 let (addr, _) = self.emit_checked_write_addr(raw_ptr, extra_off, 8, pc);
                 let v = self.fb.use_var(self.reg_vars[val_r as usize]);
                 self.fb.ins().store(self.mem_le, v, addr, 0);
@@ -2774,6 +2833,33 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         }
     }
 
+    let uses_hot_handles = func_uses_hot_handles(m, func);
+    let uses_hot_op = code.iter().any(|&ins| {
+        matches!(
+            Opcode::from_u8((ins >> 56) as u8),
+            Some(
+                Opcode::HotNew
+                    | Opcode::HotClone
+                    | Opcode::HotCloneAgg
+                    | Opcode::HotLen
+                    | Opcode::HotClear
+                    | Opcode::HotStrBufOp
+                    | Opcode::HotListOp
+                    | Opcode::HotMapOp
+                    | Opcode::HotSetOp
+                    | Opcode::HotJsonOp
+                    | Opcode::HotEq
+                    | Opcode::HotGcSafepoint
+            )
+        )
+    });
+    let hot_handle_regs: Vec<usize> = func
+        .reg_types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, rt)| matches!(rt, RegTy::HotHandle(_)).then_some(i))
+        .collect();
+
     if max_call_args > MAX_JIT_CALL_ARGS {
         return Err(JitCompileError::Ineligible(format!(
             "F{fn_id}: max_call_args {max_call_args} > {MAX_JIT_CALL_ARGS}"
@@ -2795,10 +2881,15 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
     let scratch_4_slot =
         fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 3));
-    let scratch_args_slot = if max_call_args > 0 {
+    let effective_scratch_slots = if max_call_args > 0 || uses_hot_handles || uses_hot_op {
+        max_call_args.max(6)
+    } else {
+        0
+    };
+    let scratch_args_slot = if effective_scratch_slots > 0 {
         Some(fb.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            (max_call_args * 8) as u32,
+            (effective_scratch_slots * 8) as u32,
             3,
         )))
     } else {
@@ -2839,12 +2930,18 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
     };
 
     // 同步帧：检查 call_depth < max_call_depth，分配并清零 frame_mem_bytes，按需 save_handler_mark
+    // 先置 saved_reg_top_var = u64::MAX 哨兵（必须在任何可能跳转 leaf_trap_blk 的 zero_stack_range/save_handler_mark 之前）
     let saved_stack_top_var = fb.declare_var(ptr_ty);
     let saved_handler_mark_var = fb.declare_var(types::I64);
+    let saved_reg_top_var = fb.declare_var(types::I64);
+    let hot_reg_base_var = fb.declare_var(ptr_ty);
     let zero_ptr = fb.ins().iconst(ptr_ty, 0);
     let zero64 = fb.ins().iconst(types::I64, 0);
+    let sentinel_u64 = fb.ins().iconst(types::I64, u64::MAX as i64);
     fb.def_var(saved_stack_top_var, zero_ptr);
     fb.def_var(saved_handler_mark_var, zero64);
+    fb.def_var(saved_reg_top_var, sentinel_u64);
+    fb.def_var(hot_reg_base_var, zero_ptr);
 
     let early_depth_trap_blk = fb.create_block();
     fb.set_cold_block(early_depth_trap_blk);
@@ -3087,6 +3184,78 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         }
     }
 
+    // 同步含热句柄函数：在序言通过 0xFFFF_0001 预留 Shadow Hot Frame 并刷新初始热句柄入参
+    if !is_coro_mode && uses_hot_handles {
+        let p_args_addr = fb.ins().stack_addr(ptr_ty, scratch_args_slot.unwrap(), 0);
+        let fn_id_64 = fb.ins().iconst(types::I64, fn_id as i64);
+        let num_regs_64 = fb.ins().iconst(types::I64, num_regs as i64);
+        let fbase_64 = if ptr_ty == types::I64 {
+            frame_base_val
+        } else {
+            fb.ins().uextend(types::I64, frame_base_val)
+        };
+        fb.ins().store(mem_trusted, fn_id_64, p_args_addr, 0);
+        fb.ins().store(mem_trusted, num_regs_64, p_args_addr, 8);
+        fb.ins().store(mem_trusted, fbase_64, p_args_addr, 16);
+        fb.ins().store(mem_trusted, zero64, p_args_addr, 24);
+        fb.ins().store(mem_trusted, zero64, p_args_addr, 32);
+        fb.ins().store(mem_trusted, zero64, p_args_addr, 40);
+
+        let p_out_addr = fb.ins().stack_addr(ptr_ty, scratch_out_slot, 0);
+        let rt_ptr_p = fb.ins().load(
+            ptr_ty,
+            mem_trusted,
+            ctx_ptr,
+            offset_of!(JitVmCtx, rt_table) as i32,
+        );
+        let hfn = fb.ins().load(
+            ptr_ty,
+            mem_trusted,
+            rt_ptr_p,
+            offset_of!(JitRtTable, hot_heap_op) as i32,
+        );
+        let push_op = fb.ins().iconst(types::I32, 0xFFFF_0001u32 as i64);
+        let z32 = fb.ins().iconst(types::I32, 0);
+        let call = fb.ins().call_indirect(
+            sigs.hot_heap_op,
+            hfn,
+            &[ctx_ptr, push_op, z32, p_args_addr, p_out_addr, z32],
+        );
+        let hcode = fb.inst_results(call)[0];
+        let herr = fb.ins().icmp_imm_u(IntCC::NotEqual, hcode, EXEC_OK as i64);
+        let h_ok_blk = fb.create_block();
+        fb.ins()
+            .brif(herr, leaf_trap_blk, &[hcode.into(), z32.into()], h_ok_blk, &[]);
+        fb.switch_to_block(h_ok_blk);
+
+        let reg_base_64 = fb.ins().load(types::I64, mem_trusted, p_out_addr, 0);
+        fb.def_var(saved_reg_top_var, reg_base_64);
+        let reg_base_ptr = if ptr_ty == types::I64 {
+            reg_base_64
+        } else {
+            fb.ins().ireduce(ptr_ty, reg_base_64)
+        };
+        fb.def_var(hot_reg_base_var, reg_base_ptr);
+
+        if !hot_handle_regs.is_empty() {
+            let reg_ptr = fb.ins().load(
+                ptr_ty,
+                mem_trusted,
+                ctx_ptr,
+                offset_of!(JitVmCtx, reg_ptr) as i32,
+            );
+            let byte_base = fb.ins().ishl_imm_u(reg_base_ptr, 3);
+            let frame_regs_ptr = fb.ins().iadd(reg_ptr, byte_base);
+            for &r in &hot_handle_regs {
+                if r < pslots {
+                    let pv = fb.use_var(reg_vars[r]);
+                    fb.ins()
+                        .store(mem_trusted, pv, frame_regs_ptr, (r * 8) as i32);
+                }
+            }
+        }
+    }
+
     let v_since = fb.declare_var(types::I64);
     if is_coro_mode {
         let init_since = fb.ins().load(
@@ -3173,6 +3342,47 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
     fb.switch_to_block(ret_epilogue_blk);
     let ret_code = fb.block_params(ret_epilogue_blk)[0];
     if !is_coro_mode {
+        if uses_hot_handles {
+            let cur_saved_rt = fb.use_var(saved_reg_top_var);
+            let sentinel = fb.ins().iconst(types::I64, u64::MAX as i64);
+            let has_hot_frame = fb.ins().icmp(IntCC::NotEqual, cur_saved_rt, sentinel);
+            let pop_blk = fb.create_block();
+            let skip_pop_blk = fb.create_block();
+            fb.ins().brif(has_hot_frame, pop_blk, &[], skip_pop_blk, &[]);
+            fb.seal_block(pop_blk);
+
+            fb.switch_to_block(pop_blk);
+            let pop_args_addr = fb.ins().stack_addr(ptr_ty, scratch_args_slot.unwrap(), 0);
+            fb.ins().store(mem_trusted, cur_saved_rt, pop_args_addr, 0);
+            fb.ins().store(mem_trusted, zero64, pop_args_addr, 8);
+            fb.ins().store(mem_trusted, zero64, pop_args_addr, 16);
+            fb.ins().store(mem_trusted, zero64, pop_args_addr, 24);
+            fb.ins().store(mem_trusted, zero64, pop_args_addr, 32);
+            fb.ins().store(mem_trusted, zero64, pop_args_addr, 40);
+            let pop_out_addr = fb.ins().stack_addr(ptr_ty, scratch_out_slot, 0);
+            let rt_ptr_h = fb.ins().load(
+                ptr_ty,
+                mem_trusted,
+                ctx_ptr,
+                offset_of!(JitVmCtx, rt_table) as i32,
+            );
+            let hfn = fb.ins().load(
+                ptr_ty,
+                mem_trusted,
+                rt_ptr_h,
+                offset_of!(JitRtTable, hot_heap_op) as i32,
+            );
+            let pop_op = fb.ins().iconst(types::I32, 0xFFFF_0002u32 as i64);
+            let z32_h = fb.ins().iconst(types::I32, 0);
+            fb.ins().call_indirect(
+                sigs.hot_heap_op,
+                hfn,
+                &[ctx_ptr, pop_op, z32_h, pop_args_addr, pop_out_addr, z32_h],
+            );
+            fb.ins().jump(skip_pop_blk, &[]);
+            fb.seal_block(skip_pop_blk);
+            fb.switch_to_block(skip_pop_blk);
+        }
         if uses_push_handler {
             let rt_ptr_r = fb.ins().load(
                 ptr_ty,
@@ -3319,6 +3529,8 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
         nonneg_i64,
         valid_region,
         coro_reg_base,
+        hot_reg_base_var,
+        hot_handle_regs,
         frame_base_val,
         v_since,
         reg_vars,
@@ -4674,6 +4886,487 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     }
                 }
 
+                // ---- 9B. `std::hot` 隔离托管堆指令（v0.4: 0xB0..=0xBB） ----
+                Opcode::HotNew
+                | Opcode::HotClone
+                | Opcode::HotCloneAgg
+                | Opcode::HotLen
+                | Opcode::HotClear
+                | Opcode::HotStrBufOp
+                | Opcode::HotListOp
+                | Opcode::HotMapOp
+                | Opcode::HotSetOp
+                | Opcode::HotJsonOp
+                | Opcode::HotEq
+                | Opcode::HotGcSafepoint => {
+                    env.add_since((pc - last_accounted_pc + 1) as i64);
+                    env.emit_charge_fuel_inline(pc);
+                    last_accounted_pc = pc + 1;
+                    env.emit_flush_hot_handles();
+
+                    let slot = env.scratch_args_slot.ok_or_else(|| {
+                        JitCompileError::Backend("missing scratch_args_slot for Hot* op".to_string())
+                    })?;
+                    let args_addr = env.fb.ins().stack_addr(env.ptr_ty, slot, 0);
+                    let z64 = env.fb.ins().iconst(types::I64, 0);
+                    let mut arg_vals = [z64; 6];
+                    let mut extra_u32 = 0u32;
+                    let mut writes_reg: Option<u16> = None;
+
+                    let aux_u8 = match op {
+                        Opcode::HotGcSafepoint => 0u8,
+                        Opcode::HotNew => {
+                            let (sub, dst, a, _) = dec_rrr(ins);
+                            let kind = HotNewKind::from_u8(sub).ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("bad HotNew sub={sub}"))
+                            })?;
+                            extra_u32 = func.reg_types[dst as usize].hot_layout().ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("HotNew dst not HotHandle at pc={pc}"))
+                            })?;
+                            // 仅按构造子种类判定是否消费源寄存器 `a`（`r0` 亦为合法入参寄存器）。
+                            let has_arg = matches!(
+                                kind,
+                                HotNewKind::StrBufWithCap
+                                    | HotNewKind::StrBufFromStr
+                                    | HotNewKind::ListWithCap
+                                    | HotNewKind::JsonBool
+                                    | HotNewKind::JsonInt
+                                    | HotNewKind::JsonStr
+                            );
+                            arg_vals[0] = if has_arg {
+                                env.fb.use_var(env.reg_vars[a as usize])
+                            } else {
+                                z64
+                            };
+                            writes_reg = Some(dst);
+                            sub
+                        }
+                        Opcode::HotClone => {
+                            let (aux, dst, src, _) = dec_rrr(ins);
+                            arg_vals[0] = env.fb.use_var(env.reg_vars[src as usize]);
+                            writes_reg = Some(dst);
+                            aux
+                        }
+                        Opcode::HotCloneAgg => {
+                            let (aux, dst_ptr, src_ptr, _) = dec_rrr(ins);
+                            extra_u32 = func.reg_types[dst_ptr as usize]
+                                .ptr_layout()
+                                .ok_or_else(|| {
+                                    JitCompileError::Ineligible(format!(
+                                        "HotCloneAgg dst not ptr at pc={pc}"
+                                    ))
+                                })?;
+                            arg_vals[0] = env.fb.use_var(env.reg_vars[dst_ptr as usize]);
+                            arg_vals[1] = env.fb.use_var(env.reg_vars[src_ptr as usize]);
+                            aux
+                        }
+                        Opcode::HotLen => {
+                            let (aux, dst, handle, _) = dec_rrr(ins);
+                            arg_vals[0] = env.fb.use_var(env.reg_vars[handle as usize]);
+                            writes_reg = Some(dst);
+                            aux
+                        }
+                        Opcode::HotClear => {
+                            let (aux, _, handle, _) = dec_rrr(ins);
+                            arg_vals[0] = env.fb.use_var(env.reg_vars[handle as usize]);
+                            aux
+                        }
+                        Opcode::HotStrBufOp => {
+                            let (sub, dst, handle, arg) = dec_rrr(ins);
+                            let sop = HotStrBufOp::from_u8(sub).ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("bad HotStrBufOp sub={sub}"))
+                            })?;
+                            arg_vals[0] = env.fb.use_var(env.reg_vars[handle as usize]);
+                            match sop {
+                                HotStrBufOp::PushStr | HotStrBufOp::PushByte => {
+                                    arg_vals[1] = env.fb.use_var(env.reg_vars[arg as usize]);
+                                }
+                                HotStrBufOp::AsStr => {
+                                    writes_reg = Some(dst);
+                                }
+                            }
+                            sub
+                        }
+                        Opcode::HotListOp => {
+                            let (sub, dst_or_val, handle, arg) = dec_rrr(ins);
+                            let lop = HotListOp::from_u8(sub).ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("bad HotListOp sub={sub}"))
+                            })?;
+                            let hlid = func.reg_types[handle as usize]
+                                .hot_layout()
+                                .ok_or_else(|| {
+                                    JitCompileError::Ineligible(format!(
+                                        "HotListOp handle not HotHandle at pc={pc}"
+                                    ))
+                                })?;
+                            let elem_lid = match m.layouts.get(hlid as usize).map(|l| &l.kind) {
+                                Some(&LayoutKind::HotList { elem_layout }) => elem_layout,
+                                _ => {
+                                    return Err(JitCompileError::Ineligible(format!(
+                                        "HotListOp bad layout at pc={pc}"
+                                    )))
+                                }
+                            };
+                            let elem_is_i128 = matches!(
+                                m.layouts.get(elem_lid as usize).map(|l| &l.kind),
+                                Some(LayoutKind::Int(IntWidth::I128))
+                            );
+                            let elem_is_unit = matches!(
+                                m.layouts.get(elem_lid as usize).map(|l| &l.kind),
+                                Some(LayoutKind::Unit)
+                            );
+                            let h = env.fb.use_var(env.reg_vars[handle as usize]);
+                            match lop {
+                                HotListOp::Push => {
+                                    extra_u32 = hlid;
+                                    arg_vals[0] = h;
+                                    arg_vals[1] = if elem_is_unit {
+                                        z64
+                                    } else {
+                                        env.fb.use_var(env.reg_vars[arg as usize])
+                                    };
+                                    arg_vals[2] = if elem_is_i128 {
+                                        env.fb.use_var(env.reg_vars[(arg + 1) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                }
+                                HotListOp::Pop => {
+                                    extra_u32 = func.reg_types[dst_or_val as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotListOp::Pop dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = env.fb.use_var(env.reg_vars[dst_or_val as usize]);
+                                    arg_vals[1] = h;
+                                }
+                                HotListOp::Get => {
+                                    extra_u32 = func.reg_types[dst_or_val as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotListOp::Get dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = env.fb.use_var(env.reg_vars[dst_or_val as usize]);
+                                    arg_vals[1] = h;
+                                    arg_vals[2] = env.fb.use_var(env.reg_vars[arg as usize]);
+                                }
+                                HotListOp::Set => {
+                                    extra_u32 = hlid;
+                                    arg_vals[0] = h;
+                                    arg_vals[1] = env.fb.use_var(env.reg_vars[arg as usize]);
+                                    arg_vals[2] = if elem_is_unit {
+                                        z64
+                                    } else {
+                                        env.fb.use_var(env.reg_vars[(arg + 1) as usize])
+                                    };
+                                    arg_vals[3] = if elem_is_i128 {
+                                        env.fb.use_var(env.reg_vars[(arg + 2) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    writes_reg = Some(dst_or_val);
+                                }
+                            }
+                            sub
+                        }
+                        Opcode::HotMapOp => {
+                            let (sub, dst, handle, arg) = dec_rrr(ins);
+                            let mop = HotMapOp::from_u8(sub).ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("bad HotMapOp sub={sub}"))
+                            })?;
+                            let hlid = func.reg_types[handle as usize]
+                                .hot_layout()
+                                .ok_or_else(|| {
+                                    JitCompileError::Ineligible(format!(
+                                        "HotMapOp handle not HotHandle at pc={pc}"
+                                    ))
+                                })?;
+                            let (key_lid, val_lid) = match m.layouts.get(hlid as usize).map(|l| &l.kind) {
+                                Some(&LayoutKind::HotMap { key_layout, val_layout }) => {
+                                    (key_layout, val_layout)
+                                }
+                                _ => {
+                                    return Err(JitCompileError::Ineligible(format!(
+                                        "HotMapOp bad layout at pc={pc}"
+                                    )))
+                                }
+                            };
+                            let (k_slots, k_i128) = match m.layouts.get(key_lid as usize).map(|l| &l.kind) {
+                                Some(LayoutKind::Unit) => (0u16, false),
+                                Some(LayoutKind::Int(IntWidth::I128)) => (2u16, true),
+                                Some(_) => (1u16, false),
+                                None => {
+                                    return Err(JitCompileError::Ineligible(format!(
+                                        "HotMapOp bad key layout at pc={pc}"
+                                    )))
+                                }
+                            };
+                            let (v_slots, v_i128) = match m.layouts.get(val_lid as usize).map(|l| &l.kind) {
+                                Some(LayoutKind::Unit) => (0u16, false),
+                                Some(LayoutKind::Int(IntWidth::I128)) => (2u16, true),
+                                Some(_) => (1u16, false),
+                                None => {
+                                    return Err(JitCompileError::Ineligible(format!(
+                                        "HotMapOp bad val layout at pc={pc}"
+                                    )))
+                                }
+                            };
+                            let h = env.fb.use_var(env.reg_vars[handle as usize]);
+                            match mop {
+                                HotMapOp::Insert => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotMapOp::Insert dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = env.fb.use_var(env.reg_vars[dst as usize]);
+                                    arg_vals[1] = h;
+                                    arg_vals[2] = if k_slots > 0 {
+                                        env.fb.use_var(env.reg_vars[arg as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    arg_vals[3] = if k_i128 {
+                                        env.fb.use_var(env.reg_vars[(arg + 1) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    let v_base = arg + k_slots;
+                                    arg_vals[4] = if v_slots > 0 {
+                                        env.fb.use_var(env.reg_vars[v_base as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    arg_vals[5] = if v_i128 {
+                                        env.fb.use_var(env.reg_vars[(v_base + 1) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                }
+                                HotMapOp::Get | HotMapOp::Remove => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotMapOp::Get/Remove dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = env.fb.use_var(env.reg_vars[dst as usize]);
+                                    arg_vals[1] = h;
+                                    arg_vals[2] = if k_slots > 0 {
+                                        env.fb.use_var(env.reg_vars[arg as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    arg_vals[3] = if k_i128 {
+                                        env.fb.use_var(env.reg_vars[(arg + 1) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                }
+                                HotMapOp::ContainsKey => {
+                                    extra_u32 = hlid;
+                                    arg_vals[0] = h;
+                                    arg_vals[1] = if k_slots > 0 {
+                                        env.fb.use_var(env.reg_vars[arg as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    arg_vals[2] = if k_i128 {
+                                        env.fb.use_var(env.reg_vars[(arg + 1) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    writes_reg = Some(dst);
+                                }
+                                HotMapOp::Keys => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .hot_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotMapOp::Keys dst not HotHandle at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = h;
+                                    writes_reg = Some(dst);
+                                }
+                            }
+                            sub
+                        }
+                        Opcode::HotSetOp => {
+                            let (sub, dst, handle, arg) = dec_rrr(ins);
+                            let sop = HotSetOp::from_u8(sub).ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("bad HotSetOp sub={sub}"))
+                            })?;
+                            let hlid = func.reg_types[handle as usize]
+                                .hot_layout()
+                                .ok_or_else(|| {
+                                    JitCompileError::Ineligible(format!(
+                                        "HotSetOp handle not HotHandle at pc={pc}"
+                                    ))
+                                })?;
+                            let elem_lid = match m.layouts.get(hlid as usize).map(|l| &l.kind) {
+                                Some(&LayoutKind::HotSet { elem_layout }) => elem_layout,
+                                _ => {
+                                    return Err(JitCompileError::Ineligible(format!(
+                                        "HotSetOp bad layout at pc={pc}"
+                                    )))
+                                }
+                            };
+                            let (e_slots, e_i128) = match m.layouts.get(elem_lid as usize).map(|l| &l.kind) {
+                                Some(LayoutKind::Unit) => (0u16, false),
+                                Some(LayoutKind::Int(IntWidth::I128)) => (2u16, true),
+                                Some(_) => (1u16, false),
+                                None => {
+                                    return Err(JitCompileError::Ineligible(format!(
+                                        "HotSetOp bad elem layout at pc={pc}"
+                                    )))
+                                }
+                            };
+                            let h = env.fb.use_var(env.reg_vars[handle as usize]);
+                            match sop {
+                                HotSetOp::Insert | HotSetOp::Contains | HotSetOp::Remove => {
+                                    extra_u32 = hlid;
+                                    arg_vals[0] = h;
+                                    arg_vals[1] = if e_slots > 0 {
+                                        env.fb.use_var(env.reg_vars[arg as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    arg_vals[2] = if e_i128 {
+                                        env.fb.use_var(env.reg_vars[(arg + 1) as usize])
+                                    } else {
+                                        z64
+                                    };
+                                    writes_reg = Some(dst);
+                                }
+                                HotSetOp::ToList => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .hot_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotSetOp::ToList dst not HotHandle at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = h;
+                                    writes_reg = Some(dst);
+                                }
+                            }
+                            sub
+                        }
+                        Opcode::HotJsonOp => {
+                            let (sub, dst, handle_or_str, arg) = dec_rrr(ins);
+                            let jop = HotJsonOp::from_u8(sub).ok_or_else(|| {
+                                JitCompileError::Ineligible(format!("bad HotJsonOp sub={sub}"))
+                            })?;
+                            let v0 = env.fb.use_var(env.reg_vars[handle_or_str as usize]);
+                            match jop {
+                                HotJsonOp::Parse | HotJsonOp::DecimalStr => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotJsonOp::Parse dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = v0;
+                                    arg_vals[1] = env.fb.use_var(env.reg_vars[dst as usize]);
+                                }
+                                HotJsonOp::Stringify | HotJsonOp::IsNull => {
+                                    arg_vals[0] = v0;
+                                    writes_reg = Some(dst);
+                                }
+                                HotJsonOp::AsBool
+                                | HotJsonOp::AsI64
+                                | HotJsonOp::AsDecimalStr
+                                | HotJsonOp::AsStr => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotJsonOp::As* dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = env.fb.use_var(env.reg_vars[dst as usize]);
+                                    arg_vals[1] = v0;
+                                }
+                                HotJsonOp::GetIndex | HotJsonOp::GetField => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .ptr_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotJsonOp::Get* dst not ptr at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = env.fb.use_var(env.reg_vars[dst as usize]);
+                                    arg_vals[1] = v0;
+                                    arg_vals[2] = env.fb.use_var(env.reg_vars[arg as usize]);
+                                }
+                                HotJsonOp::Push | HotJsonOp::RemoveField => {
+                                    arg_vals[0] = v0;
+                                    arg_vals[1] = env.fb.use_var(env.reg_vars[arg as usize]);
+                                    writes_reg = Some(dst);
+                                }
+                                HotJsonOp::SetField => {
+                                    arg_vals[0] = v0;
+                                    arg_vals[1] = env.fb.use_var(env.reg_vars[arg as usize]);
+                                    arg_vals[2] = env.fb.use_var(env.reg_vars[(arg + 1) as usize]);
+                                    writes_reg = Some(dst);
+                                }
+                                HotJsonOp::Keys => {
+                                    extra_u32 = func.reg_types[dst as usize]
+                                        .hot_layout()
+                                        .ok_or_else(|| {
+                                            JitCompileError::Ineligible(format!(
+                                                "HotJsonOp::Keys dst not HotHandle at pc={pc}"
+                                            ))
+                                        })?;
+                                    arg_vals[0] = v0;
+                                    writes_reg = Some(dst);
+                                }
+                            }
+                            sub
+                        }
+                        Opcode::HotEq => {
+                            let (aux, dst, a, b) = dec_rrr(ins);
+                            arg_vals[0] = env.fb.use_var(env.reg_vars[a as usize]);
+                            arg_vals[1] = env.fb.use_var(env.reg_vars[b as usize]);
+                            writes_reg = Some(dst);
+                            aux
+                        }
+                        _ => 0u8,
+                    };
+
+                    for (idx, av) in arg_vals.iter().enumerate() {
+                        env.fb
+                            .ins()
+                            .store(env.mem_trusted, *av, args_addr, (idx * 8) as i32);
+                    }
+                    let out_addr = env.fb.ins().stack_addr(env.ptr_ty, env.scratch_out_slot, 0);
+                    let fn_ptr = env.load_rt_fn(offset_of!(JitRtTable, hot_heap_op));
+                    let op_aux = (((op as u32) << 8) | (aux_u8 as u32)) as i64;
+                    let op_aux_v = env.fb.ins().iconst(types::I32, op_aux);
+                    let extra_v = env.fb.ins().iconst(types::I32, extra_u32 as i64);
+                    let pc_v = env.fb.ins().iconst(types::I32, pc as i64);
+                    let call = env.fb.ins().call_indirect(
+                        env.sigs.hot_heap_op,
+                        fn_ptr,
+                        &[env.ctx_ptr, op_aux_v, extra_v, args_addr, out_addr, pc_v],
+                    );
+                    let code_r = env.fb.inst_results(call)[0];
+                    env.emit_check_leaf_rt_code(code_r, pc);
+                    if let Some(d) = writes_reg {
+                        let out_v = env.fb.ins().load(types::I64, env.mem_trusted, out_addr, 0);
+                        env.fb.def_var(env.reg_vars[d as usize], out_v);
+                    }
+                }
+
                 // ---- 10. 调用、效应、处理器、返回、陷阱与无栈协程（11） ----
                 Opcode::Call => {
                     let (dst, arg_base, callee_id) = dec_call(ins);
@@ -4681,10 +5374,12 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     env.add_since((pc - last_accounted_pc + 1) as i64);
                     env.emit_charge_fuel_inline(pc);
                     last_accounted_pc = pc + 1;
+                    env.emit_flush_hot_handles();
                     env.emit_call(dst, arg_base, callee_id, pc)?;
                 }
                 Opcode::EffectCall => {
                     let (dst, arg_base, site_id) = dec_call(ins);
+                    env.emit_flush_hot_handles();
                     env.emit_effect_call(dst, arg_base, site_id, pc)?;
                 }
                 Opcode::PushHandler => {

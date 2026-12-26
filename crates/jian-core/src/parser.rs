@@ -1413,6 +1413,7 @@ impl<'a> Parser<'a> {
                     self.expect(&TokenKind::Gt, "`>` after `Bps` range")?;
                     return Ok(TypeRef::Named {
                         name,
+                        type_args: Vec::new(),
                         range: Some(Box::new((min, max))),
                         span,
                     });
@@ -1428,26 +1429,68 @@ impl<'a> Parser<'a> {
             end_col = ssp.end_col;
             segments.push(seg);
         }
-        let range = if self.eat(&TokenKind::Lt) {
-            let min = self.parse_scalar_bound()?;
-            self.expect(&TokenKind::DotDotEq, "`..=` in refinement range")?;
-            let max = self.parse_scalar_bound()?;
-            let gsp = self.expect(&TokenKind::Gt, "`>` after refinement range")?;
-            end_col = gsp.end_col;
-            Some(Box::new((min, max)))
-        } else {
-            None
-        };
+        let mut type_args = Vec::new();
+        let mut range = None;
+        if self.eat(&TokenKind::Lt) {
+            let starts_with_num_or_minus = matches!(
+                self.peek().kind,
+                TokenKind::IntLit { .. } | TokenKind::DecLit { .. } | TokenKind::Minus
+            );
+            let is_refinement = if starts_with_num_or_minus {
+                true
+            } else {
+                let saved_pos = self.pos;
+                let saved_err = self.errors.len();
+                let saved_id = self.next_id;
+                let probe =
+                    self.parse_scalar_bound().is_ok() && self.check(&TokenKind::DotDotEq);
+                self.pos = saved_pos;
+                self.errors.truncate(saved_err);
+                self.next_id = saved_id;
+                probe
+            };
+            if is_refinement {
+                let min = self.parse_scalar_bound()?;
+                self.expect(&TokenKind::DotDotEq, "`..=` in refinement range")?;
+                let max = self.parse_scalar_bound()?;
+                let gsp = self.expect(&TokenKind::Gt, "`>` after refinement range")?;
+                end_col = gsp.end_col;
+                range = Some(Box::new((min, max)));
+            } else {
+                while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
+                    type_args.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let gsp = self.expect(&TokenKind::Gt, "`>` after type arguments")?;
+                if type_args.is_empty() {
+                    self.errors.push(
+                        Diagnostic::error_key(
+                            "E_PARSE_EXPECTED",
+                            "E_PARSE_EXPECTED.msg",
+                            &self.file,
+                            gsp,
+                        )
+                        .with_arg("expected", "at least one type argument in `<...>`"),
+                    );
+                    return Err(());
+                }
+                end_col = gsp.end_col;
+            }
+        }
         let full_span = Span::new(span.line, span.col, end_col);
         if segments.len() == 1 {
             Ok(TypeRef::Named {
                 name: segments.into_iter().next().unwrap(),
+                type_args,
                 range,
                 span: full_span,
             })
         } else {
             Ok(TypeRef::Qualified {
                 segments,
+                type_args,
                 range,
                 span: full_span,
             })
@@ -2672,20 +2715,27 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => {
                 let span = self.advance().span;
                 // 1. `<PathArgs>::` 受限前瞻（严格要求 `>` 后紧跟 `::`，绝不劫持 `outer(a < b, c > (d + 1))`）
-                let type_args = self.try_parse_path_type_args().unwrap_or_default();
+                let mut type_args = self.try_parse_path_type_args().unwrap_or_default();
+                let mut type_args_seg_idx: Option<usize> =
+                    if type_args.is_empty() { None } else { Some(0) };
                 if self.eat(&TokenKind::ColonColon) {
-                    // 1a. 单段 Turbofish 显式泛型调用 `foo::<T>(args)`
+                    // 1a. 单段 Turbofish：`foo::<T>(args)` 或 `List::<T>::new(...)`
                     if type_args.is_empty() && self.check(&TokenKind::Lt) {
                         let turbo_tys = self.parse_turbofish_type_args()?;
-                        let args = self.parse_call_args()?;
-                        return Ok(self.mk_expr(
-                            ExprKind::FnCall {
-                                callee: name,
-                                type_args: turbo_tys,
-                                args,
-                            },
-                            span,
-                        ));
+                        if self.eat(&TokenKind::ColonColon) {
+                            type_args = turbo_tys.into_iter().map(PathArg::Type).collect();
+                            type_args_seg_idx = Some(0);
+                        } else {
+                            let args = self.parse_call_args()?;
+                            return Ok(self.mk_expr(
+                                ExprKind::FnCall {
+                                    callee: name,
+                                    type_args: turbo_tys,
+                                    args,
+                                },
+                                span,
+                            ));
+                        }
                     }
                     let mut path = vec![name];
                     let (member, msp) = self.expect_ident("associated item or variant name")?;
@@ -2693,20 +2743,47 @@ impl<'a> Parser<'a> {
                     path.push(member);
                     let mut turbofish = Vec::new();
                     let mut mid_generic_err = false;
+                    if let Some(pa) = self.try_parse_path_type_args() {
+                        if type_args.is_empty() {
+                            type_args = pa;
+                            type_args_seg_idx = Some(path.len() - 1);
+                        } else {
+                            mid_generic_err = true;
+                        }
+                    }
                     while self.eat(&TokenKind::ColonColon) {
                         if self.check(&TokenKind::Lt) {
-                            turbofish = self.parse_turbofish_type_args()?;
-                            break;
+                            let t_args = self.parse_turbofish_type_args()?;
+                            if self.check(&TokenKind::ColonColon) {
+                                if type_args.is_empty() {
+                                    type_args = t_args.into_iter().map(PathArg::Type).collect();
+                                    type_args_seg_idx = Some(path.len() - 1);
+                                    continue;
+                                } else {
+                                    mid_generic_err = true;
+                                    continue;
+                                }
+                            } else {
+                                turbofish = t_args;
+                                break;
+                            }
                         }
                         let (seg, ssp) = self.expect_ident("qualified path segment")?;
                         end_col = ssp.end_col;
                         path.push(seg);
-                        if self.try_parse_path_type_args().is_some() {
-                            mid_generic_err = true;
+                        if let Some(pa) = self.try_parse_path_type_args() {
+                            if type_args.is_empty() {
+                                type_args = pa;
+                                type_args_seg_idx = Some(path.len() - 1);
+                            } else {
+                                mid_generic_err = true;
+                            }
                         }
                     }
                     let sp = Span::new(span.line, span.col, end_col);
-                    if mid_generic_err || (!type_args.is_empty() && path.len() != 2) {
+                    if mid_generic_err
+                        || type_args_seg_idx.is_some_and(|idx| idx + 2 != path.len())
+                    {
                         self.errors.push(
                             Diagnostic::error_key(
                                 "E_PARSE_EXPECTED",
@@ -2714,7 +2791,7 @@ impl<'a> Parser<'a> {
                                 &self.file,
                                 sp,
                             )
-                            .with_arg("expected", "2-segment built-in generic path `Builtin<Args>::member`"),
+                            .with_arg("expected", "type arguments only on type segment before `::member`"),
                         );
                     }
                     if path.len() > 4 {

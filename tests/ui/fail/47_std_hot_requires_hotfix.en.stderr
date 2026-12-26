@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/47_std_hot_requires_hotfix.jian:1:1: error [E_STD_HOT_REQUIRES_HOTFIX]: importing or using `std::hot` container `std::hot` is only allowed inside `hotfix module;`

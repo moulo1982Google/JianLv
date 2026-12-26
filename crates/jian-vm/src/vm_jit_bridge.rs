@@ -5,7 +5,17 @@
 //! `VmCore` 内部单源实现，彻底消除 Tier-0 与 Tier-1 语义分叉。
 
 use crate::abi::{decode_ptr_raw, encode_ptr, IntWidth, OPT_SLICE_NONE, REGION_STACK};
-use crate::jbc::{code_to_int_width, ArithOp, CmpCond, IntMethodOp, JbcModule, Opcode, RegTy};
+use crate::hot_heap::{
+    decode_hot_val_from_key, extract_hot_key_and_val, extract_hot_val_from_reg_or_mem,
+    maybe_compact_map, maybe_compact_set, parse_hot_json, parse_hot_json_decimal_lexeme,
+    stringify_hot_json, update_json_container_meta, write_hot_val_to_slice, ActiveHotFrame,
+    HotGcRoots, HotJsonNode, HotJsonParseErr, HotMapState, HotObjKind, HotSetState, HotVal,
+    MAX_HOT_JSON_DEPTH,
+};
+use crate::jbc::{
+    code_to_int_width, ArithOp, CmpCond, HotJsonOp, HotListOp, HotMapOp, HotNewKind, HotSetOp,
+    HotStrBufOp, IntMethodOp, JbcModule, Opcode, RegTy,
+};
 use crate::jbc_verify::VerifiedModule;
 use crate::jit_hook::Tier1Engine;
 use crate::layout::{LayoutId, LayoutKind};
@@ -15,6 +25,7 @@ use crate::vm::{
     read_u64_le, split_i128, HandlerNode, HostHandler, HostVal, RawRet, TrapFrame, VmConfig,
     VmCore, VmTrap, VmTrapError,
 };
+use std::collections::HashMap;
 
 /// 供 `jit_container_op` 透传越界下标与长度（对齐 `VmTrapError.index_oob`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -836,11 +847,12 @@ impl VmCore {
                 self.intern_dynamic_str_checked(combined)
             }
             Opcode::LayoutDebug => {
-                let rendered = crate::derive_codec::format_layout_debug_entry(
+                let rendered = crate::derive_codec::format_layout_debug_entry_with_hot_heap(
                     &self.module.module().layouts,
                     &self.strings,
                     self.cold_mem_slice(),
                     &self.stack_mem,
+                    Some(&self.hot_heap),
                     lid,
                     args[1],
                     args[2],
@@ -1249,6 +1261,13 @@ impl VmCore {
                     host_args.push(HostVal::Str(s));
                     k += 1;
                 }
+                RegTy::HotHandle(lid) => {
+                    self.hot_heap
+                        .validate_handle(raw_args[k], Some(lid))
+                        .map_err(|t| Box::new(VmTrapError::new(t, Vec::new())))?;
+                    host_args.push(HostVal::HotHandle(raw_args[k]));
+                    k += 1;
+                }
                 RegTy::MutPtr(lid) | RegTy::ConstPtr(lid) | RegTy::StateView(lid) => {
                     let (reg, off) = decode_ptr(raw_args[k])
                         .map_err(|t| Box::new(VmTrapError::new(t, Vec::new())))?;
@@ -1274,7 +1293,7 @@ impl VmCore {
                     let data = self
                         .mem_read(reg, off, total)
                         .map_err(|t| Box::new(VmTrapError::new(t, Vec::new())))?;
-                    if el.contains_str() {
+                    if el.contains_str() || el.contains_hot_handle() {
                         let esz = el.size as usize;
                         let mut items = Vec::with_capacity(len);
                         for i in 0..len {
@@ -1448,11 +1467,1487 @@ impl VmCore {
                 }
                 Ok(())
             }
+            RegTy::HotHandle(lid) => self.hot_heap.validate_handle(raw, Some(lid)).map(|_| ()),
             RegTy::MutPtr(_) | RegTy::ConstPtr(_) | RegTy::Slice(_) | RegTy::OptSlice(_) => {
                 Err(VmTrap::HostError(format!(
                     "call_raw rejects raw pointer/slice parameter {rt:?}; use Vm::call"
                 )))
             }
+        }
+    }
+
+    // ==================== `std::hot` Shadow Hot Frame Stack 与 0xB0..=0xBB 运行期桥接 ====================
+
+    /// 返回当前执行是否处于双槽热更槽位。
+    #[inline]
+    pub fn in_hotfix_slot(&self) -> bool {
+        self.in_hotfix_slot
+    }
+
+    /// 返回当前活跃热句柄影子帧栈长度（供 JIT FFI unwind 回滚标记使用）。
+    #[inline]
+    pub fn active_hot_frames_len(&self) -> usize {
+        self.active_hot_frames.len()
+    }
+
+    /// 截断活跃热句柄影子帧栈至给定水位（仅在 FFI 异常 unwind 回滚时调用）。
+    #[inline]
+    pub fn truncate_active_hot_frames(&mut self, len: usize) {
+        self.active_hot_frames.truncate(len);
+    }
+
+    /// JIT 同步函数序言入帧：预留 `num_regs` 寄存器镜像槽并压入 `ActiveHotFrame`，返回 `reg_base`。
+    pub fn push_active_hot_frame_checked(
+        &mut self,
+        fn_id: usize,
+        num_regs: usize,
+        frame_base: usize,
+    ) -> Result<usize, VmTrap> {
+        let reg_base = self.reg_top;
+        let reg_alloc = num_regs.max(1);
+        let new_reg_top = reg_base.checked_add(reg_alloc).ok_or(VmTrap::StackOverflow)?;
+        if new_reg_top > self.config.max_regs_total || new_reg_top > self.reg_stack.len() {
+            return Err(VmTrap::StackOverflow);
+        }
+        if num_regs > 0 {
+            self.reg_stack[reg_base..reg_base + num_regs].fill(0);
+        }
+        self.reg_top = new_reg_top;
+        self.active_hot_frames.push(ActiveHotFrame {
+            is_hotfix_slot: self.in_hotfix_slot,
+            fn_id,
+            reg_base,
+            frame_base,
+        });
+        Ok(reg_base)
+    }
+
+    /// JIT 同步函数尾声出帧：按 `saved_reg_top` 精确弹出 `ActiveHotFrame` 并还原 `reg_top`。
+    #[inline]
+    pub fn pop_active_hot_frame(&mut self, saved_reg_top: usize) {
+        if self
+            .active_hot_frames
+            .last()
+            .is_some_and(|f| f.reg_base == saved_reg_top)
+        {
+            self.active_hot_frames.pop();
+        }
+        self.reg_top = saved_reg_top;
+    }
+
+    #[inline]
+    fn charge_hot_work_fuel(&mut self, work: usize) -> Result<(), VmTrap> {
+        if self.config.fuel_limit.is_some() && work >= 64 {
+            let extra = (work / 64) as u64;
+            if self.fuel_remaining < extra {
+                self.fuel_remaining = 0;
+                return Err(VmTrap::OutOfFuel);
+            }
+            self.fuel_remaining -= extra;
+        }
+        Ok(())
+    }
+
+    fn write_option_hot_val(
+        &mut self,
+        opt_ptr: u64,
+        opt_lid: LayoutId,
+        val_opt: Option<&HotVal>,
+    ) -> Result<(), VmTrap> {
+        let (dr, doff) = decode_ptr(opt_ptr)?;
+        if dr != REGION_STACK {
+            return Err(VmTrap::Unreachable);
+        }
+        let (opt_size, payload_off, some_lid, some_size) = {
+            let layouts = &self.module.module().layouts;
+            let opt_lay = layouts.get(opt_lid as usize).ok_or(VmTrap::Unreachable)?;
+            let LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } = opt_lay.kind
+            else {
+                return Err(VmTrap::Unreachable);
+            };
+            let some_lay = layouts.get(some_layout as usize).ok_or(VmTrap::Unreachable)?;
+            (
+                opt_lay.size as usize,
+                payload_off as usize,
+                some_layout,
+                some_lay.size as usize,
+            )
+        };
+        let end = doff.checked_add(opt_size).ok_or(VmTrap::Unreachable)?;
+        if end > self.stack_mem.len() {
+            return Err(VmTrap::Unreachable);
+        }
+        self.stack_mem[doff..end].fill(0);
+        let Some(val) = val_opt else {
+            return Ok(());
+        };
+        self.stack_mem[doff] = 1;
+        if some_size == 0 {
+            return Ok(());
+        }
+        let pay_start = doff + payload_off;
+        if some_size <= 256 {
+            let mut tmp = [0u8; 256];
+            write_hot_val_to_slice(
+                &self.module.module().layouts,
+                some_lid,
+                val,
+                &mut tmp[..some_size],
+                |s| {
+                    Self::intern_dynamic_str_checked_parts(
+                        &mut self.strings,
+                        self.const_string_count,
+                        &mut self.dynamic_str_bytes,
+                        &mut self.stats,
+                        s,
+                    )
+                },
+            )?;
+            self.stack_mem[pay_start..pay_start + some_size].copy_from_slice(&tmp[..some_size]);
+        } else {
+            let mut tmp = vec![0u8; some_size];
+            write_hot_val_to_slice(
+                &self.module.module().layouts,
+                some_lid,
+                val,
+                &mut tmp,
+                |s| {
+                    Self::intern_dynamic_str_checked_parts(
+                        &mut self.strings,
+                        self.const_string_count,
+                        &mut self.dynamic_str_bytes,
+                        &mut self.stats,
+                        s,
+                    )
+                },
+            )?;
+            self.stack_mem[pay_start..pay_start + some_size].copy_from_slice(&tmp);
+        }
+        Ok(())
+    }
+
+    fn write_result_hot_json(
+        &mut self,
+        res_ptr: u64,
+        res_lid: LayoutId,
+        outcome: Result<u64, String>,
+    ) -> Result<(), VmTrap> {
+        let (dr, doff) = decode_ptr(res_ptr)?;
+        if dr != REGION_STACK {
+            return Err(VmTrap::Unreachable);
+        }
+        let (res_size, payload_off) = {
+            let res_lay = self
+                .module
+                .module()
+                .layouts
+                .get(res_lid as usize)
+                .ok_or(VmTrap::Unreachable)?;
+            let LayoutKind::Result { payload_off, .. } = res_lay.kind else {
+                return Err(VmTrap::Unreachable);
+            };
+            (res_lay.size as usize, payload_off as usize)
+        };
+        let end = doff.checked_add(res_size).ok_or(VmTrap::Unreachable)?;
+        if end > self.stack_mem.len() || payload_off.saturating_add(8) > res_size {
+            return Err(VmTrap::Unreachable);
+        }
+        self.stack_mem[doff..end].fill(0);
+        let pay_start = doff + payload_off;
+        match outcome {
+            Ok(h) => {
+                self.stack_mem[doff] = 0;
+                self.stack_mem[pay_start..pay_start + 8].copy_from_slice(&h.to_le_bytes());
+            }
+            Err(msg) => {
+                let err_h = self.intern_dynamic_str_checked(msg)?;
+                self.stack_mem[doff] = 1;
+                self.stack_mem[pay_start..pay_start + 8].copy_from_slice(&err_h.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// `std::hot` 隔离托管堆指令 `0xB0..=0xBB` 单源实现（Tier-0 与 Tier-1 100% 共用）。
+    pub fn jit_hot_heap_op(
+        &mut self,
+        op_u8: u8,
+        aux: u8,
+        extra_u32: u32,
+        args: &[u64],
+    ) -> Result<u64, VmTrap> {
+        let op = Opcode::from_u8(op_u8).ok_or(VmTrap::Unreachable)?;
+        macro_rules! mk_roots {
+            ($temp:expr) => {
+                HotGcRoots {
+                    module: self.module.module(),
+                    in_hotfix_slot: self.in_hotfix_slot,
+                    active_hot_frames: &self.active_hot_frames,
+                    reg_stack: &self.reg_stack,
+                    stack_mem: &self.stack_mem,
+                    root_hot_stack_slots: &self.root_hot_stack_slots,
+                    coro_pool: &self.coro_pool,
+                    temp_roots: $temp,
+                }
+            };
+        }
+
+        match op {
+            Opcode::HotNew => {
+                let kind = HotNewKind::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                let dst_lid = extra_u32;
+                let a_val = args.first().copied().unwrap_or(0);
+                let mut work = 0usize;
+                let (approx, obj_kind) = match kind {
+                    HotNewKind::StrBufNew => (24, HotObjKind::StrBuf(String::new())),
+                    HotNewKind::StrBufWithCap => {
+                        let cap = a_val as usize;
+                        (
+                            24usize.saturating_add(cap),
+                            HotObjKind::StrBuf(String::with_capacity(cap.min(64 * 1024))),
+                        )
+                    }
+                    HotNewKind::StrBufFromStr => {
+                        let s = self
+                            .strings
+                            .get(a_val as usize)
+                            .ok_or(VmTrap::Unreachable)?
+                            .clone();
+                        work = s.len();
+                        (24usize.saturating_add(s.len()), HotObjKind::StrBuf(s))
+                    }
+                    HotNewKind::ListNew => (24, HotObjKind::List(Vec::new())),
+                    HotNewKind::ListWithCap => {
+                        let cap = a_val as usize;
+                        (
+                            24usize.saturating_add(cap.saturating_mul(8)),
+                            HotObjKind::List(Vec::with_capacity(cap.min(4096))),
+                        )
+                    }
+                    HotNewKind::MapNew => (
+                        48,
+                        HotObjKind::Map(HotMapState {
+                            entries: Vec::new(),
+                            index: HashMap::new(),
+                            live_len: 0,
+                            tombstones: 0,
+                        }),
+                    ),
+                    HotNewKind::SetNew => (
+                        48,
+                        HotObjKind::Set(HotSetState {
+                            entries: Vec::new(),
+                            index: HashMap::new(),
+                            live_len: 0,
+                            tombstones: 0,
+                        }),
+                    ),
+                    HotNewKind::JsonNull => (16, HotObjKind::Json(HotJsonNode::Null)),
+                    HotNewKind::JsonBool => (16, HotObjKind::Json(HotJsonNode::Bool(a_val != 0))),
+                    HotNewKind::JsonInt => (16, HotObjKind::Json(HotJsonNode::Int(a_val as i64))),
+                    HotNewKind::JsonStr => {
+                        let s = self
+                            .strings
+                            .get(a_val as usize)
+                            .ok_or(VmTrap::Unreachable)?;
+                        work = s.len();
+                        (
+                            16usize.saturating_add(s.len()),
+                            HotObjKind::Json(HotJsonNode::Str(s.as_str().into())),
+                        )
+                    }
+                    HotNewKind::JsonArray => (
+                        24,
+                        HotObjKind::Json(HotJsonNode::Array {
+                            items: Vec::new(),
+                            height: 1,
+                            bytes: 24,
+                        }),
+                    ),
+                    HotNewKind::JsonObject => (
+                        24,
+                        HotObjKind::Json(HotJsonNode::Object {
+                            entries: Vec::new(),
+                            height: 1,
+                            bytes: 24,
+                        }),
+                    ),
+                };
+                let roots = mk_roots!(&[]);
+                let h = self
+                    .hot_heap
+                    .alloc_obj(dst_lid, approx, obj_kind, Some(&roots), true)?;
+                self.charge_hot_work_fuel(work)?;
+                Ok(h)
+            }
+            Opcode::HotClone => {
+                let src_h = *args.first().ok_or(VmTrap::Unreachable)?;
+                let mut temp_roots = Vec::new();
+                let mut work = 0usize;
+                let roots = mk_roots!(&[]);
+                let cloned = self.hot_heap.clone_handle(
+                    self.module.module().layouts.as_slice(),
+                    src_h,
+                    &mut temp_roots,
+                    Some(&roots),
+                    &mut work,
+                )?;
+                self.charge_hot_work_fuel(work)?;
+                Ok(cloned)
+            }
+            Opcode::HotCloneAgg => {
+                let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                let src_ptr = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                let dst_lid = extra_u32;
+                let (dr, doff) = decode_ptr(dst_ptr)?;
+                if dr != REGION_STACK {
+                    return Err(VmTrap::Unreachable);
+                }
+                let (sr, soff) = decode_ptr(src_ptr)?;
+                let sz = self
+                    .module
+                    .module()
+                    .layouts
+                    .get(dst_lid as usize)
+                    .ok_or(VmTrap::Unreachable)?
+                    .size as usize;
+                let mut buf = self.mem_read(sr, soff, sz)?.to_vec();
+                let mut temp_roots = Vec::new();
+                let mut work = 0usize;
+                {
+                    let roots = mk_roots!(&[]);
+                    self.hot_heap.clone_agg_handles_in_bytes(
+                        self.module.module().layouts.as_slice(),
+                        dst_lid,
+                        &mut buf,
+                        &mut temp_roots,
+                        Some(&roots),
+                        &mut work,
+                    )?;
+                }
+                self.mem_write_copy(REGION_STACK, doff, &buf)?;
+                self.charge_hot_work_fuel(work)?;
+                Ok(0)
+            }
+            Opcode::HotLen => {
+                let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                let idx = self.hot_heap.validate_handle(h, None)?;
+                let obj = self.hot_heap.get_obj(idx)?;
+                let len = match &obj.kind {
+                    HotObjKind::StrBuf(s) => s.len(),
+                    HotObjKind::List(v) => v.len(),
+                    HotObjKind::Map(m) => m.live_len,
+                    HotObjKind::Set(s) => s.live_len,
+                    HotObjKind::Json(n) => match n {
+                        HotJsonNode::Array { items, .. } => items.len(),
+                        HotJsonNode::Object { entries, .. } => entries.len(),
+                        _ => 0,
+                    },
+                };
+                if aux == 0 {
+                    Ok(len as u64)
+                } else {
+                    Ok(u64::from(len == 0))
+                }
+            }
+            Opcode::HotClear => {
+                let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                let idx = self.hot_heap.validate_handle(h, None)?;
+                let (freed, work) = {
+                    let obj = self.hot_heap.get_obj_mut(idx)?;
+                    let (freed, work) = match &mut obj.kind {
+                        HotObjKind::StrBuf(s) => {
+                            let f = s.len();
+                            s.clear();
+                            (f, 0)
+                        }
+                        HotObjKind::List(v) => {
+                            let w = v.len();
+                            let f: usize = v.iter().map(HotVal::approx_bytes).sum();
+                            v.clear();
+                            (f, w)
+                        }
+                        HotObjKind::Map(m) => {
+                            let w = m.entries.len();
+                            let f: usize = m
+                                .entries
+                                .drain(..)
+                                .flatten()
+                                .map(|(k, v)| k.approx_bytes().saturating_add(v.approx_bytes()))
+                                .sum();
+                            m.index.clear();
+                            m.live_len = 0;
+                            m.tombstones = 0;
+                            (f, w)
+                        }
+                        HotObjKind::Set(s) => {
+                            let w = s.entries.len();
+                            let f: usize = s
+                                .entries
+                                .drain(..)
+                                .flatten()
+                                .map(|(k, v)| k.approx_bytes().saturating_add(v.approx_bytes()))
+                                .sum();
+                            s.index.clear();
+                            s.live_len = 0;
+                            s.tombstones = 0;
+                            (f, w)
+                        }
+                        HotObjKind::Json(_) => return Err(VmTrap::Unreachable),
+                    };
+                    obj.approx_bytes = obj.approx_bytes.saturating_sub(freed);
+                    (freed, work)
+                };
+                self.hot_heap.sub_bytes(freed);
+                self.charge_hot_work_fuel(work)?;
+                Ok(0)
+            }
+            Opcode::HotStrBufOp => {
+                let sop = HotStrBufOp::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                let idx = self.hot_heap.validate_handle(h, None)?;
+                match sop {
+                    HotStrBufOp::PushStr => {
+                        let sh = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let delta = self
+                            .strings
+                            .get(sh as usize)
+                            .ok_or(VmTrap::Unreachable)?
+                            .len();
+                        let roots = mk_roots!(&[]);
+                        self.hot_heap
+                            .check_and_add_bytes(delta, Some(&roots), true)?;
+                        let s = self
+                            .strings
+                            .get(sh as usize)
+                            .ok_or(VmTrap::Unreachable)?;
+                        let obj = self.hot_heap.get_obj_mut(idx)?;
+                        let HotObjKind::StrBuf(ref mut buf) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        buf.push_str(s);
+                        obj.approx_bytes = obj.approx_bytes.saturating_add(delta);
+                        self.charge_hot_work_fuel(delta)?;
+                        Ok(0)
+                    }
+                    HotStrBufOp::PushByte => {
+                        let b_raw = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let b = u8::try_from(b_raw).map_err(|_| VmTrap::Unreachable)?;
+                        if b > 0x7F {
+                            return Err(VmTrap::HostError(
+                                "StrBuf::push_byte requires ASCII byte <= 0x7F".to_string(),
+                            ));
+                        }
+                        let roots = mk_roots!(&[]);
+                        self.hot_heap.check_and_add_bytes(1, Some(&roots), true)?;
+                        let obj = self.hot_heap.get_obj_mut(idx)?;
+                        let HotObjKind::StrBuf(ref mut buf) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        buf.push(b as char);
+                        obj.approx_bytes = obj.approx_bytes.saturating_add(1);
+                        Ok(0)
+                    }
+                    HotStrBufOp::AsStr => {
+                        let (s, work) = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::StrBuf(ref buf) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            (buf.clone(), buf.len())
+                        };
+                        let sh = self.intern_dynamic_str_checked(s)?;
+                        self.charge_hot_work_fuel(work)?;
+                        Ok(sh)
+                    }
+                }
+            }
+            Opcode::HotListOp => {
+                let lop = HotListOp::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                match lop {
+                    HotListOp::Push => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let hlid = self.hot_heap.get_obj(idx)?.layout_id;
+                        let LayoutKind::HotList { elem_layout } =
+                            self.module.module().layouts[hlid as usize].kind
+                        else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let val = extract_hot_val_from_reg_or_mem(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            elem_layout,
+                            *args.get(1).ok_or(VmTrap::Unreachable)?,
+                            args.get(2).copied().unwrap_or(0),
+                        )?;
+                        let delta = val.approx_bytes();
+                        let roots = mk_roots!(&[]);
+                        self.hot_heap
+                            .check_and_add_bytes(delta, Some(&roots), true)?;
+                        self.hot_heap.write_barrier_val(&val);
+                        let obj = self.hot_heap.get_obj_mut(idx)?;
+                        let HotObjKind::List(ref mut items) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        items.push(val);
+                        obj.approx_bytes = obj.approx_bytes.saturating_add(delta);
+                        Ok(0)
+                    }
+                    HotListOp::Pop => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let popped = {
+                            let obj = self.hot_heap.get_obj_mut(idx)?;
+                            let HotObjKind::List(ref mut items) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let p = items.pop();
+                            if let Some(ref v) = p {
+                                obj.approx_bytes = obj.approx_bytes.saturating_sub(v.approx_bytes());
+                            }
+                            p
+                        };
+                        if let Some(ref v) = popped {
+                            self.hot_heap.sub_bytes(v.approx_bytes());
+                            self.hot_heap.read_barrier_val(v);
+                        }
+                        self.write_option_hot_val(dst_ptr, extra_u32, popped.as_ref())?;
+                        Ok(0)
+                    }
+                    HotListOp::Get => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let pos = *args.get(2).ok_or(VmTrap::Unreachable)? as usize;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let got = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::List(ref items) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            items.get(pos).cloned()
+                        };
+                        // `List::get` 对可移动克隆元素执行深克隆，维持 MoveCloneable 值语义隔离并覆盖读出屏障。
+                        let cloned = if let Some(ref v) = got {
+                            let mut temp_roots = Vec::new();
+                            let mut work = 0usize;
+                            let cloned_v = {
+                                let roots = mk_roots!(&[]);
+                                self.hot_heap.clone_hot_val(
+                                    self.module.module().layouts.as_slice(),
+                                    v,
+                                    &mut temp_roots,
+                                    Some(&roots),
+                                    &mut work,
+                                )?
+                            };
+                            self.charge_hot_work_fuel(work)?;
+                            Some(cloned_v)
+                        } else {
+                            None
+                        };
+                        self.write_option_hot_val(dst_ptr, extra_u32, cloned.as_ref())?;
+                        Ok(0)
+                    }
+                    HotListOp::Set => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let pos = *args.get(1).ok_or(VmTrap::Unreachable)? as usize;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let (hlid, in_bounds, old_bytes) = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::List(ref items) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            if let Some(old) = items.get(pos) {
+                                (obj.layout_id, true, old.approx_bytes())
+                            } else {
+                                (obj.layout_id, false, 0)
+                            }
+                        };
+                        if !in_bounds {
+                            return Ok(0);
+                        }
+                        let LayoutKind::HotList { elem_layout } =
+                            self.module.module().layouts[hlid as usize].kind
+                        else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let val = extract_hot_val_from_reg_or_mem(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            elem_layout,
+                            *args.get(2).ok_or(VmTrap::Unreachable)?,
+                            args.get(3).copied().unwrap_or(0),
+                        )?;
+                        let new_bytes = val.approx_bytes();
+                        if new_bytes > old_bytes {
+                            let roots = mk_roots!(&[]);
+                            self.hot_heap.check_and_add_bytes(
+                                new_bytes - old_bytes,
+                                Some(&roots),
+                                true,
+                            )?;
+                        } else if old_bytes > new_bytes {
+                            self.hot_heap.sub_bytes(old_bytes - new_bytes);
+                        }
+                        self.hot_heap.write_barrier_val(&val);
+                        let obj = self.hot_heap.get_obj_mut(idx)?;
+                        let HotObjKind::List(ref mut items) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        items[pos] = val;
+                        obj.approx_bytes = obj
+                            .approx_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                        Ok(1)
+                    }
+                }
+            }
+            Opcode::HotMapOp => {
+                let mop = HotMapOp::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                match mop {
+                    HotMapOp::Insert => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let hlid = self.hot_heap.get_obj(idx)?.layout_id;
+                        let LayoutKind::HotMap {
+                            key_layout,
+                            val_layout,
+                        } = self.module.module().layouts[hlid as usize].kind
+                        else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let (key, key_val) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            key_layout,
+                            *args.get(2).ok_or(VmTrap::Unreachable)?,
+                            args.get(3).copied().unwrap_or(0),
+                        )?;
+                        let val = extract_hot_val_from_reg_or_mem(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            val_layout,
+                            *args.get(4).ok_or(VmTrap::Unreachable)?,
+                            args.get(5).copied().unwrap_or(0),
+                        )?;
+                        let existing_pos = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Map(ref m) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            m.index.get(&key).copied()
+                        };
+                        let old_val = if let Some(pos) = existing_pos {
+                            let new_vb = val.approx_bytes();
+                            let old_vb = {
+                                let obj = self.hot_heap.get_obj(idx)?;
+                                let HotObjKind::Map(ref m) = obj.kind else {
+                                    return Err(VmTrap::Unreachable);
+                                };
+                                m.entries[pos]
+                                    .as_ref()
+                                    .ok_or(VmTrap::Unreachable)?
+                                    .1
+                                    .approx_bytes()
+                            };
+                            if new_vb > old_vb {
+                                let roots = mk_roots!(&[]);
+                                self.hot_heap.check_and_add_bytes(
+                                    new_vb - old_vb,
+                                    Some(&roots),
+                                    true,
+                                )?;
+                            } else if old_vb > new_vb {
+                                self.hot_heap.sub_bytes(old_vb - new_vb);
+                            }
+                            self.hot_heap.write_barrier_val(&val);
+                            let obj = self.hot_heap.get_obj_mut(idx)?;
+                            let HotObjKind::Map(ref mut m) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let slot = m.entries[pos].as_mut().ok_or(VmTrap::Unreachable)?;
+                            let prev = std::mem::replace(&mut slot.1, val);
+                            obj.approx_bytes = obj
+                                .approx_bytes
+                                .saturating_sub(old_vb)
+                                .saturating_add(new_vb);
+                            self.hot_heap.read_barrier_val(&prev);
+                            Some(prev)
+                        } else {
+                            let delta = key.approx_bytes().saturating_add(val.approx_bytes());
+                            let roots = mk_roots!(&[]);
+                            self.hot_heap
+                                .check_and_add_bytes(delta, Some(&roots), true)?;
+                            self.hot_heap.write_barrier_val(&key_val);
+                            self.hot_heap.write_barrier_val(&val);
+                            let obj = self.hot_heap.get_obj_mut(idx)?;
+                            let HotObjKind::Map(ref mut m) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let pos = m.entries.len();
+                            m.entries.push(Some((key.clone(), val)));
+                            m.index.insert(key, pos);
+                            m.live_len += 1;
+                            obj.approx_bytes = obj.approx_bytes.saturating_add(delta);
+                            None
+                        };
+                        self.write_option_hot_val(dst_ptr, extra_u32, old_val.as_ref())?;
+                        Ok(0)
+                    }
+                    HotMapOp::Get => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let hlid = self.hot_heap.get_obj(idx)?.layout_id;
+                        let LayoutKind::HotMap { key_layout, .. } =
+                            self.module.module().layouts[hlid as usize].kind
+                        else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let (key, _) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            key_layout,
+                            *args.get(2).ok_or(VmTrap::Unreachable)?,
+                            args.get(3).copied().unwrap_or(0),
+                        )?;
+                        let got = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Map(ref m) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            m.index
+                                .get(&key)
+                                .and_then(|&pos| m.entries.get(pos))
+                                .and_then(|e| e.as_ref())
+                                .map(|(_, v)| v.clone())
+                        };
+                        // `Map::get` 对可移动克隆值执行深克隆，维持值语义零别名并覆盖读出屏障。
+                        let cloned = if let Some(ref v) = got {
+                            let mut temp_roots = Vec::new();
+                            let mut work = 0usize;
+                            let cloned_v = {
+                                let roots = mk_roots!(&[]);
+                                self.hot_heap.clone_hot_val(
+                                    self.module.module().layouts.as_slice(),
+                                    v,
+                                    &mut temp_roots,
+                                    Some(&roots),
+                                    &mut work,
+                                )?
+                            };
+                            self.charge_hot_work_fuel(work)?;
+                            Some(cloned_v)
+                        } else {
+                            None
+                        };
+                        self.write_option_hot_val(dst_ptr, extra_u32, cloned.as_ref())?;
+                        Ok(0)
+                    }
+                    HotMapOp::Remove => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let hlid = self.hot_heap.get_obj(idx)?.layout_id;
+                        let LayoutKind::HotMap { key_layout, .. } =
+                            self.module.module().layouts[hlid as usize].kind
+                        else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let (key, _) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            key_layout,
+                            *args.get(2).ok_or(VmTrap::Unreachable)?,
+                            args.get(3).copied().unwrap_or(0),
+                        )?;
+                        let (removed, freed) = {
+                            let obj = self.hot_heap.get_obj_mut(idx)?;
+                            let HotObjKind::Map(ref mut m) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            if let Some(pos) = m.index.remove(&key) {
+                                if let Some((k, v)) = m.entries[pos].take() {
+                                    m.live_len -= 1;
+                                    m.tombstones += 1;
+                                    let compact_freed = maybe_compact_map(m);
+                                    let f = k
+                                        .approx_bytes()
+                                        .saturating_add(v.approx_bytes())
+                                        .saturating_add(compact_freed);
+                                    obj.approx_bytes = obj.approx_bytes.saturating_sub(f);
+                                    (Some(v), f)
+                                } else {
+                                    (None, 0)
+                                }
+                            } else {
+                                (None, 0)
+                            }
+                        };
+                        if freed > 0 {
+                            self.hot_heap.sub_bytes(freed);
+                        }
+                        if let Some(ref v) = removed {
+                            self.hot_heap.read_barrier_val(v);
+                        }
+                        self.write_option_hot_val(dst_ptr, extra_u32, removed.as_ref())?;
+                        Ok(0)
+                    }
+                    HotMapOp::ContainsKey => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let hlid = self.hot_heap.get_obj(idx)?.layout_id;
+                        let LayoutKind::HotMap { key_layout, .. } =
+                            self.module.module().layouts[hlid as usize].kind
+                        else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let (key, _) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            key_layout,
+                            *args.get(1).ok_or(VmTrap::Unreachable)?,
+                            args.get(2).copied().unwrap_or(0),
+                        )?;
+                        let obj = self.hot_heap.get_obj(idx)?;
+                        let HotObjKind::Map(ref m) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        Ok(u64::from(m.index.contains_key(&key)))
+                    }
+                    HotMapOp::Keys => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let (items, total_bytes, work) = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let hlid = obj.layout_id;
+                            let LayoutKind::HotMap { key_layout, .. } =
+                                self.module.module().layouts[hlid as usize].kind
+                            else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let HotObjKind::Map(ref m) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let mut list = Vec::with_capacity(m.live_len);
+                            let mut tb = 24usize;
+                            for (k, _) in m.entries.iter().flatten() {
+                                let v =
+                                    decode_hot_val_from_key(&self.module.module().layouts, key_layout, k)?;
+                                tb = tb.saturating_add(v.approx_bytes());
+                                list.push(v);
+                            }
+                            let w = list.len();
+                            (list, tb, w)
+                        };
+                        for v in &items {
+                            self.hot_heap.read_barrier_val(v);
+                        }
+                        let roots = mk_roots!(&[]);
+                        let out_h = self.hot_heap.alloc_obj(
+                            extra_u32,
+                            total_bytes,
+                            HotObjKind::List(items),
+                            Some(&roots),
+                            true,
+                        )?;
+                        self.charge_hot_work_fuel(work)?;
+                        Ok(out_h)
+                    }
+                }
+            }
+            Opcode::HotSetOp => {
+                let sop = HotSetOp::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                let idx = self.hot_heap.validate_handle(h, None)?;
+                let hlid = self.hot_heap.get_obj(idx)?.layout_id;
+                let LayoutKind::HotSet { elem_layout } =
+                    self.module.module().layouts[hlid as usize].kind
+                else {
+                    return Err(VmTrap::Unreachable);
+                };
+                match sop {
+                    HotSetOp::Insert => {
+                        let (key, elem_val) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            elem_layout,
+                            *args.get(1).ok_or(VmTrap::Unreachable)?,
+                            args.get(2).copied().unwrap_or(0),
+                        )?;
+                        let exists = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Set(ref s) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            s.index.contains_key(&key)
+                        };
+                        if exists {
+                            return Ok(0);
+                        }
+                        let delta = key.approx_bytes().saturating_add(elem_val.approx_bytes());
+                        let roots = mk_roots!(&[]);
+                        self.hot_heap
+                            .check_and_add_bytes(delta, Some(&roots), true)?;
+                        self.hot_heap.write_barrier_val(&elem_val);
+                        let obj = self.hot_heap.get_obj_mut(idx)?;
+                        let HotObjKind::Set(ref mut s) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        let pos = s.entries.len();
+                        s.entries.push(Some((key.clone(), elem_val)));
+                        s.index.insert(key, pos);
+                        s.live_len += 1;
+                        obj.approx_bytes = obj.approx_bytes.saturating_add(delta);
+                        Ok(1)
+                    }
+                    HotSetOp::Contains => {
+                        let (key, _) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            elem_layout,
+                            *args.get(1).ok_or(VmTrap::Unreachable)?,
+                            args.get(2).copied().unwrap_or(0),
+                        )?;
+                        let obj = self.hot_heap.get_obj(idx)?;
+                        let HotObjKind::Set(ref s) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        Ok(u64::from(s.index.contains_key(&key)))
+                    }
+                    HotSetOp::Remove => {
+                        let (key, _) = extract_hot_key_and_val(
+                            &self.module.module().layouts,
+                            &self.strings,
+                            &self.cold_mem,
+                            &self.stack_mem,
+                            elem_layout,
+                            *args.get(1).ok_or(VmTrap::Unreachable)?,
+                            args.get(2).copied().unwrap_or(0),
+                        )?;
+                        let freed = {
+                            let obj = self.hot_heap.get_obj_mut(idx)?;
+                            let HotObjKind::Set(ref mut s) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            if let Some(pos) = s.index.remove(&key) {
+                                if let Some((k, v)) = s.entries[pos].take() {
+                                    s.live_len -= 1;
+                                    s.tombstones += 1;
+                                    let compact_freed = maybe_compact_set(s);
+                                    let f = k
+                                        .approx_bytes()
+                                        .saturating_add(v.approx_bytes())
+                                        .saturating_add(compact_freed);
+                                    obj.approx_bytes = obj.approx_bytes.saturating_sub(f);
+                                    f
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
+                        };
+                        if freed > 0 {
+                            self.hot_heap.sub_bytes(freed);
+                            Ok(1)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    HotSetOp::ToList => {
+                        let (items, total_bytes, work) = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Set(ref s) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let mut list = Vec::with_capacity(s.live_len);
+                            let mut tb = 24usize;
+                            for (_, v) in s.entries.iter().flatten() {
+                                tb = tb.saturating_add(v.approx_bytes());
+                                list.push(v.clone());
+                            }
+                            let w = list.len();
+                            (list, tb, w)
+                        };
+                        for v in &items {
+                            self.hot_heap.read_barrier_val(v);
+                        }
+                        let roots = mk_roots!(&[]);
+                        let out_h = self.hot_heap.alloc_obj(
+                            extra_u32,
+                            total_bytes,
+                            HotObjKind::List(items),
+                            Some(&roots),
+                            true,
+                        )?;
+                        self.charge_hot_work_fuel(work)?;
+                        Ok(out_h)
+                    }
+                }
+            }
+            Opcode::HotJsonOp => {
+                let jop = HotJsonOp::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                match jop {
+                    HotJsonOp::Parse => {
+                        let sh = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let dst_ptr = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let res_lid = extra_u32;
+                        let ok_lid = match self.module.module().layouts.get(res_lid as usize).map(|l| &l.kind) {
+                            Some(LayoutKind::Result { ok_layout, .. }) => *ok_layout,
+                            _ => return Err(VmTrap::Unreachable),
+                        };
+                        {
+                            let roots = mk_roots!(&[]);
+                            self.hot_heap.maybe_trigger_incremental_gc(&roots);
+                        }
+                        let parsed = {
+                            let s = self.strings.get(sh as usize).ok_or(VmTrap::Unreachable)?;
+                            parse_hot_json(s, self.hot_heap.remaining_bytes())
+                        };
+                        let parsed = match parsed {
+                            Err(HotJsonParseErr::Oom) => {
+                                self.step_hot_gc(true);
+                                let s = self.strings.get(sh as usize).ok_or(VmTrap::Unreachable)?;
+                                parse_hot_json(s, self.hot_heap.remaining_bytes())
+                            }
+                            other => other,
+                        };
+                        match parsed {
+                            Ok((node, work)) => {
+                                let approx = node.approx_bytes().max(16);
+                                let roots = mk_roots!(&[]);
+                                let new_h = self.hot_heap.alloc_obj(
+                                    ok_lid,
+                                    approx,
+                                    HotObjKind::Json(node),
+                                    Some(&roots),
+                                    true,
+                                )?;
+                                self.write_result_hot_json(dst_ptr, res_lid, Ok(new_h))?;
+                                self.charge_hot_work_fuel(work)?;
+                            }
+                            Err(HotJsonParseErr::Oom) => return Err(VmTrap::HotHeapOom),
+                            Err(HotJsonParseErr::Syntax(msg)) => {
+                                self.write_result_hot_json(dst_ptr, res_lid, Err(msg))?;
+                            }
+                        }
+                        Ok(0)
+                    }
+                    HotJsonOp::DecimalStr => {
+                        let sh = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let dst_ptr = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let res_lid = extra_u32;
+                        let ok_lid = match self.module.module().layouts.get(res_lid as usize).map(|l| &l.kind) {
+                            Some(LayoutKind::Result { ok_layout, .. }) => *ok_layout,
+                            _ => return Err(VmTrap::Unreachable),
+                        };
+                        let lex_res = {
+                            let s = self.strings.get(sh as usize).ok_or(VmTrap::Unreachable)?;
+                            parse_hot_json_decimal_lexeme(s)
+                        };
+                        match lex_res {
+                            Ok(node) => {
+                                let approx = node.approx_bytes().max(16);
+                                let roots = mk_roots!(&[]);
+                                let new_h = self.hot_heap.alloc_obj(
+                                    ok_lid,
+                                    approx,
+                                    HotObjKind::Json(node),
+                                    Some(&roots),
+                                    true,
+                                )?;
+                                self.write_result_hot_json(dst_ptr, res_lid, Ok(new_h))?;
+                            }
+                            Err(msg) => {
+                                self.write_result_hot_json(dst_ptr, res_lid, Err(msg))?;
+                            }
+                        }
+                        Ok(0)
+                    }
+                    HotJsonOp::Stringify => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let mut out = String::new();
+                        {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Json(ref node) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            stringify_hot_json(
+                                node,
+                                &mut out,
+                                crate::derive_codec::MAX_SINGLE_STR_BYTES,
+                            )
+                            .map_err(VmTrap::HostError)?;
+                        }
+                        let work = out.len();
+                        let sh = self.intern_dynamic_str_checked(out)?;
+                        self.charge_hot_work_fuel(work)?;
+                        Ok(sh)
+                    }
+                    HotJsonOp::IsNull => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let obj = self.hot_heap.get_obj(idx)?;
+                        let HotObjKind::Json(ref node) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        Ok(u64::from(matches!(node, HotJsonNode::Null)))
+                    }
+                    HotJsonOp::AsBool
+                    | HotJsonOp::AsI64
+                    | HotJsonOp::AsDecimalStr
+                    | HotJsonOp::AsStr => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let val_opt = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Json(ref node) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            match (jop, node) {
+                                (HotJsonOp::AsBool, HotJsonNode::Bool(b)) => {
+                                    Some(HotVal::Bool(*b))
+                                }
+                                (HotJsonOp::AsI64, HotJsonNode::Int(n)) => {
+                                    Some(HotVal::Scalar(*n as u64))
+                                }
+                                (HotJsonOp::AsDecimalStr, HotJsonNode::Int(n)) => {
+                                    Some(HotVal::Str(n.to_string().into()))
+                                }
+                                (HotJsonOp::AsDecimalStr, HotJsonNode::DecimalStr(s)) => {
+                                    Some(HotVal::Str(s.clone()))
+                                }
+                                (HotJsonOp::AsStr, HotJsonNode::Str(s)) => {
+                                    Some(HotVal::Str(s.clone()))
+                                }
+                                _ => None,
+                            }
+                        };
+                        self.write_option_hot_val(dst_ptr, extra_u32, val_opt.as_ref())?;
+                        Ok(0)
+                    }
+                    HotJsonOp::GetIndex | HotJsonOp::GetField => {
+                        let dst_ptr = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let arg2 = *args.get(2).ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let json_lid = match self
+                            .module
+                            .module()
+                            .layouts
+                            .get(extra_u32 as usize)
+                            .map(|l| &l.kind)
+                        {
+                            Some(LayoutKind::Option { some_layout, .. }) => *some_layout,
+                            _ => return Err(VmTrap::Unreachable),
+                        };
+                        let child_info = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Json(ref node) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            match (jop, node) {
+                                (HotJsonOp::GetIndex, HotJsonNode::Array { items, .. }) => items
+                                    .get(arg2 as usize)
+                                    .map(|c| (c.approx_bytes().max(16), c)),
+                                (HotJsonOp::GetField, HotJsonNode::Object { entries, .. }) => {
+                                    let k = self
+                                        .strings
+                                        .get(arg2 as usize)
+                                        .ok_or(VmTrap::Unreachable)?;
+                                    entries
+                                        .iter()
+                                        .find(|(ek, _)| ek.as_ref() == k.as_str())
+                                        .map(|(_, ev)| (ev.approx_bytes().max(16), ev))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some((c_bytes, _)) = child_info {
+                            // 克隆前仅预检配额（不计入 `bytes_since_gc`），由随后 `alloc_obj` 单次记账。
+                            let roots = mk_roots!(&[]);
+                            self.hot_heap
+                                .precheck_bytes_quota(c_bytes, Some(&roots))?;
+                            let cloned_node = {
+                                let obj = self.hot_heap.get_obj(idx)?;
+                                let HotObjKind::Json(ref node) = obj.kind else {
+                                    return Err(VmTrap::Unreachable);
+                                };
+                                match (jop, node) {
+                                    (HotJsonOp::GetIndex, HotJsonNode::Array { items, .. }) => {
+                                        items.get(arg2 as usize).cloned()
+                                    }
+                                    (HotJsonOp::GetField, HotJsonNode::Object { entries, .. }) => {
+                                        let k = self
+                                            .strings
+                                            .get(arg2 as usize)
+                                            .ok_or(VmTrap::Unreachable)?;
+                                        entries
+                                            .iter()
+                                            .find(|(ek, _)| ek.as_ref() == k.as_str())
+                                            .map(|(_, ev)| ev.clone())
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(cnode) = cloned_node {
+                                let roots = mk_roots!(&[]);
+                                let child_h = self.hot_heap.alloc_obj(
+                                    json_lid,
+                                    c_bytes,
+                                    HotObjKind::Json(cnode),
+                                    Some(&roots),
+                                    true,
+                                )?;
+                                let hv = HotVal::HotHandle(child_h);
+                                self.write_option_hot_val(dst_ptr, extra_u32, Some(&hv))?;
+                                self.charge_hot_work_fuel(c_bytes)?;
+                            } else {
+                                self.write_option_hot_val(dst_ptr, extra_u32, None)?;
+                            }
+                        } else {
+                            self.write_option_hot_val(dst_ptr, extra_u32, None)?;
+                        }
+                        Ok(0)
+                    }
+                    HotJsonOp::Push => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let elem_h = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let arr_idx = self.hot_heap.validate_handle(h, None)?;
+                        let elem_idx = self.hot_heap.validate_handle(elem_h, None)?;
+                        let is_arr = matches!(
+                            self.hot_heap.get_obj(arr_idx)?.kind,
+                            HotObjKind::Json(HotJsonNode::Array { .. })
+                        );
+                        if !is_arr {
+                            return Ok(0);
+                        }
+                        let (elem_hgt, elem_bytes) = {
+                            let eobj = self.hot_heap.get_obj(elem_idx)?;
+                            let HotObjKind::Json(ref enode) = eobj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            (enode.height(), enode.approx_bytes())
+                        };
+                        if elem_hgt.saturating_add(1) > MAX_HOT_JSON_DEPTH {
+                            return Ok(0);
+                        }
+                        // 先扣配额再克隆，杜绝 `Push(r0, r0)` 指数克隆炸弹在 OOM 前耗尽宿主机内存
+                        let roots = mk_roots!(&[]);
+                        self.hot_heap
+                            .check_and_add_bytes(elem_bytes, Some(&roots), true)?;
+                        let elem_clone = {
+                            let eobj = self.hot_heap.get_obj(elem_idx)?;
+                            let HotObjKind::Json(ref enode) = eobj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            enode.clone()
+                        };
+                        let obj = self.hot_heap.get_obj_mut(arr_idx)?;
+                        let HotObjKind::Json(ref mut node) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        if let HotJsonNode::Array { ref mut items, .. } = *node {
+                            items.push(elem_clone);
+                        }
+                        update_json_container_meta(node);
+                        obj.approx_bytes = node.approx_bytes();
+                        self.charge_hot_work_fuel(elem_bytes)?;
+                        Ok(1)
+                    }
+                    HotJsonOp::SetField => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let kh = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let vh = *args.get(2).ok_or(VmTrap::Unreachable)?;
+                        let obj_idx = self.hot_heap.validate_handle(h, None)?;
+                        let val_idx = self.hot_heap.validate_handle(vh, None)?;
+                        let k_str = self
+                            .strings
+                            .get(kh as usize)
+                            .ok_or(VmTrap::Unreachable)?
+                            .clone();
+                        let (val_hgt, val_bytes) = {
+                            let vobj = self.hot_heap.get_obj(val_idx)?;
+                            let HotObjKind::Json(ref vnode) = vobj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            (vnode.height(), vnode.approx_bytes())
+                        };
+                        if val_hgt.saturating_add(1) > MAX_HOT_JSON_DEPTH {
+                            return Ok(0);
+                        }
+                        let old_entry = {
+                            let obj = self.hot_heap.get_obj(obj_idx)?;
+                            let HotObjKind::Json(ref node) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let HotJsonNode::Object { ref entries, .. } = *node else {
+                                return Ok(0);
+                            };
+                            entries
+                                .iter()
+                                .position(|(k, _)| k.as_ref() == k_str.as_str())
+                                .map(|pos| (pos, entries[pos].1.approx_bytes()))
+                        };
+                        if let Some((_, old_vb)) = old_entry {
+                            if val_bytes > old_vb {
+                                let roots = mk_roots!(&[]);
+                                self.hot_heap.check_and_add_bytes(
+                                    val_bytes - old_vb,
+                                    Some(&roots),
+                                    true,
+                                )?;
+                            } else if old_vb > val_bytes {
+                                self.hot_heap.sub_bytes(old_vb - val_bytes);
+                            }
+                        } else {
+                            let delta = 16usize
+                                .saturating_add(k_str.len())
+                                .saturating_add(val_bytes);
+                            let roots = mk_roots!(&[]);
+                            self.hot_heap
+                                .check_and_add_bytes(delta, Some(&roots), true)?;
+                        }
+                        let val_clone = {
+                            let vobj = self.hot_heap.get_obj(val_idx)?;
+                            let HotObjKind::Json(ref vnode) = vobj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            vnode.clone()
+                        };
+                        let obj = self.hot_heap.get_obj_mut(obj_idx)?;
+                        let HotObjKind::Json(ref mut node) = obj.kind else {
+                            return Err(VmTrap::Unreachable);
+                        };
+                        if let HotJsonNode::Object { ref mut entries, .. } = *node {
+                            if let Some((pos, _)) = old_entry {
+                                entries[pos].1 = val_clone;
+                            } else {
+                                entries.push((k_str.into_boxed_str(), val_clone));
+                            }
+                        }
+                        update_json_container_meta(node);
+                        obj.approx_bytes = node.approx_bytes();
+                        self.charge_hot_work_fuel(val_bytes)?;
+                        Ok(1)
+                    }
+                    HotJsonOp::RemoveField => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let kh = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                        let obj_idx = self.hot_heap.validate_handle(h, None)?;
+                        let k_str = self
+                            .strings
+                            .get(kh as usize)
+                            .ok_or(VmTrap::Unreachable)?
+                            .clone();
+                        let freed = {
+                            let obj = self.hot_heap.get_obj_mut(obj_idx)?;
+                            let HotObjKind::Json(ref mut node) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            let HotJsonNode::Object { ref mut entries, .. } = *node else {
+                                return Ok(0);
+                            };
+                            let Some(pos) = entries
+                                .iter()
+                                .position(|(k, _)| k.as_ref() == k_str.as_str())
+                            else {
+                                return Ok(0);
+                            };
+                            let (rk, rv) = entries.remove(pos);
+                            let f = 16usize
+                                .saturating_add(rk.len())
+                                .saturating_add(rv.approx_bytes());
+                            update_json_container_meta(node);
+                            obj.approx_bytes = node.approx_bytes();
+                            f
+                        };
+                        self.hot_heap.sub_bytes(freed);
+                        Ok(1)
+                    }
+                    HotJsonOp::Keys => {
+                        let h = *args.first().ok_or(VmTrap::Unreachable)?;
+                        let idx = self.hot_heap.validate_handle(h, None)?;
+                        let (items, total_bytes, work) = {
+                            let obj = self.hot_heap.get_obj(idx)?;
+                            let HotObjKind::Json(ref node) = obj.kind else {
+                                return Err(VmTrap::Unreachable);
+                            };
+                            match node {
+                                HotJsonNode::Object { entries, .. } => {
+                                    let mut list = Vec::with_capacity(entries.len());
+                                    let mut tb = 24usize;
+                                    for (k, _) in entries {
+                                        let v = HotVal::Str(k.clone());
+                                        tb = tb.saturating_add(v.approx_bytes());
+                                        list.push(v);
+                                    }
+                                    let w = list.len();
+                                    (list, tb, w)
+                                }
+                                _ => (Vec::new(), 24, 0),
+                            }
+                        };
+                        let roots = mk_roots!(&[]);
+                        let out_h = self.hot_heap.alloc_obj(
+                            extra_u32,
+                            total_bytes,
+                            HotObjKind::List(items),
+                            Some(&roots),
+                            true,
+                        )?;
+                        self.charge_hot_work_fuel(work)?;
+                        Ok(out_h)
+                    }
+                }
+            }
+            Opcode::HotEq => {
+                let ha = *args.first().ok_or(VmTrap::Unreachable)?;
+                let hb = *args.get(1).ok_or(VmTrap::Unreachable)?;
+                let mut work = 0usize;
+                let eq = self.hot_heap.hot_eq(
+                    &self.module.module().layouts,
+                    ha,
+                    hb,
+                    0,
+                    &mut work,
+                )?;
+                self.charge_hot_work_fuel(work)?;
+                Ok(u64::from(if aux == 0 { eq } else { !eq }))
+            }
+            Opcode::HotGcSafepoint => {
+                self.step_hot_gc(false);
+                Ok(0)
+            }
+            _ => Err(VmTrap::Unreachable),
         }
     }
 }

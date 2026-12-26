@@ -13,10 +13,13 @@ use crate::abi::{
     REGION_COLD, REGION_STACK,
 };
 use crate::diag::{Diagnostic, Span};
+use crate::hot_heap::{ActiveHotFrame, HotGcRoots, HotHeap, HotHeapMode, HotHeapStats};
+pub use crate::hot_heap::{HotHeapMode as VmHotHeapMode, HotHeapStats as VmHotHeapStats};
 use crate::i18n::MessageCatalog;
 use crate::jbc::{
     code_to_int_width, dec_br, dec_call, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, ArithOp,
-    CmpCond, IntMethodOp, JbcFunc, JbcModule, Opcode, RegTy, TrapKind,
+    CmpCond, HotJsonOp, HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, IntMethodOp,
+    JbcFunc, JbcModule, Opcode, RegTy, TrapKind,
 };
 use crate::jbc_verify::VerifiedModule;
 use crate::jit_hook::{
@@ -25,7 +28,7 @@ use crate::jit_hook::{
 use crate::layout::{
     verify_cold_schema_entries, ColdSchemaEntry, LayoutId, LayoutKind, TypeLayout,
 };
-pub use crate::vm_coro::{AsyncEffectOutcome, AsyncHost, CoroHandle, CoroStep};
+pub use crate::vm_coro::{AsyncEffectOutcome, AsyncHost, CoroHandle, CoroSlotOrigin, CoroStep};
 use crate::vm_coro::{CoroSlot, PendingAwaitTarget};
 pub use crate::vm_jit_bridge::JitOpError;
 pub use crate::vm_marshal::marshal_cold_host_val_for_layouts;
@@ -60,6 +63,10 @@ pub struct VmConfig {
     pub max_coro_call_depth: u32,
     /// 协程帧池总内存上限（默认 16 MiB）。
     pub max_coro_pool_bytes: usize,
+    /// `std::hot` 隔离热堆回收模式（默认 `HotHeapMode::CallArena`）。
+    pub hot_heap_mode: HotHeapMode,
+    /// `std::hot` 隔离热堆字节配额上限（默认 16 MiB）。
+    pub max_hot_heap_bytes: usize,
 }
 
 impl Default for VmConfig {
@@ -78,6 +85,8 @@ impl Default for VmConfig {
             max_coro_regs: 4096,
             max_coro_call_depth: 64,
             max_coro_pool_bytes: 16 * 1024 * 1024,
+            hot_heap_mode: HotHeapMode::CallArena,
+            max_hot_heap_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -125,6 +134,8 @@ pub enum HostVal {
     FixedStr(String),
     /// 逻辑 FIFO 顺序环形缓存元素列表。
     RingBuf(Vec<HostVal>),
+    /// `std::hot` 隔离热堆不透明代际句柄。
+    HotHandle(u64),
 }
 
 /// 宿主效应回调接口。
@@ -289,6 +300,7 @@ pub enum VmTrap {
     CoroPoolExhausted,
     InvalidCoroHandle,
     ColdSchemaMismatch(String),
+    HotHeapOom,
     HostError(String),
     Unreachable,
 }
@@ -324,6 +336,7 @@ impl VmTrap {
             Self::CoroPoolExhausted => "E_VM_CORO_POOL_EXHAUSTED",
             Self::InvalidCoroHandle => "E_VM_INVALID_CORO_HANDLE",
             Self::ColdSchemaMismatch(_) => "E_VM_COLD_SCHEMA_MISMATCH",
+            Self::HotHeapOom => "E_VM_HOT_HEAP_OOM",
             Self::HostError(_) => "E_VM_HOST_ERROR",
             Self::Unreachable => "E_VM_UNREACHABLE",
         }
@@ -343,6 +356,7 @@ impl VmTrap {
             Self::CoroPoolExhausted => "E_VM_CORO_POOL_EXHAUSTED.msg",
             Self::InvalidCoroHandle => "E_VM_INVALID_CORO_HANDLE.msg",
             Self::ColdSchemaMismatch(_) => "E_VM_COLD_SCHEMA_MISMATCH.msg",
+            Self::HotHeapOom => "E_VM_HOT_HEAP_OOM.msg",
             Self::HostError(_) => "E_VM_HOST_ERROR.msg",
             Self::Unreachable => "E_VM_UNREACHABLE.msg",
         }
@@ -494,17 +508,19 @@ const META_LEAF_OTHER: u8 = 4;
 const META_LEAF_AGG_CONST_PTR: u8 = 12;
 
 /// 每个函数的预解码快速路径元数据（零 `.jbc` 格式改动，100% 源自已验证 `VerifiedModule`）。
-struct FastFuncMeta {
-    num_regs: usize,
-    pslots: usize,
-    frame_bytes: usize,
+pub(crate) struct FastFuncMeta {
+    pub(crate) num_regs: usize,
+    pub(crate) pslots: usize,
+    pub(crate) frame_bytes: usize,
     /// `0 = Void`, `1 = 单槽标量/指针/Slice`, `2 = I128 双槽`
-    ret_kind: u8,
+    pub(crate) ret_kind: u8,
+    /// 函数寄存器/栈槽/sret 是否涉及 `HotHandle`，驱动 Shadow Hot Frame Stack 零冷开销入出栈。
+    pub(crate) uses_hot_handles: bool,
     /// 与 `code` 等长的每指令预解码 64 位侧表，消除热循环中对 `reg_types` / `layouts` / `variants` 的多重索引。
-    meta: Vec<u64>,
+    pub(crate) meta: Vec<u64>,
 }
 
-fn build_fast_fns(m: &JbcModule) -> Vec<FastFuncMeta> {
+pub(crate) fn build_fast_fns(m: &JbcModule) -> Vec<FastFuncMeta> {
     m.functions
         .iter()
         .map(|f| {
@@ -581,7 +597,12 @@ fn build_fast_fns(m: &JbcModule) -> Vec<FastFuncMeta> {
                                                     LayoutKind::Int(IntWidth::I64)
                                                     | LayoutKind::Int(IntWidth::U64)
                                                     | LayoutKind::Fixed { .. }
-                                                    | LayoutKind::Bps => META_LEAF_U64_8B,
+                                                    | LayoutKind::Bps
+                                                    | LayoutKind::HotStrBuf
+                                                    | LayoutKind::HotList { .. }
+                                                    | LayoutKind::HotMap { .. }
+                                                    | LayoutKind::HotSet { .. }
+                                                    | LayoutKind::HotJson => META_LEAF_U64_8B,
                                                     LayoutKind::Str => META_LEAF_STR,
                                                     LayoutKind::Bool => META_LEAF_BOOL,
                                                     _ => META_LEAF_OTHER,
@@ -640,11 +661,22 @@ fn build_fast_fns(m: &JbcModule) -> Vec<FastFuncMeta> {
                     _ => {}
                 }
             }
+            let uses_hot_handles = f.reg_types.iter().any(|rt| matches!(rt, RegTy::HotHandle(_)))
+                || f.frame_slots.iter().any(|s| {
+                    m.layouts
+                        .get(s.layout_id as usize)
+                        .is_some_and(|l| l.contains_hot_handle())
+                })
+                || (f.has_sret
+                    && m.layouts
+                        .get(f.sret_layout_id as usize)
+                        .is_some_and(|l| l.contains_hot_handle()));
             FastFuncMeta {
                 num_regs: f.reg_types.len(),
                 pslots: f.param_reg_slots as usize,
                 frame_bytes: f.frame_mem_bytes as usize,
                 ret_kind,
+                uses_hot_handles,
                 meta,
             }
         })
@@ -703,7 +735,7 @@ pub fn fast_mul_fixed_bps(va: i64, vb: i64) -> Option<i64> {
 pub struct VmCore {
     pub(crate) module: VerifiedModule,
     /// 每函数预解码静态元数据（零运行时查表热路径支撑）。
-    fast_fns: Vec<FastFuncMeta>,
+    pub(crate) fast_fns: Vec<FastFuncMeta>,
     pub(crate) config: VmConfig,
     /// 固定不重迁冷态内存区（宿主通过 `alloc_cold_state` 分配）。
     pub(crate) cold_mem: Vec<u8>,
@@ -725,7 +757,7 @@ pub struct VmCore {
     /// 当前调用深度。
     pub(crate) call_depth: u32,
     /// 预建 `LayoutId -> ColdSchemaEntry` 哈希速查表（用于 `StateView` 句柄运行期校验）。
-    cold_schema_by_layout: HashMap<LayoutId, (String, [u8; 32])>,
+    pub(crate) cold_schema_by_layout: HashMap<LayoutId, (String, [u8; 32])>,
     /// 词法 `with` 活跃效应处理器链节点池与当前链头。
     pub(crate) handler_nodes: Vec<HandlerNode>,
     pub(crate) active_handler: Option<usize>,
@@ -733,16 +765,27 @@ pub struct VmCore {
     pub(crate) coro_pool: Vec<CoroSlot>,
     pub(crate) coro_pool_bytes_used: usize,
     pub(crate) in_flight_coros: usize,
+    /// `std::hot` 隔离托管热堆（惰性初始化，冷路径零分配）。
+    pub(crate) hot_heap: HotHeap,
+    /// 活跃热句柄影子帧栈（仅追踪 `uses_hot_handles == true` 的帧）。
+    pub(crate) active_hot_frames: Vec<ActiveHotFrame>,
+    /// 当前执行是否位于双槽热更槽位（供 GC 根隔离与协程来源标记）。
+    pub(crate) in_hotfix_slot: bool,
+    /// 当前双槽热更代数。
+    pub(crate) active_hotfix_epoch: u64,
+    /// 顶层宿主调用期间暂存的含热句柄栈区域 `(stack_off, layout_id)`。
+    pub(crate) root_hot_stack_slots: Vec<(usize, LayoutId)>,
     /// 函数热点执行计数（驱动 `ExecutionTier::Tiered` 懒 JIT 升级）。
     pub hot_counters: Vec<u64>,
     /// 可选执行统计。
     pub stats: VmStats,
 }
 
-/// `jian-vm` 寄存器虚拟机实例（持有 `core: VmCore` 与可选 `Tier1Engine` 分层后端）。
+/// `jian-vm` 寄存器虚拟机实例（持有 `core: VmCore`、可选 `Tier1Engine` 与热更双槽状态）。
 pub struct Vm {
     pub(crate) core: VmCore,
-    tier1: Option<Box<dyn Tier1Engine>>,
+    pub(crate) tier1: Option<Box<dyn Tier1Engine>>,
+    pub(crate) hotfix: crate::vm_hotfix::VmHotfixState,
 }
 
 impl Deref for Vm {
@@ -760,6 +803,7 @@ impl Vm {
         Ok(Self {
             core: VmCore::new(module, config)?,
             tier1: None,
+            hotfix: crate::vm_hotfix::VmHotfixState::default(),
         })
     }
 
@@ -810,6 +854,26 @@ impl Vm {
         self.core.reset_fuel(fuel);
     }
 
+    /// 查询 `std::hot` 隔离热堆统计快照。
+    pub fn hot_heap_stats(&self) -> HotHeapStats {
+        self.core.hot_heap_stats()
+    }
+
+    /// 为宿主持有的跨调用热句柄增加 Pin 计数（强校验句柄代际）。
+    pub fn pin_hot_root(&mut self, handle: u64) -> Result<(), VmTrap> {
+        self.core.pin_hot_root(handle)
+    }
+
+    /// 解除热句柄 Pin 计数；无效或已归零返回 `false`。
+    pub fn unpin_hot_root(&mut self, handle: u64) -> bool {
+        self.core.unpin_hot_root(handle)
+    }
+
+    /// 显式推进一轮热堆 GC（`full == true` 触发全量停顿回收，支持双槽热更隔离）。
+    pub fn step_hot_gc(&mut self, full: bool) {
+        self.step_hot_gc_hotfix_aware(full);
+    }
+
     /// 在冷态内存区分配一块受 `ColdSchema` 守卫保护的持久状态块并返回句柄。
     pub fn alloc_cold_state(
         &mut self,
@@ -824,20 +888,19 @@ impl Vm {
         self.core.write_cold_bytes(handle, bytes)
     }
 
-    /// 执行入口 `main() -> I64` 并返回退出码。
+    /// 执行入口 `main() -> I64` 并返回退出码（支持双槽热更路由）。
     pub fn run_main(&mut self, host: &mut dyn HostHandler) -> Result<i64, VmTrapError> {
-        self.core.run_main_with_tier1(host, self.tier1.as_deref())
+        self.run_main_hotfix_aware(host)
     }
 
-    /// 按函数名查找并调用导出函数。
+    /// 按函数名查找并调用导出函数（支持双槽热更路由）。
     pub fn call_by_name(
         &mut self,
         fn_name: &str,
         args: &[VmArg<'_>],
         host: &mut dyn HostHandler,
     ) -> Result<HostVal, VmTrapError> {
-        self.core
-            .call_by_name_with_tier1(fn_name, args, host, self.tier1.as_deref())
+        self.call_by_name_hotfix_aware(fn_name, args, host)
     }
 
     /// 按 `FnId` 调用任意模块函数（标量与 `ColdView` 实参 `<= 16` 槽零堆分配）。
@@ -873,26 +936,24 @@ impl Vm {
             .call_raw_with_tier1(fn_id, raw_args, host, self.tier1.as_deref())
     }
 
-    /// 按函数名调用受检零堆分配原始入口。
+    /// 按函数名调用受检零堆分配原始入口（支持双槽热更路由）。
     pub fn call_by_name_raw(
         &mut self,
         fn_name: &str,
         raw_args: &[u64],
         host: &mut dyn HostHandler,
     ) -> Result<RawRet, VmTrapError> {
-        self.core
-            .call_by_name_raw_with_tier1(fn_name, raw_args, host, self.tier1.as_deref())
+        self.call_by_name_raw_hotfix_aware(fn_name, raw_args, host)
     }
 
-    /// 按函数名启动一个有界无栈协程。
+    /// 按函数名启动一个有界无栈协程（支持双槽热更路由）。
     pub fn spawn_coro_by_name(
         &mut self,
         fn_name: &str,
         args: &[VmArg<'_>],
         host: &mut dyn AsyncHost,
     ) -> Result<CoroStep, VmTrapError> {
-        self.core
-            .spawn_coro_by_name_with_tier1(fn_name, args, host, self.tier1.as_deref())
+        self.spawn_coro_by_name_hotfix_aware(fn_name, args, host)
     }
 
     /// 启动一个 `IS_ASYNC` 函数的有界无栈协程。
@@ -906,20 +967,19 @@ impl Vm {
             .spawn_coro_with_tier1(fn_id, args, host, self.tier1.as_deref())
     }
 
-    /// 用外部宿主回传结果唤醒挂起中的协程。
+    /// 用外部宿主回传结果唤醒挂起中的协程（支持双槽热更路由）。
     pub fn resume_coro(
         &mut self,
         handle: CoroHandle,
         outcome: Result<HostVal, String>,
         host: &mut dyn AsyncHost,
     ) -> Result<CoroStep, VmTrapError> {
-        self.core
-            .resume_coro_with_tier1(handle, outcome, host, self.tier1.as_deref())
+        self.resume_coro_hotfix_aware(handle, outcome, host)
     }
 
-    /// 取消挂起中的协程并立即释放其帧池槽位与内存配额。
+    /// 取消挂起中的协程并立即释放其帧池槽位与内存配额（支持双槽热更路由）。
     pub fn cancel_coro(&mut self, handle: CoroHandle) -> bool {
-        self.core.cancel_coro(handle)
+        self.cancel_coro_hotfix_aware(handle)
     }
 }
 
@@ -980,6 +1040,8 @@ impl VmCore {
         let cold_mem = vec![0u8; config.max_cold_bytes];
         let reg_stack = vec![0u64; config.max_regs_total.saturating_add(256)];
 
+        let hot_heap = HotHeap::new(config.hot_heap_mode, config.max_hot_heap_bytes);
+
         Ok(Self {
             module,
             fast_fns,
@@ -1001,6 +1063,11 @@ impl VmCore {
             coro_pool: Vec::new(),
             coro_pool_bytes_used: 0,
             in_flight_coros: 0,
+            hot_heap,
+            active_hot_frames: Vec::new(),
+            in_hotfix_slot: false,
+            active_hotfix_epoch: 0,
+            root_hot_stack_slots: Vec::new(),
             hot_counters: if fn_cnt > 0 {
                 vec![0u64; fn_cnt]
             } else {
@@ -1093,14 +1160,176 @@ impl VmCore {
         self.fuel_remaining = fuel.unwrap_or(0);
     }
 
+    /// 查询 `std::hot` 隔离热堆统计快照。
+    pub fn hot_heap_stats(&self) -> HotHeapStats {
+        self.hot_heap.stats()
+    }
+
+    /// 为宿主持有的跨调用热句柄增加 Pin 计数（强校验句柄代际）。
+    pub fn pin_hot_root(&mut self, handle: u64) -> Result<(), VmTrap> {
+        self.hot_heap.pin_root(handle)
+    }
+
+    /// 解除热句柄 Pin 计数；无效或已归零返回 `false`。
+    pub fn unpin_hot_root(&mut self, handle: u64) -> bool {
+        let ok = self.hot_heap.unpin_root(handle);
+        self.maybe_reset_hot_arena_if_quiescent();
+        ok
+    }
+
+    /// 显式推进一轮热堆 GC（`full == true` 触发全量停顿回收）。
+    pub fn step_hot_gc(&mut self, full: bool) {
+        let roots = HotGcRoots {
+            module: self.module.module(),
+            in_hotfix_slot: self.in_hotfix_slot,
+            active_hot_frames: &self.active_hot_frames,
+            reg_stack: &self.reg_stack,
+            stack_mem: &self.stack_mem,
+            root_hot_stack_slots: &self.root_hot_stack_slots,
+            coro_pool: &self.coro_pool,
+            temp_roots: &[],
+        };
+        if full {
+            self.hot_heap.collect_full_with_roots(&roots);
+        } else {
+            self.hot_heap.step_gc_with_roots(&roots, true);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn maybe_reset_hot_arena_if_quiescent(&mut self) {
+        if self.call_depth == 0
+            && self.in_flight_coros == 0
+            && self.active_handler.is_none()
+            && self.hot_heap.pinned_count() == 0
+        {
+            self.hot_heap.reset_arena();
+        }
+    }
+
     /// 递归校核外部传入字节切片的布局不变量与内嵌字段精化区间（闭环 M-05）。
     pub(crate) fn validate_external_bytes(&self, lid: LayoutId, bytes: &[u8]) -> Result<(), VmTrap> {
-        validate_external_bytes_for_layouts(
-            &self.module.module().layouts,
-            self.strings.len(),
-            lid,
-            bytes,
-        )
+        let layouts = &self.module.module().layouts;
+        validate_external_bytes_for_layouts(layouts, self.strings.len(), lid, bytes)?;
+        if layouts.get(lid as usize).is_some_and(|l| l.contains_hot_handle()) {
+            self.validate_external_hot_handles_at(lid, bytes, 0)?;
+        }
+        Ok(())
+    }
+
+    fn validate_external_hot_handles_at(
+        &self,
+        lid: LayoutId,
+        buf: &[u8],
+        base: usize,
+    ) -> Result<(), VmTrap> {
+        let lay = &self.module.module().layouts[lid as usize];
+        if !lay.contains_hot_handle() {
+            return Ok(());
+        }
+        match &lay.kind {
+            LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
+                let h = u64::from_le_bytes(buf[base..base + 8].try_into().unwrap());
+                self.hot_heap.validate_handle(h, Some(lid))?;
+                Ok(())
+            }
+            LayoutKind::Struct { fields } => {
+                for f in fields {
+                    self.validate_external_hot_handles_at(
+                        f.layout_id,
+                        buf,
+                        base + f.offset as usize,
+                    )?;
+                }
+                Ok(())
+            }
+            LayoutKind::Enum {
+                tag_bytes,
+                payload_off,
+                variants,
+            } => {
+                let tag = match *tag_bytes {
+                    0 => 0usize,
+                    1 => buf[base] as usize,
+                    2 => u16::from_le_bytes([buf[base], buf[base + 1]]) as usize,
+                    _ => return Err(VmTrap::Unreachable),
+                };
+                if let Some(v) = variants.get(tag) {
+                    let pbase = base + *payload_off as usize;
+                    for f in &v.fields {
+                        self.validate_external_hot_handles_at(
+                            f.layout_id,
+                            buf,
+                            pbase + f.offset as usize,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            LayoutKind::Option {
+                payload_off,
+                some_layout,
+            } => {
+                if buf[base] == 1 {
+                    self.validate_external_hot_handles_at(
+                        *some_layout,
+                        buf,
+                        base + *payload_off as usize,
+                    )?;
+                }
+                Ok(())
+            }
+            LayoutKind::Result {
+                payload_off,
+                ok_layout,
+                err_layout,
+            } => {
+                let target = if buf[base] == 0 { *ok_layout } else { *err_layout };
+                self.validate_external_hot_handles_at(
+                    target,
+                    buf,
+                    base + *payload_off as usize,
+                )
+            }
+            LayoutKind::Array {
+                elem_layout,
+                cap,
+                stride,
+            } => {
+                for i in 0..(*cap as usize) {
+                    self.validate_external_hot_handles_at(
+                        *elem_layout,
+                        buf,
+                        base + i * (*stride as usize),
+                    )?;
+                }
+                Ok(())
+            }
+            LayoutKind::RingBuf {
+                elem_layout,
+                cap,
+                stride,
+                slots_off,
+            } => {
+                let head = u64::from_le_bytes(buf[base..base + 8].try_into().unwrap());
+                let len = u64::from_le_bytes(buf[base + 8..base + 16].try_into().unwrap());
+                let cap_u = *cap as u64;
+                for i in 0..len {
+                    let slot = (((head % cap_u) + i) % cap_u) as usize;
+                    self.validate_external_hot_handles_at(
+                        *elem_layout,
+                        buf,
+                        base + (*slots_off as usize) + slot * (*stride as usize),
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn read_scalar_i128_from_slice(kind: &LayoutKind, slice: &[u8]) -> Option<i128> {
@@ -1408,6 +1637,7 @@ impl VmCore {
         }
         let res = self.invoke_entry(fn_id, raw_args, host, tier1);
         self.reclaim_dynamic_strings_if_quiescent();
+        self.maybe_reset_hot_arena_if_quiescent();
         res
     }
 
@@ -1468,6 +1698,7 @@ impl VmCore {
 
         // 统计宿主侧逻辑实参数量（不含隐藏 sret，且 I128 占 2 槽算 1 参）；<= 16 槽零堆分配
         let saved_stack_top = self.stack_top;
+        let saved_root_hot_len = self.root_hot_stack_slots.len();
         let mut small_args = [0u64; 16];
         let mut small_len = 0usize;
         let mut heap_args: Vec<u64> = if pslots > 16 {
@@ -1491,13 +1722,21 @@ impl VmCore {
         let marshal_res: Result<(), VmTrapError> = (|| {
             let mut slot_i = 0usize;
             if has_sret {
-                let sret_lay = &self.module.module().layouts[sret_lid as usize];
-                let sz = sret_lay.size as usize;
-                let al = (sret_lay.align as usize).max(1);
+                let (sz, al, has_hot) = {
+                    let sret_lay = &self.module.module().layouts[sret_lid as usize];
+                    (
+                        sret_lay.size as usize,
+                        (sret_lay.align as usize).max(1),
+                        sret_lay.contains_hot_handle(),
+                    )
+                };
                 let off = self
                     .alloc_temp_stack(sz, al)
                     .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                 sret_stack_info = Some((off, sz));
+                if has_hot {
+                    self.root_hot_stack_slots.push((off, sret_lid));
+                }
                 push_marshaled!(encode_ptr(REGION_STACK, off));
                 slot_i = 1;
             }
@@ -1562,12 +1801,17 @@ impl VmCore {
                         let b = self
                             .marshal_host_val_to_layout(lid, hv)
                             .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-                        let align =
-                            (self.module.module().layouts[lid as usize].align as usize).max(1);
+                        let (align, has_hot) = {
+                            let lay = &self.module.module().layouts[lid as usize];
+                            ((lay.align as usize).max(1), lay.contains_hot_handle())
+                        };
                         let off = self
                             .alloc_temp_stack(b.len(), align)
                             .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                         self.stack_mem[off..off + b.len()].copy_from_slice(&b);
+                        if has_hot {
+                            self.root_hot_stack_slots.push((off, lid));
+                        }
                         push_marshaled!(encode_ptr(REGION_STACK, off));
                         slot_i += 1;
                     }
@@ -1579,11 +1823,11 @@ impl VmCore {
                             data,
                         }),
                     ) => {
-                        let (el_size, el_align, exp_stride) = {
+                        let (el_size, el_align, exp_stride, el_has_hot) = {
                             let el = &self.module.module().layouts[elid as usize];
                             let al = (el.align as usize).max(1);
                             let st = align_up_usize(el.size as usize, al).unwrap_or(0);
-                            (el.size as usize, al, st)
+                            (el.size as usize, al, st, el.contains_hot_handle())
                         };
                         if *elem_stride != exp_stride || data.len() != len.saturating_mul(exp_stride)
                         {
@@ -1601,6 +1845,11 @@ impl VmCore {
                             .alloc_temp_stack(data.len(), el_align)
                             .map_err(|t| VmTrapError::new(t, Vec::new()))?;
                         self.stack_mem[off..off + data.len()].copy_from_slice(data);
+                        if el_has_hot {
+                            for i in 0..*len {
+                                self.root_hot_stack_slots.push((off + i * exp_stride, elid));
+                            }
+                        }
                         push_marshaled!(encode_slice(REGION_STACK, *len, off));
                         slot_i += 1;
                     }
@@ -1632,8 +1881,10 @@ impl VmCore {
         })();
 
         if let Err(e) = marshal_res {
+            self.root_hot_stack_slots.truncate(saved_root_hot_len);
             self.stack_top = saved_stack_top;
             self.reclaim_dynamic_strings_if_quiescent();
+            self.maybe_reset_hot_arena_if_quiescent();
             return Err(e);
         }
 
@@ -1664,8 +1915,10 @@ impl VmCore {
             }
             Err(e) => Err(e),
         };
+        self.root_hot_stack_slots.truncate(saved_root_hot_len);
         self.stack_top = saved_stack_top;
         self.reclaim_dynamic_strings_if_quiescent();
+        self.maybe_reset_hot_arena_if_quiescent();
         out
     }
 
@@ -1695,6 +1948,12 @@ impl VmCore {
             (RegTy::U32, HostVal::U32(v)) => Ok(*v as u64),
             (RegTy::U64, HostVal::U64(v)) => Ok(*v),
             (RegTy::Str, HostVal::Str(s)) => Ok(self.intern_dynamic_str(s)),
+            (RegTy::HotHandle(lid), HostVal::HotHandle(h)) => {
+                self.hot_heap
+                    .validate_handle(*h, Some(lid))
+                    .map_err(|t| format!("{t:?}"))?;
+                Ok(*h)
+            }
             _ => Err(format!("scalar arg type mismatch (expected {rt:?}, got {hv:?})")),
         }
     }
@@ -1720,6 +1979,10 @@ impl VmCore {
                     .clone();
                 Ok(HostVal::Str(s))
             }
+            (RegTy::HotHandle(lid), RawRet::Val(h)) => {
+                self.hot_heap.validate_handle(h, Some(lid))?;
+                Ok(HostVal::HotHandle(h))
+            }
             _ => Err(VmTrap::Unreachable),
         }
     }
@@ -1738,6 +2001,23 @@ impl VmCore {
 
     /// 受配额保护的运行期动态字符串驻留（防 `StrConcat`/`Debug`/`Json` 循环 OOM）。
     pub(crate) fn intern_dynamic_str_checked(&mut self, s: String) -> Result<u64, VmTrap> {
+        Self::intern_dynamic_str_checked_parts(
+            &mut self.strings,
+            self.const_string_count,
+            &mut self.dynamic_str_bytes,
+            &mut self.stats,
+            s,
+        )
+    }
+
+    /// 供分字段借用路径直接调用的受配额动态字符串驻留辅助。
+    pub(crate) fn intern_dynamic_str_checked_parts(
+        strings: &mut Vec<String>,
+        const_string_count: usize,
+        dynamic_str_bytes: &mut usize,
+        stats: &mut VmStats,
+        s: String,
+    ) -> Result<u64, VmTrap> {
         const MAX_DYNAMIC_STRINGS: usize = 1_000_000;
         const MAX_DYNAMIC_STR_BYTES: usize = 64 * 1024 * 1024;
         if s.is_empty() {
@@ -1750,18 +2030,18 @@ impl VmCore {
                 crate::derive_codec::MAX_SINGLE_STR_BYTES
             )));
         }
-        let dyn_count = self.strings.len().saturating_sub(self.const_string_count);
+        let dyn_count = strings.len().saturating_sub(const_string_count);
         if dyn_count >= MAX_DYNAMIC_STRINGS
-            || self.dynamic_str_bytes.saturating_add(s.len()) > MAX_DYNAMIC_STR_BYTES
+            || dynamic_str_bytes.saturating_add(s.len()) > MAX_DYNAMIC_STR_BYTES
         {
             return Err(VmTrap::HostError(
                 "string arena limit exceeded".to_string(),
             ));
         }
-        let h = self.strings.len() as u64;
-        self.dynamic_str_bytes = self.dynamic_str_bytes.saturating_add(s.len());
-        self.strings.push(s);
-        self.stats.dynamic_str_allocs = self.stats.dynamic_str_allocs.saturating_add(1);
+        let h = strings.len() as u64;
+        *dynamic_str_bytes = dynamic_str_bytes.saturating_add(s.len());
+        strings.push(s);
+        stats.dynamic_str_allocs = stats.dynamic_str_allocs.saturating_add(1);
         Ok(h)
     }
 
@@ -1919,6 +2199,15 @@ impl VmCore {
         }
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
+        let saved_hot_frames_len = self.active_hot_frames.len();
+        if self.fast_fns[f_idx].uses_hot_handles {
+            self.active_hot_frames.push(ActiveHotFrame {
+                is_hotfix_slot: self.in_hotfix_slot,
+                fn_id: f_idx,
+                reg_base: saved_reg_top,
+                frame_base,
+            });
+        }
         let res = self.exec_frame_wide(
             f_idx,
             saved_reg_top,
@@ -1929,6 +2218,7 @@ impl VmCore {
             host,
             tier1,
         );
+        self.active_hot_frames.truncate(saved_hot_frames_len);
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
@@ -2017,6 +2307,15 @@ impl VmCore {
 
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
+        let saved_hot_frames_len = self.active_hot_frames.len();
+        if self.fast_fns[f_idx].uses_hot_handles {
+            self.active_hot_frames.push(ActiveHotFrame {
+                is_hotfix_slot: self.in_hotfix_slot,
+                fn_id: f_idx,
+                reg_base: saved_reg_top,
+                frame_base,
+            });
+        }
         let res = if num_regs <= 256 {
             self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host, tier1)
         } else {
@@ -2033,6 +2332,7 @@ impl VmCore {
             .map_err(Box::new)
         };
 
+        self.active_hot_frames.truncate(saved_hot_frames_len);
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
@@ -3224,6 +3524,9 @@ impl VmCore {
                     return Ok(RawRet::Void);
                 }
                 _ => {
+                    if CHECK_FUEL && (0xB0..=0xBB).contains(&op) {
+                        self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
+                    }
                     self.exec_cold_op_at(f_idx, reg_base, frame_base, host, tier1, op, ins, pc)?;
                     code = &self.module.module().functions[f_idx].code;
                     meta = &self.fast_fns[f_idx].meta;
@@ -3400,6 +3703,15 @@ impl VmCore {
         }
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
+        let saved_hot_frames_len = self.active_hot_frames.len();
+        if self.fast_fns[f_idx].uses_hot_handles {
+            self.active_hot_frames.push(ActiveHotFrame {
+                is_hotfix_slot: self.in_hotfix_slot,
+                fn_id: f_idx,
+                reg_base: saved_reg_top,
+                frame_base,
+            });
+        }
         let res = if !track_stats && num_regs <= 256 {
             if check_fuel {
                 self.exec_frame_fast::<true>(f_idx, saved_reg_top, frame_base, host, tier1)
@@ -3420,6 +3732,7 @@ impl VmCore {
                 tier1,
             )
         };
+        self.active_hot_frames.truncate(saved_hot_frames_len);
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
@@ -3514,6 +3827,15 @@ impl VmCore {
 
         let saved_handler_len = self.handler_nodes.len();
         let saved_active_handler = self.active_handler;
+        let saved_hot_frames_len = self.active_hot_frames.len();
+        if self.fast_fns[f_idx].uses_hot_handles {
+            self.active_hot_frames.push(ActiveHotFrame {
+                is_hotfix_slot: self.in_hotfix_slot,
+                fn_id: f_idx,
+                reg_base: saved_reg_top,
+                frame_base,
+            });
+        }
         let res = if num_regs <= 256 {
             self.exec_frame_fast::<CHECK_FUEL>(f_idx, saved_reg_top, frame_base, host, tier1)
         } else {
@@ -3530,6 +3852,7 @@ impl VmCore {
             .map_err(Box::new)
         };
 
+        self.active_hot_frames.truncate(saved_hot_frames_len);
         self.call_depth -= 1;
         self.reg_top = saved_reg_top;
         self.stack_top = saved_stack_top;
@@ -3719,6 +4042,12 @@ impl VmCore {
                     host_args.push(self.unmarshal_layout_to_host_val(lid, data)?);
                     k += 1;
                 }
+                RegTy::HotHandle(lid) => {
+                    let h = get_r(r)?;
+                    self.hot_heap.validate_handle(h, Some(lid))?;
+                    host_args.push(HostVal::HotHandle(h));
+                    k += 1;
+                }
                 RegTy::Slice(elid) => {
                     let (reg, len, off) = decode_slice(get_r(r)?)?;
                     let el = &self.module.module().layouts[elid as usize];
@@ -3726,7 +4055,7 @@ impl VmCore {
                         .ok_or(VmTrap::Unreachable)?;
                     let total = len.checked_mul(stride).ok_or(VmTrap::Unreachable)?;
                     let data = self.mem_read(reg, off, total)?;
-                    if el.contains_str() {
+                    if el.contains_str() || el.contains_hot_handle() {
                         let esz = el.size as usize;
                         let mut items = Vec::with_capacity(len);
                         for i in 0..len {
@@ -3882,7 +4211,12 @@ impl VmCore {
             LayoutKind::Int(IntWidth::I64)
             | LayoutKind::Fixed { .. }
             | LayoutKind::Bps
-            | LayoutKind::Int(IntWidth::U64) => {
+            | LayoutKind::Int(IntWidth::U64)
+            | LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
                 let b = self.mem_read(region, off, 8)?;
                 Ok((
                     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
@@ -3951,7 +4285,12 @@ impl VmCore {
             }
             LayoutKind::Int(IntWidth::I64 | IntWidth::U64)
             | LayoutKind::Fixed { .. }
-            | LayoutKind::Bps => {
+            | LayoutKind::Bps
+            | LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
                 self.mem_write(region, off, 8)?
                     .copy_from_slice(&lo.to_le_bytes());
                 Ok(())
@@ -4229,6 +4568,19 @@ impl VmCore {
                 let fa1 = off_a.checked_add(16).ok_or(VmTrap::Unreachable)?;
                 let fb1 = off_b.checked_add(16).ok_or(VmTrap::Unreachable)?;
                 self.agg_eq_at(*str_layout, reg_a, fa1, reg_b, fb1)
+            }
+            LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
+                let sa = self.mem_read(reg_a, off_a, 8)?;
+                let sb = self.mem_read(reg_b, off_b, 8)?;
+                let ha = u64::from_le_bytes(sa[0..8].try_into().unwrap());
+                let hb = u64::from_le_bytes(sb[0..8].try_into().unwrap());
+                let mut work = 0usize;
+                self.hot_heap
+                    .hot_eq(&self.module.module().layouts, ha, hb, 0, &mut work)
             }
         }
     }
@@ -4523,6 +4875,9 @@ impl FrameCtx<'_> {
                 }
                 0xA4 => return Ok(RawRet::Void),
                 _ => {
+                    if check_fuel && (0xB0..=0xBB).contains(&op) {
+                        self.charge_fuel(&mut since_safepoint, pc)?;
+                    }
                     self.exec_non_branch_op(op, ins, pc, num_regs)?;
                     pc += 1;
                 }
@@ -5701,6 +6056,402 @@ impl FrameCtx<'_> {
                 }
             }
 
+            // ---- `std::hot` 隔离托管堆指令（v0.4: 0xB0..=0xBB） ----
+            Opcode::HotNew => {
+                let (sub, dst, a, _b) = dec_rrr(ins);
+                let kind = HotNewKind::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let dst_lid = self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                    .hot_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                // 仅按构造子种类判定是否消费源寄存器 `a`（`r0` 亦为合法入参寄存器）。
+                let has_arg = matches!(
+                    kind,
+                    HotNewKind::StrBufWithCap
+                        | HotNewKind::StrBufFromStr
+                        | HotNewKind::ListWithCap
+                        | HotNewKind::JsonBool
+                        | HotNewKind::JsonInt
+                        | HotNewKind::JsonStr
+                );
+                let a_val = if has_arg {
+                    self.get_reg_wide(a, num_regs, pc)?
+                } else {
+                    0
+                };
+                let out = self
+                    .vm
+                    .jit_hot_heap_op(op, sub, dst_lid, &[a_val])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, out, num_regs, pc)
+            }
+            Opcode::HotClone => {
+                let (aux, dst, src, _b) = dec_rrr(ins);
+                let src_h = self.get_reg_wide(src, num_regs, pc)?;
+                let out = self
+                    .vm
+                    .jit_hot_heap_op(op, aux, 0, &[src_h])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, out, num_regs, pc)
+            }
+            Opcode::HotCloneAgg => {
+                let (aux, dst_ptr, src_ptr, _b) = dec_rrr(ins);
+                let dst_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                    [dst_ptr as usize]
+                    .ptr_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let dp = self.get_reg_wide(dst_ptr, num_regs, pc)?;
+                let sp = self.get_reg_wide(src_ptr, num_regs, pc)?;
+                let _ = self
+                    .vm
+                    .jit_hot_heap_op(op, aux, dst_lid, &[dp, sp])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                Ok(())
+            }
+            Opcode::HotLen => {
+                let (aux, dst, handle, _b) = dec_rrr(ins);
+                let h = self.get_reg_wide(handle, num_regs, pc)?;
+                let out = self
+                    .vm
+                    .jit_hot_heap_op(op, aux, 0, &[h])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, out, num_regs, pc)
+            }
+            Opcode::HotClear => {
+                let (aux, _dst, handle, _b) = dec_rrr(ins);
+                let h = self.get_reg_wide(handle, num_regs, pc)?;
+                let _ = self
+                    .vm
+                    .jit_hot_heap_op(op, aux, 0, &[h])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                Ok(())
+            }
+            Opcode::HotStrBufOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                let sop = HotStrBufOp::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let h = self.get_reg_wide(handle, num_regs, pc)?;
+                match sop {
+                    HotStrBufOp::PushStr | HotStrBufOp::PushByte => {
+                        let av = self.get_reg_wide(arg, num_regs, pc)?;
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, 0, &[h, av])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotStrBufOp::AsStr => {
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, 0, &[h])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                }
+            }
+            Opcode::HotListOp => {
+                let (sub, dst_or_val, handle, arg) = dec_rrr(ins);
+                let lop = HotListOp::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let hlid = self.vm.module.module().functions[self.f_idx].reg_types[handle as usize]
+                    .hot_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let elem_lid = match self.vm.module.module().layouts.get(hlid as usize).map(|l| &l.kind) {
+                    Some(&LayoutKind::HotList { elem_layout }) => elem_layout,
+                    _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                };
+                let elem_is_i128 = matches!(
+                    self.vm.module.module().layouts.get(elem_lid as usize).map(|l| &l.kind),
+                    Some(LayoutKind::Int(IntWidth::I128))
+                );
+                let elem_is_unit = matches!(
+                    self.vm.module.module().layouts.get(elem_lid as usize).map(|l| &l.kind),
+                    Some(LayoutKind::Unit)
+                );
+                let h = self.get_reg_wide(handle, num_regs, pc)?;
+                match lop {
+                    HotListOp::Push => {
+                        let lo = if elem_is_unit {
+                            0
+                        } else {
+                            self.get_reg_wide(arg, num_regs, pc)?
+                        };
+                        let hi = if elem_is_i128 {
+                            self.get_reg_wide(arg + 1, num_regs, pc)?
+                        } else {
+                            0
+                        };
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, hlid, &[h, lo, hi])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotListOp::Pop => {
+                        let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst_or_val as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst_or_val, num_regs, pc)?;
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, opt_lid, &[dp, h])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotListOp::Get => {
+                        let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst_or_val as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst_or_val, num_regs, pc)?;
+                        let idx = self.get_reg_wide(arg, num_regs, pc)?;
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, opt_lid, &[dp, h, idx])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotListOp::Set => {
+                        let idx = self.get_reg_wide(arg, num_regs, pc)?;
+                        let lo = if elem_is_unit {
+                            0
+                        } else {
+                            self.get_reg_wide(arg + 1, num_regs, pc)?
+                        };
+                        let hi = if elem_is_i128 {
+                            self.get_reg_wide(arg + 2, num_regs, pc)?
+                        } else {
+                            0
+                        };
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, hlid, &[h, idx, lo, hi])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst_or_val, out, num_regs, pc)
+                    }
+                }
+            }
+            Opcode::HotMapOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                let mop = HotMapOp::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let hlid = self.vm.module.module().functions[self.f_idx].reg_types[handle as usize]
+                    .hot_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let (key_lid, val_lid) = match self.vm.module.module().layouts.get(hlid as usize).map(|l| &l.kind) {
+                    Some(&LayoutKind::HotMap { key_layout, val_layout }) => (key_layout, val_layout),
+                    _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                };
+                let (k_slots, k_i128) = match self.vm.module.module().layouts.get(key_lid as usize).map(|l| &l.kind) {
+                    Some(LayoutKind::Unit) => (0u16, false),
+                    Some(LayoutKind::Int(IntWidth::I128)) => (2u16, true),
+                    Some(_) => (1u16, false),
+                    None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                };
+                let (v_slots, v_i128) = match self.vm.module.module().layouts.get(val_lid as usize).map(|l| &l.kind) {
+                    Some(LayoutKind::Unit) => (0u16, false),
+                    Some(LayoutKind::Int(IntWidth::I128)) => (2u16, true),
+                    Some(_) => (1u16, false),
+                    None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                };
+                let h = self.get_reg_wide(handle, num_regs, pc)?;
+                match mop {
+                    HotMapOp::Insert => {
+                        let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst, num_regs, pc)?;
+                        let k_lo = if k_slots > 0 { self.get_reg_wide(arg, num_regs, pc)? } else { 0 };
+                        let k_hi = if k_i128 { self.get_reg_wide(arg + 1, num_regs, pc)? } else { 0 };
+                        let v_base = arg + k_slots;
+                        let v_lo = if v_slots > 0 { self.get_reg_wide(v_base, num_regs, pc)? } else { 0 };
+                        let v_hi = if v_i128 { self.get_reg_wide(v_base + 1, num_regs, pc)? } else { 0 };
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, opt_lid, &[dp, h, k_lo, k_hi, v_lo, v_hi])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotMapOp::Get | HotMapOp::Remove => {
+                        let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst, num_regs, pc)?;
+                        let k_lo = if k_slots > 0 { self.get_reg_wide(arg, num_regs, pc)? } else { 0 };
+                        let k_hi = if k_i128 { self.get_reg_wide(arg + 1, num_regs, pc)? } else { 0 };
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, opt_lid, &[dp, h, k_lo, k_hi])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotMapOp::ContainsKey => {
+                        let k_lo = if k_slots > 0 { self.get_reg_wide(arg, num_regs, pc)? } else { 0 };
+                        let k_hi = if k_i128 { self.get_reg_wide(arg + 1, num_regs, pc)? } else { 0 };
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, hlid, &[h, k_lo, k_hi])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                    HotMapOp::Keys => {
+                        let dst_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .hot_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, dst_lid, &[h])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                }
+            }
+            Opcode::HotSetOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                let sop = HotSetOp::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let hlid = self.vm.module.module().functions[self.f_idx].reg_types[handle as usize]
+                    .hot_layout()
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let elem_lid = match self.vm.module.module().layouts.get(hlid as usize).map(|l| &l.kind) {
+                    Some(&LayoutKind::HotSet { elem_layout }) => elem_layout,
+                    _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                };
+                let (e_slots, e_i128) = match self.vm.module.module().layouts.get(elem_lid as usize).map(|l| &l.kind) {
+                    Some(LayoutKind::Unit) => (0u16, false),
+                    Some(LayoutKind::Int(IntWidth::I128)) => (2u16, true),
+                    Some(_) => (1u16, false),
+                    None => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                };
+                let h = self.get_reg_wide(handle, num_regs, pc)?;
+                match sop {
+                    HotSetOp::Insert | HotSetOp::Contains | HotSetOp::Remove => {
+                        let e_lo = if e_slots > 0 { self.get_reg_wide(arg, num_regs, pc)? } else { 0 };
+                        let e_hi = if e_i128 { self.get_reg_wide(arg + 1, num_regs, pc)? } else { 0 };
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, hlid, &[h, e_lo, e_hi])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                    HotSetOp::ToList => {
+                        let dst_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .hot_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, dst_lid, &[h])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                }
+            }
+            Opcode::HotJsonOp => {
+                let (sub, dst, handle_or_str, arg) = dec_rrr(ins);
+                let jop = HotJsonOp::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let v0 = self.get_reg_wide(handle_or_str, num_regs, pc)?;
+                match jop {
+                    HotJsonOp::Parse | HotJsonOp::DecimalStr => {
+                        let res_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst, num_regs, pc)?;
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, res_lid, &[v0, dp])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotJsonOp::Stringify | HotJsonOp::IsNull => {
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, 0, &[v0])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                    HotJsonOp::AsBool
+                    | HotJsonOp::AsI64
+                    | HotJsonOp::AsDecimalStr
+                    | HotJsonOp::AsStr => {
+                        let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst, num_regs, pc)?;
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, opt_lid, &[dp, v0])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotJsonOp::GetIndex | HotJsonOp::GetField => {
+                        let opt_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .ptr_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let dp = self.get_reg_wide(dst, num_regs, pc)?;
+                        let av = self.get_reg_wide(arg, num_regs, pc)?;
+                        let _ = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, opt_lid, &[dp, v0, av])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        Ok(())
+                    }
+                    HotJsonOp::Push | HotJsonOp::RemoveField => {
+                        let av = self.get_reg_wide(arg, num_regs, pc)?;
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, 0, &[v0, av])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                    HotJsonOp::SetField => {
+                        let k = self.get_reg_wide(arg, num_regs, pc)?;
+                        let v = self.get_reg_wide(arg + 1, num_regs, pc)?;
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, 0, &[v0, k, v])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                    HotJsonOp::Keys => {
+                        let dst_lid = self.vm.module.module().functions[self.f_idx].reg_types
+                            [dst as usize]
+                            .hot_layout()
+                            .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                        let out = self
+                            .vm
+                            .jit_hot_heap_op(op, sub, dst_lid, &[v0])
+                            .map_err(|t| self.wrap_trap(t, pc))?;
+                        self.set_reg_wide(dst, out, num_regs, pc)
+                    }
+                }
+            }
+            Opcode::HotEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let ha = self.get_reg_wide(a, num_regs, pc)?;
+                let hb = self.get_reg_wide(b, num_regs, pc)?;
+                let out = self
+                    .vm
+                    .jit_hot_heap_op(op, aux, 0, &[ha, hb])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                self.set_reg_wide(dst, out, num_regs, pc)
+            }
+            Opcode::HotGcSafepoint => {
+                let _ = self
+                    .vm
+                    .jit_hot_heap_op(op, 0, 0, &[])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                Ok(())
+            }
+
             // ---- 效应调用、词法处理器与陷阱 ----
             Opcode::EffectCall => self.exec_effect_call(ins, pc, num_regs),
             Opcode::PushHandler => {
@@ -6783,6 +7534,17 @@ fn validate_external_bytes_at_for_layouts(
                     buf,
                     base + 16,
                 )?;
+            }
+            Ok(())
+        }
+        LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
+            let h = u64::from_le_bytes(slice[0..8].try_into().unwrap());
+            if h == 0 || (h >> 32) == 0 {
+                return Err(VmTrap::HostError(format!("invalid HotHandle {h:#x}")));
             }
             Ok(())
         }

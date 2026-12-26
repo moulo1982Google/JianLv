@@ -262,7 +262,7 @@ E_ENSURES_MOVED_PARAM.msg = 后置契约 `ensures` 引用了在函数体执行�
 
 # .jbc 字节码校验器诊断
 E_JBC_BAD_MAGIC.msg = 无效的 `.jbc` 文件魔数（期望 `JBC\0`）
-E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1 / 0.2 / 0.3）
+E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1 / 0.2 / 0.3 / 0.4）
 E_JBC_TRUNCATED.msg = `.jbc` 字节码容器截断、段边界不合法或存在尾部冗余字节：{detail}
 E_JBC_BAD_CHECKSUM.msg = `.jbc` 负载 SHA-256 校验和不匹配，字节码可能已损坏或被篡改
 E_JBC_LIMIT_EXCEEDED.msg = `.jbc` 超出安全资源配额上限：{detail}
@@ -381,3 +381,23 @@ ui.fmt_check_failed = 存在未按规范格式化的文件（共 {count} 个）�
 ui.fmt_no_files = 未在 '{path}' 找到任何 `.jian` 源文件
 ui.fmt_read_failed = 读取文件 '{path}' 失败
 ui.fmt_write_failed = 写回文件 '{path}' 失败：{err}
+
+# Step 4: std::hot 隔离容器、热更包安全校验、双槽热更与热堆运行期配额
+E_STD_HOT_REQUIRES_HOTFIX.msg = 仅限热更模块（`hotfix module;`）导入或使用 `std::hot` 容器类型（位于 `{path}`）
+E_STD_HOT_FORBIDDEN_ELEM.msg = 禁止在 `{container}` 中持有或嵌套冷态/视图/借用类型 '{ty}'
+E_STD_HOT_UNHASHABLE_KEY.msg = {container} 键/元素类型 '{ty}' 不满足可哈希与可判等值约束
+E_STD_HOT_FORBIDDEN_IN_PURE.msg = 纯计算或编译期上下文 '{context}' 禁止使用 `std::hot` 托管容器
+E_JBC_HOT_HANDLE_FORBIDDEN.msg = `.jbc` 字节码非法持有或操作 `std::hot` 托管句柄：{detail}
+E_HOTFIX_INVALID_PACK.msg = 无效或损坏的 `.jhf` 热更包：{detail}
+E_HOTFIX_SIGNATURE_INVALID.msg = 热更包 Ed25519 签名校验失败或未签名被安全策略拒绝：{detail}
+E_HOTFIX_VERSION_DOWNGRADE.msg = 拒绝热更版本回放或降级：发现版本 {found} <= 已记录最高版本 {highest}
+E_HOTFIX_SHADOWS_COLD_FN.msg = 热更包导出函数 '{name}' 非法遮蔽了冷核基线函数
+E_HOTFIX_ABI_INCOMPATIBLE.msg = 热更包与基线应用 ABI 不兼容：{detail}
+E_HOTFIX_DRAIN_PENDING.msg = 热更提交被安全点排空闸门拒绝：{detail}
+E_VM_HOT_HEAP_OOM.msg = 热更隔离托管堆配额耗尽：{detail}
+ui.hotfix_keygen_ok = 已生成 Ed25519 密钥对：私钥 {key_path}，公钥 {pub_path}
+ui.hotfix_build_ok = 已构建热更包 rev={rev}：{out}
+ui.hotfix_verify_ok = 通过：热更包 {path} 校验成功（rev={rev}）
+ui.hotfix_err_missing_rev = 构建热更包必须通过 --rev <N> 指定大于 0 的单调版本号
+ui.hotfix_err_invalid_keyfile = 密钥或公钥文件 '{path}' 格式非法：{detail}
+ui.hotfix_err_pubkey_override = 单文件可执行体已内嵌授信公钥，禁止使用 --hotfix-pubkey 覆写

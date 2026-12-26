@@ -7,8 +7,8 @@ use jian_vm::jit_hook::NativePcSpan;
 use jian_vm::sha256::sha256_bytes;
 
 pub const JIAN_AOT_MAGIC: [u8; 12] = *b"JIAN_AOT_V1\0";
-/// 当前 AOT 运行时 ABI 版本号（v2：Step 3B `JitRtTable` 扩展至 17 槽）。
-pub const JIAN_AOT_ABI_VERSION: u32 = 2;
+/// 当前 AOT 运行时 ABI 版本号（v3：Step 4 `JitRtTable` 扩展至 18 槽）。
+pub const JIAN_AOT_ABI_VERSION: u32 = 3;
 pub const MIN_AOT_OBJ_BYTES: usize = 64;
 pub const MAX_AOT_OBJ_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_AOT_TOTAL_BYTES: usize = 128 * 1024 * 1024;

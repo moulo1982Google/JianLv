@@ -378,7 +378,7 @@ pub struct ActiveHotfixSlot {
 | 02 | 魔数篡改（`JIAN_HTF_V2\0`） | 解包层 `E_HOTFIX_INVALID_PACK` |
 | 03 | 未知 `format_ver = 99` | 解包层 `E_HOTFIX_INVALID_PACK` |
 | 04 | `hotfix_rev = 0`（非法零版本） | 解包层 `E_HOTFIX_INVALID_PACK` |
-| 05 | `min_host_abi = 999`（超宿主能力） | 解包层 `E_HOTFIX_INVALID_PACK` |
+| 05 | `min_host_abi = 999`（超宿主能力） | ABI 层 `E_HOTFIX_ABI_INCOMPATIBLE` |
 | 06 | 非零保留位 `flags = 1` | 解包层 `E_HOTFIX_INVALID_PACK` |
 | 07 | 尾部 SHA-256 翻转 1 bit | 解包层 `E_HOTFIX_INVALID_PACK` |
 | 08 | 合法包末尾追加 1 字节垃圾并重算 SHA-256 | 解包层 `E_HOTFIX_INVALID_PACK` |

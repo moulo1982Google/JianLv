@@ -11,7 +11,6 @@ use jian_core::std_host::{
 };
 use jian_core::{validate_jbc_runnable_main, VmRunError};
 use jian_vm::diag::{Diagnostic, Span};
-use jian_vm::jbc::fn_flags;
 use jian_vm::jbc_verify::{verify_jbc_bytes, VerifiedModule};
 use jian_vm::jit_hook::{ExecutionTier, Tier1Engine};
 use jian_vm::sha256::sha256_bytes;
@@ -599,28 +598,66 @@ pub fn run_verified_with_host_loop_and_tier1(
     wal_mode: &WalMode,
     tier1: Option<(Box<dyn Tier1Engine>, ExecutionTier)>,
 ) -> Result<i64, VmRunError> {
-    let entry_fn_id = verified.module().entry_fn_id;
-    let entry_is_async = (verified.module().functions[entry_fn_id as usize].fn_flags
-        & fn_flags::IS_ASYNC)
-        != 0;
     let cold_schema_hash = verified.module().cold_schema_hash;
-
     let mut vm = Vm::new(verified, config).map_err(|d| VmRunError::Diagnostics(vec![*d]))?;
     if let Some((engine, tier)) = tier1 {
         vm.attach_tier1(engine, tier);
     }
+    run_vm_with_host_loop(
+        file,
+        &mut vm,
+        jbc_sha256,
+        cold_schema_hash,
+        std_host,
+        wal_mode,
+        None,
+    )
+}
+
+/// 在已配置（含可选已提交热更槽）的 `Vm` 实例上执行统一同步/异步 `HostLoop` 与可选健康就绪回调。
+pub fn run_vm_with_host_loop(
+    file: &str,
+    vm: &mut Vm,
+    jbc_sha256: [u8; 32],
+    cold_schema_hash: [u8; 32],
+    std_host: &mut StdHost,
+    wal_mode: &WalMode,
+    mut on_healthy: Option<&mut dyn FnMut() -> Result<(), String>>,
+) -> Result<i64, VmRunError> {
+    let entry_is_async = vm.main_is_async();
+
+    let notify_healthy = |cb_opt: &mut Option<&mut dyn FnMut() -> Result<(), String>>| -> Result<(), VmRunError> {
+        if let Some(cb) = cb_opt.as_deref_mut() {
+            cb().map_err(|msg| {
+                VmRunError::Diagnostics(vec![Diagnostic::error_key(
+                    "E_HOTFIX_INVALID_PACK",
+                    "E_HOTFIX_INVALID_PACK.msg",
+                    file,
+                    Span::new(1, 1, 1),
+                )
+                .with_arg("detail", msg)])
+            })?;
+        }
+        Ok(())
+    };
 
     match wal_mode {
         WalMode::None => {
             if !entry_is_async {
-                return vm.run_main(std_host).map_err(VmRunError::Trap);
+                let code = vm.run_main(std_host).map_err(VmRunError::Trap)?;
+                notify_healthy(&mut on_healthy)?;
+                return Ok(code);
             }
-            let mut step = vm
-                .spawn_coro(entry_fn_id, &[], std_host)
-                .map_err(VmRunError::Trap)?;
+            let mut step = vm.spawn_main_coro(std_host).map_err(VmRunError::Trap)?;
+            let mut marked = false;
             loop {
                 match step {
-                    CoroStep::Ready(HostVal::I64(code)) => return Ok(code),
+                    CoroStep::Ready(HostVal::I64(code)) => {
+                        if !marked {
+                            notify_healthy(&mut on_healthy)?;
+                        }
+                        return Ok(code);
+                    }
                     CoroStep::Ready(other) => {
                         return Err(VmRunError::Diagnostics(vec![Diagnostic::error_key(
                             "E_INVALID_MAIN",
@@ -631,6 +668,10 @@ pub fn run_verified_with_host_loop_and_tier1(
                         .with_arg("detail", format!("{other:?}"))]));
                     }
                     CoroStep::Pending { coro, wait_token } => {
+                        if !marked {
+                            notify_healthy(&mut on_healthy)?;
+                            marked = true;
+                        }
                         let outcome = std_host.wait_for_token(wait_token);
                         step = vm
                             .resume_coro(coro, outcome, std_host)
@@ -642,14 +683,22 @@ pub fn run_verified_with_host_loop_and_tier1(
         WalMode::Record(wal_path) => {
             let mut recorder = WalRecorder::new(std_host, jbc_sha256, cold_schema_hash);
             let exit_code = if !entry_is_async {
-                vm.run_main(&mut recorder).map_err(VmRunError::Trap)?
+                let code = vm.run_main(&mut recorder).map_err(VmRunError::Trap)?;
+                notify_healthy(&mut on_healthy)?;
+                code
             } else {
                 let mut step = vm
-                    .spawn_coro(entry_fn_id, &[], &mut recorder)
+                    .spawn_main_coro(&mut recorder)
                     .map_err(VmRunError::Trap)?;
+                let mut marked = false;
                 loop {
                     match step {
-                        CoroStep::Ready(HostVal::I64(code)) => break code,
+                        CoroStep::Ready(HostVal::I64(code)) => {
+                            if !marked {
+                                notify_healthy(&mut on_healthy)?;
+                            }
+                            break code;
+                        }
                         CoroStep::Ready(_) => {
                             return Err(VmRunError::Diagnostics(vec![Diagnostic::error_key(
                                 "E_INVALID_MAIN",
@@ -659,6 +708,10 @@ pub fn run_verified_with_host_loop_and_tier1(
                             )]));
                         }
                         CoroStep::Pending { coro, wait_token } => {
+                            if !marked {
+                                notify_healthy(&mut on_healthy)?;
+                                marked = true;
+                            }
                             let outcome = recorder.inner_mut().wait_for_token(wait_token);
                             recorder.record_async_resume(wait_token, &outcome);
                             step = vm
@@ -692,7 +745,10 @@ pub fn run_verified_with_host_loop_and_tier1(
                 .map_err(|e| VmRunError::Diagnostics(vec![e.to_diagnostic(&wal_disp)]))?;
             let exit_code = if !entry_is_async {
                 match vm.run_main(&mut replayer) {
-                    Ok(code) => code,
+                    Ok(code) => {
+                        notify_healthy(&mut on_healthy)?;
+                        code
+                    }
                     Err(trap) => {
                         if let Some(we) = replayer.take_error() {
                             return Err(VmRunError::Diagnostics(vec![we.to_diagnostic(&wal_disp)]));
@@ -701,7 +757,7 @@ pub fn run_verified_with_host_loop_and_tier1(
                     }
                 }
             } else {
-                let mut step = match vm.spawn_coro(entry_fn_id, &[], &mut replayer) {
+                let mut step = match vm.spawn_main_coro(&mut replayer) {
                     Ok(s) => s,
                     Err(trap) => {
                         if let Some(we) = replayer.take_error() {
@@ -710,9 +766,15 @@ pub fn run_verified_with_host_loop_and_tier1(
                         return Err(VmRunError::Trap(trap));
                     }
                 };
+                let mut marked = false;
                 loop {
                     match step {
-                        CoroStep::Ready(HostVal::I64(code)) => break code,
+                        CoroStep::Ready(HostVal::I64(code)) => {
+                            if !marked {
+                                notify_healthy(&mut on_healthy)?;
+                            }
+                            break code;
+                        }
                         CoroStep::Ready(_) => {
                             return Err(VmRunError::Diagnostics(vec![Diagnostic::error_key(
                                 "E_INVALID_MAIN",
@@ -722,6 +784,10 @@ pub fn run_verified_with_host_loop_and_tier1(
                             )]));
                         }
                         CoroStep::Pending { coro, wait_token } => {
+                            if !marked {
+                                notify_healthy(&mut on_healthy)?;
+                                marked = true;
+                            }
                             let (rec_tok, outcome) = replayer
                                 .next_async_resume()
                                 .map_err(|e| VmRunError::Diagnostics(vec![e.to_diagnostic(&wal_disp)]))?;

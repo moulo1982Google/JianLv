@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/50_std_hot_forbidden_in_pure.jian:5:14: 错误 [E_STD_HOT_FORBIDDEN_IN_PURE]: 纯计算或编译期上下文 'bad' 禁止使用 `std::hot` 托管容器

@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/48_std_hot_forbidden_elem.jian:5:12: error [E_STD_HOT_FORBIDDEN_ELEM]: type 'List<I64>' cannot be stored inside or combined with `effect BadEff`

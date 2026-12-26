@@ -7,6 +7,7 @@
 //! 3. `in_flight_coroutines()` 精确等于当前 `Suspended` 槽位数，任何 `Ready`/Trap/`cancel_coro` 均无条件回收槽位与内存配额。
 
 use crate::abi::{encode_ptr, REGION_STACK};
+use crate::hot_heap::ActiveHotFrame;
 use crate::jbc::{dec_br, dec_call, dec_op_raw, dec_ri, dec_rrr, fn_flags, RegTy};
 use crate::jit_hook::{JitCoroSegmentOutcome, Tier1Engine};
 use crate::layout::LayoutId;
@@ -27,6 +28,13 @@ pub struct CoroHandle {
 pub enum AsyncEffectOutcome {
     Ready(HostVal),
     Pending(u64),
+}
+
+/// 协程槽位代码来源标记（区分基础槽与双槽热更槽，用于 GC 根隔离与热更替换审计）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoroSlotOrigin {
+    Base,
+    Hotfix { epoch: u64 },
 }
 
 /// 协程单步推进结果。
@@ -92,6 +100,7 @@ pub(crate) struct SuspendedFrame {
     pub(crate) caller_ret_rt: RegTy,
     pub(crate) active_handler: Option<usize>,
     pub(crate) saved_handler_len: usize,
+    pub(crate) saved_hot_frames_len: usize,
     pub(crate) pending_await: Option<PendingAwaitTarget>,
 }
 
@@ -101,6 +110,8 @@ pub(crate) struct CoroInstance {
     pub(crate) reg_stack: Vec<u64>,
     pub(crate) reg_top: usize,
     pub(crate) handler_nodes: Vec<HandlerNode>,
+    pub(crate) origin_slot: CoroSlotOrigin,
+    pub(crate) active_hot_frames: Vec<ActiveHotFrame>,
     pub(crate) frames: Vec<SuspendedFrame>,
     pub(crate) root_sret: Option<(usize, usize, LayoutId)>,
     pub(crate) root_ret_rt: RegTy,
@@ -131,6 +142,7 @@ impl VmCore {
             self.coro_pool_bytes_used = self.coro_pool_bytes_used.saturating_sub(inst.pool_bytes);
             self.in_flight_coros = self.in_flight_coros.saturating_sub(1);
             self.reclaim_dynamic_strings_if_quiescent();
+            self.maybe_reset_hot_arena_if_quiescent();
             true
         } else {
             false
@@ -235,6 +247,14 @@ impl VmCore {
             reg_stack: vec![0u64; reg_cap],
             reg_top: 0,
             handler_nodes: Vec::new(),
+            origin_slot: if self.in_hotfix_slot {
+                CoroSlotOrigin::Hotfix {
+                    epoch: self.active_hotfix_epoch,
+                }
+            } else {
+                CoroSlotOrigin::Base
+            },
+            active_hot_frames: Vec::new(),
             frames: Vec::new(),
             root_sret: None,
             root_ret_rt: ret_rt,
@@ -322,6 +342,7 @@ impl VmCore {
             Err(e) => {
                 self.swap_out_coro(&mut inst, saved_vm);
                 self.reclaim_dynamic_strings_if_quiescent();
+                self.maybe_reset_hot_arena_if_quiescent();
                 return Err(e);
             }
         };
@@ -341,11 +362,13 @@ impl VmCore {
         if let Err(e) = push_res {
             self.swap_out_coro(&mut inst, saved_vm);
             self.reclaim_dynamic_strings_if_quiescent();
+            self.maybe_reset_hot_arena_if_quiescent();
             return Err(e);
         }
 
         let step = self.drive_coro(handle, inst, saved_vm, false, host, tier1);
         self.reclaim_dynamic_strings_if_quiescent();
+        self.maybe_reset_hot_arena_if_quiescent();
         step
     }
 
@@ -397,11 +420,13 @@ impl VmCore {
         if let Err(e) = apply_res {
             self.swap_out_coro(&mut inst, saved_vm);
             self.reclaim_dynamic_strings_if_quiescent();
+            self.maybe_reset_hot_arena_if_quiescent();
             return Err(e);
         }
 
         let step = self.drive_coro(handle, inst, saved_vm, true, host, tier1);
         self.reclaim_dynamic_strings_if_quiescent();
+        self.maybe_reset_hot_arena_if_quiescent();
         step
     }
 
@@ -412,6 +437,7 @@ impl VmCore {
             reg_stack: Vec::new(),
             reg_top: self.reg_top,
             handler_nodes: Vec::new(),
+            active_hot_frames: Vec::new(),
             active_handler: self.active_handler,
             fuel_remaining: self.fuel_remaining,
             call_depth: self.call_depth,
@@ -424,6 +450,8 @@ impl VmCore {
         std::mem::swap(&mut saved.reg_stack, &mut inst.reg_stack);
         std::mem::swap(&mut self.handler_nodes, &mut inst.handler_nodes);
         std::mem::swap(&mut saved.handler_nodes, &mut inst.handler_nodes);
+        std::mem::swap(&mut self.active_hot_frames, &mut inst.active_hot_frames);
+        std::mem::swap(&mut saved.active_hot_frames, &mut inst.active_hot_frames);
         self.stack_top = inst.stack_top;
         self.reg_top = inst.reg_top;
         self.fuel_remaining = inst.fuel_remaining;
@@ -444,6 +472,8 @@ impl VmCore {
         std::mem::swap(&mut inst.reg_stack, &mut saved.reg_stack);
         std::mem::swap(&mut self.handler_nodes, &mut saved.handler_nodes);
         std::mem::swap(&mut inst.handler_nodes, &mut saved.handler_nodes);
+        std::mem::swap(&mut self.active_hot_frames, &mut saved.active_hot_frames);
+        std::mem::swap(&mut inst.active_hot_frames, &mut saved.active_hot_frames);
         self.stack_top = saved.stack_top;
         self.reg_top = saved.reg_top;
         self.active_handler = saved.active_handler;
@@ -506,6 +536,16 @@ impl VmCore {
         self.call_depth = (frames.len() + 1) as u32;
         self.active_handler = active_handler;
 
+        let saved_hot_frames_len = self.active_hot_frames.len();
+        if self.fast_fns.get(f_idx).is_some_and(|m| m.uses_hot_handles) {
+            self.active_hot_frames.push(ActiveHotFrame {
+                is_hotfix_slot: self.in_hotfix_slot,
+                fn_id: f_idx,
+                reg_base: saved_reg_top,
+                frame_base,
+            });
+        }
+
         frames.push(SuspendedFrame {
             f_idx,
             pc: 0,
@@ -518,6 +558,7 @@ impl VmCore {
             caller_ret_rt,
             active_handler,
             saved_handler_len: self.handler_nodes.len(),
+            saved_hot_frames_len,
             pending_await: None,
         });
         Ok(())
@@ -667,6 +708,7 @@ impl VmCore {
                             self.reg_top = popped.saved_reg_top;
                             self.stack_top = popped.saved_stack_top;
                             self.handler_nodes.truncate(popped.saved_handler_len);
+                            self.active_hot_frames.truncate(popped.saved_hot_frames_len);
                             self.call_depth = inst.frames.len() as u32;
 
                             if let Some(caller) = inst.frames.last() {
@@ -1053,6 +1095,7 @@ impl VmCore {
                     self.reg_top = popped.saved_reg_top;
                     self.stack_top = popped.saved_stack_top;
                     self.handler_nodes.truncate(popped.saved_handler_len);
+                    self.active_hot_frames.truncate(popped.saved_hot_frames_len);
                     self.call_depth = inst.frames.len() as u32;
 
                     if let Some(caller) = inst.frames.last() {
@@ -1089,6 +1132,11 @@ impl VmCore {
                     }
                 }
                 _ => {
+                    if check_fuel && (0xB0..=0xBB).contains(&op) {
+                        if let Err(e) = self.coro_charge_fuel(&inst.frames, &mut since_safepoint) {
+                            break Err(e);
+                        }
+                    }
                     let res = {
                         let mut ctx = FrameCtx {
                             vm: self,
@@ -1153,6 +1201,7 @@ struct SavedVmBuffers {
     reg_stack: Vec<u64>,
     reg_top: usize,
     handler_nodes: Vec<HandlerNode>,
+    active_hot_frames: Vec<ActiveHotFrame>,
     active_handler: Option<usize>,
     fuel_remaining: u64,
     call_depth: u32,

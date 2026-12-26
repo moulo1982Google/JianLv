@@ -6,6 +6,7 @@
 //! - `decode_layout_json` 完整实现 RFC 8259 严格子集（含 UTF-16 代理对、精确大整数与定点字符串、最大递归深度 64、全量 `FieldDesc::refinement` 校验），任何畸形输入均返回 `Err(String)` 绝不 panic。
 
 use crate::abi::IntWidth;
+use crate::hot_heap::HotHeap;
 use crate::layout::{compute_wire_bytes, FieldDesc, LayoutId, LayoutKind, TypeLayout};
 use crate::vm::decode_ptr;
 use std::fmt::Write as _;
@@ -208,13 +209,39 @@ fn slice_from_ptr<'a>(
 
 // ==================== 1. Debug / Display 格式化 ====================
 
-/// 顶层 `LayoutDebug (0x9E)` 入口：`display_mode == true` 时对顶层 `Str`/`FixedStr` 去引号直出。
+/// 顶层 `LayoutDebug (0x9E)` 兼容入口（无热堆上下文，保留 8 参数签名供旧测试调用）。
 #[allow(clippy::too_many_arguments)]
 pub fn format_layout_debug_entry(
     layouts: &[TypeLayout],
     strings: &[String],
     cold_mem: &[u8],
     stack_mem: &[u8],
+    lid: LayoutId,
+    src_lo: u64,
+    src_hi: u64,
+    display_mode: bool,
+) -> Result<String, String> {
+    format_layout_debug_entry_with_hot_heap(
+        layouts,
+        strings,
+        cold_mem,
+        stack_mem,
+        None,
+        lid,
+        src_lo,
+        src_hi,
+        display_mode,
+    )
+}
+
+/// 顶层 `LayoutDebug (0x9E)` 入口：`display_mode == true` 时对顶层 `Str`/`FixedStr`/`HotStrBuf` 去引号直出。
+#[allow(clippy::too_many_arguments)]
+pub fn format_layout_debug_entry_with_hot_heap(
+    layouts: &[TypeLayout],
+    strings: &[String],
+    cold_mem: &[u8],
+    stack_mem: &[u8],
+    hot_heap: Option<&HotHeap>,
     lid: LayoutId,
     src_lo: u64,
     src_hi: u64,
@@ -259,9 +286,17 @@ pub fn format_layout_debug_entry(
                 write_debug_escaped_str(s, &mut out, MAX_SINGLE_STR_BYTES)?;
             }
         }
+        LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
+            let heap = hot_heap.ok_or_else(|| "hot heap unavailable for Debug".to_string())?;
+            heap.format_handle_debug(layouts, lid, src_lo, &mut out, 0, display_mode)?;
+        }
         _ => {
             let bytes = slice_from_ptr(cold_mem, stack_mem, src_lo, lay.size as usize)?;
-            format_layout_debug_mem(layouts, strings, lid, bytes, &mut out, 0)?;
+            format_layout_debug_mem(layouts, strings, hot_heap, lid, bytes, &mut out, 0)?;
         }
     }
     if out.len() > MAX_SINGLE_STR_BYTES {
@@ -319,6 +354,7 @@ fn read_fixed_str_slice(bytes: &[u8], cap: usize) -> Result<&str, String> {
 fn format_layout_debug_mem(
     layouts: &[TypeLayout],
     strings: &[String],
+    hot_heap: Option<&HotHeap>,
     lid: LayoutId,
     bytes: &[u8],
     out: &mut String,
@@ -384,6 +420,7 @@ fn format_layout_debug_mem(
                     format_layout_debug_mem(
                         layouts,
                         strings,
+                        hot_heap,
                         f.layout_id,
                         &bytes[fo..fo + fl.size as usize],
                         out,
@@ -430,6 +467,7 @@ fn format_layout_debug_mem(
                     format_layout_debug_mem(
                         layouts,
                         strings,
+                        hot_heap,
                         f.layout_id,
                         &bytes[fo..fo + fl.size as usize],
                         out,
@@ -450,6 +488,7 @@ fn format_layout_debug_mem(
                     format_layout_debug_mem(
                         layouts,
                         strings,
+                        hot_heap,
                         f.layout_id,
                         &bytes[fo..fo + fl.size as usize],
                         out,
@@ -493,6 +532,7 @@ fn format_layout_debug_mem(
                     format_layout_debug_mem(
                         layouts,
                         strings,
+                        hot_heap,
                         *some_layout,
                         &bytes[po..po + sl.size as usize],
                         out,
@@ -517,6 +557,7 @@ fn format_layout_debug_mem(
                     format_layout_debug_mem(
                         layouts,
                         strings,
+                        hot_heap,
                         *ok_layout,
                         &bytes[po..po + ol.size as usize],
                         out,
@@ -530,6 +571,7 @@ fn format_layout_debug_mem(
                     format_layout_debug_mem(
                         layouts,
                         strings,
+                        hot_heap,
                         *err_layout,
                         &bytes[po..po + el.size as usize],
                         out,
@@ -555,6 +597,7 @@ fn format_layout_debug_mem(
                 format_layout_debug_mem(
                     layouts,
                     strings,
+                    hot_heap,
                     *elem_layout,
                     &bytes[eo..eo + el.size as usize],
                     out,
@@ -586,6 +629,7 @@ fn format_layout_debug_mem(
                 format_layout_debug_mem(
                     layouts,
                     strings,
+                    hot_heap,
                     *elem_layout,
                     &bytes[eo..eo + el.size as usize],
                     out,
@@ -593,6 +637,15 @@ fn format_layout_debug_mem(
                 )?;
             }
             out.push(']');
+        }
+        LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
+            let h = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let heap = hot_heap.ok_or_else(|| "hot heap unavailable for Debug".to_string())?;
+            heap.format_handle_debug(layouts, lid, h, out, depth, false)?;
         }
     }
     if out.len() > MAX_SINGLE_STR_BYTES {
@@ -972,7 +1025,12 @@ fn encode_bytes_from_mem(
         LayoutKind::Str
         | LayoutKind::StateMachine { .. }
         | LayoutKind::StateMachineEvent { .. }
-        | LayoutKind::StateMachineError { .. } => {
+        | LayoutKind::StateMachineError { .. }
+        | LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
             Err("layout kind unsupported for Bytes".to_string())
         }
     }
@@ -1287,7 +1345,12 @@ fn decode_bytes_to_mem(
         LayoutKind::Str
         | LayoutKind::StateMachine { .. }
         | LayoutKind::StateMachineEvent { .. }
-        | LayoutKind::StateMachineError { .. } => {
+        | LayoutKind::StateMachineError { .. }
+        | LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
             Err("layout kind unsupported for Bytes".to_string())
         }
     }
@@ -1330,6 +1393,11 @@ pub fn encode_layout_json_entry(
     let lay = layouts
         .get(lid as usize)
         .ok_or_else(|| format!("invalid layout L{lid}"))?;
+    if lay.contains_hot_handle() {
+        return Err(format!(
+            "layout L{lid} with hot handle does not support Json encoding"
+        ));
+    }
     let mut out = String::new();
     match &lay.kind {
         LayoutKind::Unit => out.push_str("null"),
@@ -1624,8 +1692,13 @@ fn encode_json_from_mem(
         }
         LayoutKind::StateMachine { .. }
         | LayoutKind::StateMachineEvent { .. }
-        | LayoutKind::StateMachineError { .. } => {
-            return Err("StateMachine does not support Json encoding".to_string());
+        | LayoutKind::StateMachineError { .. }
+        | LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
+            return Err("StateMachine or hot handle does not support Json encoding".to_string());
         }
     }
     if out.len() > MAX_SINGLE_STR_BYTES {
@@ -1951,6 +2024,11 @@ where
     let lay = layouts
         .get(target_lid as usize)
         .ok_or_else(|| format!("invalid layout L{target_lid}"))?;
+    if lay.contains_hot_handle() {
+        return Err(format!(
+            "layout L{target_lid} with hot handle does not support Json decoding"
+        ));
+    }
     if dst_payload.len() < lay.size as usize {
         return Err("destination payload buffer too small".to_string());
     }
@@ -2326,8 +2404,13 @@ where
         }
         LayoutKind::StateMachine { .. }
         | LayoutKind::StateMachineEvent { .. }
-        | LayoutKind::StateMachineError { .. } => {
-            Err("StateMachine does not support Json decoding".to_string())
+        | LayoutKind::StateMachineError { .. }
+        | LayoutKind::HotStrBuf
+        | LayoutKind::HotList { .. }
+        | LayoutKind::HotMap { .. }
+        | LayoutKind::HotSet { .. }
+        | LayoutKind::HotJson => {
+            Err("StateMachine or hot handle does not support Json decoding".to_string())
         }
     }
 }

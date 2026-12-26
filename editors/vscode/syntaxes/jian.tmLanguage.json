@@ -123,11 +123,11 @@
       "patterns": [
         {
           "name": "support.type.primitive.jian",
-          "match": "\\b(Unit|Never|Int|I8|I16|I32|I64|I128|U8|U16|U32|U64|Bool|Str|Price|Qty|Notional|Bps|Fixed|Option|Result|Array|Slice|FixedStr|RingBuf|StateView|Eq|Clone|Debug|Bytes|Json|Iterator)\\b"
+          "match": "\\b(Unit|Never|Int|I8|I16|I32|I64|I128|U8|U16|U32|U64|Bool|Str|Price|Qty|Notional|Bps|Fixed|Option|Result|Array|Slice|FixedStr|RingBuf|StateView|StrBuf|List|Map|Set|Eq|Clone|Debug|Bytes|Json|Iterator)\\b"
         },
         {
           "name": "support.class.builtin.jian",
-          "match": "\\b(Console|Clock|Log|Timer|Process|Http|HttpReq|format|embed_bytes|embed_str)\\b"
+          "match": "\\b(Console|Clock|Log|Timer|Process|Http|HttpReq|hot|format|embed_bytes|embed_str)\\b"
         }
       ]
     },

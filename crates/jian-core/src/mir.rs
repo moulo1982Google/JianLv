@@ -16,18 +16,21 @@ use crate::ast::{
 use crate::jbc::{
     dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, enc_br, enc_call,
     enc_ptr_off, enc_ptr_var, enc_ri, enc_rrr, fn_flags, int_width_to_code, jbc_flags, ArithOp,
-    CmpCond, EffectCallSite, EffectDesc, EffectHandlerDesc, EffectMethodDesc, FrameSlotDesc, IntMethodOp, JbcFunc,
+    CmpCond, EffectCallSite, EffectDesc, EffectHandlerDesc, EffectMethodDesc, FrameSlotDesc,
+    HotJsonOp, HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, IntMethodOp, JbcFunc,
     JbcModule, Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{align_up_u32, LayoutBuilder, LayoutId, LayoutKind};
 use crate::mir_iter::owned_iter_next_fn_key;
 use crate::pkg::ResolvedGraph;
 use crate::project_check::ParsedModule;
+use crate::std_hot::HotTypeKind;
 use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumVariantDefKind, FoldedConst, ImplMethodInfo,
-    IntWidth, IterPipeKind, MonoFnDecl, ResolvedMethodTarget, ResolvedPathTarget, Ty, TypeInfo,
+    IntWidth, IterMethodOp, IterPipeKind, MonoFnDecl, ResolvedMethodTarget, ResolvedPathTarget, Ty,
+    TypeInfo,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 // ==================== 公开入口 API ====================
 
@@ -41,6 +44,7 @@ pub fn lower_program_to_jbc(
     let (cold_schemas, cold_hash, export_hash) = mb.lb.build_single_file_metadata(prog)?;
 
     let tasks = vec![ModuleTask {
+        pkg_id: 0,
         mod_id: 0,
         file: file.to_string(),
         key_prefix: String::new(),
@@ -52,7 +56,16 @@ pub fn lower_program_to_jbc(
         && cold_schemas
             .iter()
             .all(|c| c.role == crate::layout::ColdSchemaRole::RequiredByHotfix);
-    mb.lower_all(&tasks, cold_schemas, cold_hash, export_hash, entry_main_key, is_hotfix_pack)
+    mb.is_hotfix_pack = is_hotfix_pack;
+    mb.lower_all(
+        &tasks,
+        cold_schemas,
+        cold_hash,
+        export_hash,
+        entry_main_key,
+        is_hotfix_pack,
+        None,
+    )
 }
 
 /// 将经 `check_project_graph` 校验通过的多包工程降级为规范 `.jbc` 模块。
@@ -70,11 +83,19 @@ pub fn lower_project_to_jbc(
     let (cold_schemas, cold_hash, export_hash) =
         mb.lb.build_project_metadata(modules, hotfix_only_pkg_id)?;
 
+    let hotfix_closure = if let Some(pid) = hotfix_only_pkg_id {
+        let cl = compute_hotfix_reachable_closure(modules, info, pid);
+        if !cl.errors.is_empty() {
+            return Err(cl.errors.join("; "));
+        }
+        Some((cl, pid))
+    } else {
+        None
+    };
+
     // 按规范 `(pkg_name, bucket, mod_path)` 确定性排序，彻底消除路径/遍历顺序漂移（闭环 T1-12）
-    let mut sorted_mods: Vec<&ParsedModule> = modules
-        .iter()
-        .filter(|pm| hotfix_only_pkg_id.is_none_or(|pid| pm.pkg_id == pid))
-        .collect();
+    // 热更包构建须保留全仓模块候选池，供 `lower_all` 依据静态 BFS 闭包拉取跨包纯算助函数
+    let mut sorted_mods: Vec<&ParsedModule> = modules.iter().collect();
     sorted_mods.sort_by(|a, b| {
         let pa = &graph.packages[a.pkg_id];
         let pb = &graph.packages[b.pkg_id];
@@ -93,6 +114,7 @@ pub fn lower_project_to_jbc(
     let tasks: Vec<ModuleTask<'_>> = sorted_mods
         .iter()
         .map(|pm| ModuleTask {
+            pkg_id: pm.pkg_id,
             mod_id: pm.mod_id,
             file: pm.display_path.clone(),
             key_prefix: pm.key_prefix.clone(),
@@ -107,17 +129,45 @@ pub fn lower_project_to_jbc(
             .find(|pm| pm.pkg_id == pid && pm.is_entry_main)
             .map(|pm| pm.key_prefix.clone())
     });
-    let entry_main_key = if hotfix_only_pkg_id.is_some() {
-        None
+    let entry_main_key = if let Some(pid) = hotfix_only_pkg_id {
+        if entry_pkg_id == Some(pid) {
+            let hotfix_tasks: Vec<ModuleTask<'_>> = tasks
+                .iter()
+                .filter(|t| t.pkg_id == pid)
+                .map(|t| ModuleTask {
+                    pkg_id: t.pkg_id,
+                    mod_id: t.mod_id,
+                    file: t.file.clone(),
+                    key_prefix: t.key_prefix.clone(),
+                    module_kind: t.module_kind,
+                    program: t.program,
+                })
+                .collect();
+            find_valid_main_key(&hotfix_tasks, info, target_entry_prefix.as_deref())
+        } else {
+            None
+        }
     } else {
         find_valid_main_key(&tasks, info, target_entry_prefix.as_deref())
     };
-    let is_hotfix_pack = hotfix_only_pkg_id.is_some()
-        && tasks.iter().all(|t| t.module_kind == ModuleKind::Hotfix)
-        && cold_schemas
+    let is_hotfix_pack = hotfix_only_pkg_id.is_some_and(|pid| {
+        tasks
             .iter()
-            .all(|c| c.role == crate::layout::ColdSchemaRole::RequiredByHotfix);
-    mb.lower_all(&tasks, cold_schemas, cold_hash, export_hash, entry_main_key, is_hotfix_pack)
+            .filter(|t| t.pkg_id == pid)
+            .all(|t| t.module_kind == ModuleKind::Hotfix)
+    }) && cold_schemas
+        .iter()
+        .all(|c| c.role == crate::layout::ColdSchemaRole::RequiredByHotfix);
+    mb.is_hotfix_pack = is_hotfix_pack;
+    mb.lower_all(
+        &tasks,
+        cold_schemas,
+        cold_hash,
+        export_hash,
+        entry_main_key,
+        is_hotfix_pack,
+        hotfix_closure,
+    )
 }
 
 /// 编译期常量求值沙盒专用轻量模块描述（仅纳入已通过静态校验的 `const fn` 与当前合成求值入口）。
@@ -139,6 +189,7 @@ pub(crate) fn lower_const_eval_to_jbc(
 }
 
 struct ModuleTask<'a> {
+    pkg_id: usize,
     mod_id: usize,
     file: String,
     key_prefix: String,
@@ -254,6 +305,7 @@ pub(crate) struct MirModuleBuilder<'a> {
     next_fn_id: u32,
     pub(crate) fn_sigs: HashMap<String, LoweredFnSig>,
     sm_step_fn_ids: HashMap<String, u32>,
+    pub(crate) is_hotfix_pack: bool,
 }
 
 impl<'a> MirModuleBuilder<'a> {
@@ -281,6 +333,7 @@ impl<'a> MirModuleBuilder<'a> {
             next_fn_id: 0,
             fn_sigs: HashMap::new(),
             sm_step_fn_ids: HashMap::new(),
+            is_hotfix_pack: false,
         }
     }
 
@@ -325,11 +378,24 @@ impl<'a> MirModuleBuilder<'a> {
             code.push(enc_rrr(Opcode::StoreVal, 0, 3, 2, 0));
         }
         code.push(enc_ri(Opcode::RetVoid, 0, 0, 0));
+        let (name, module_kind, fn_flags) = if self.is_hotfix_pack {
+            (
+                format!("__hotfix_priv$__jian_embed_blob_{fn_id}"),
+                ModuleKind::Hotfix,
+                fn_flags::IS_HOTFIX,
+            )
+        } else {
+            (
+                format!("__jian_embed_blob_{fn_id}"),
+                ModuleKind::Normal,
+                0,
+            )
+        };
         Ok(JbcFunc {
-            name: format!("__jian_embed_blob_{fn_id}"),
+            name,
             file: "<embed>".to_string(),
-            module_kind: ModuleKind::Normal,
-            fn_flags: 0,
+            module_kind,
+            fn_flags,
             param_reg_slots: 1,
             has_sret: true,
             ret_reg_ty: RegTy::Void,
@@ -568,6 +634,14 @@ impl<'a> MirModuleBuilder<'a> {
                     Ok(ValKind::Agg(lid))
                 }
             }
+            Ty::HotStrBuf
+            | Ty::HotList(_)
+            | Ty::HotMap(_, _)
+            | Ty::HotSet(_)
+            | Ty::HotJson => {
+                let lid = self.lb.intern_ty(&base)?;
+                Ok(ValKind::Scalar(RegTy::HotHandle(lid)))
+            }
             _ => {
                 let lid = self.lb.intern_ty(&base)?;
                 Ok(ValKind::Agg(lid))
@@ -588,6 +662,7 @@ impl<'a> MirModuleBuilder<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_all(
         &mut self,
         tasks: &[ModuleTask<'_>],
@@ -596,6 +671,7 @@ impl<'a> MirModuleBuilder<'a> {
         export_abi_hash: [u8; 32],
         entry_main_key: Option<String>,
         is_hotfix_pack: bool,
+        hotfix_closure: Option<(HotfixReachableSet, usize)>,
     ) -> Result<JbcModule, String> {
         // 1. 确定性注册所有用到的 Effect 与方法 ABI（按规范 canonical_id 排序）
         let mut eff_keys_sorted: Vec<(String, String)> = self
@@ -668,6 +744,7 @@ impl<'a> MirModuleBuilder<'a> {
             },
             Mono {
                 canon: String,
+                module_kind: ModuleKind,
                 mono: &'b MonoFnDecl,
             },
             ImplMethod {
@@ -696,6 +773,8 @@ impl<'a> MirModuleBuilder<'a> {
         }
         let mut pending: Vec<PendingFn<'_>> = Vec::new();
         let task_mod_ids: HashSet<usize> = tasks.iter().map(|t| t.mod_id).collect();
+        let task_pkg_by_mod_id: HashMap<usize, usize> =
+            tasks.iter().map(|t| (t.mod_id, t.pkg_id)).collect();
         for t in tasks {
             for (item_idx, item) in t.program.items.iter().enumerate() {
                 match item {
@@ -705,13 +784,23 @@ impl<'a> MirModuleBuilder<'a> {
                             continue;
                         }
                         let key = format!("{}{}", t.key_prefix, f.name);
-                        let canon = self.lb.canonical_name_for(&key);
+                        let mut canon = self.lb.canonical_name_for(&key);
+                        let mut module_kind = t.module_kind;
+                        if let Some((ref cl, pid)) = hotfix_closure {
+                            if !cl.user_fns.contains(&key) {
+                                continue;
+                            }
+                            if t.pkg_id != pid || t.module_kind != ModuleKind::Hotfix {
+                                canon = format!("__hotfix_priv${canon}");
+                                module_kind = ModuleKind::Hotfix;
+                            }
+                        }
                         pending.push(PendingFn::User {
                             key,
                             canon,
                             file: t.file.clone(),
                             key_prefix: t.key_prefix.clone(),
-                            module_kind: t.module_kind,
+                            module_kind,
                             decl: f,
                         });
                     }
@@ -724,14 +813,24 @@ impl<'a> MirModuleBuilder<'a> {
                         {
                             for mdecl in &im.methods {
                                 if let Some(minfo) = im_def.methods.get(&mdecl.name) {
-                                    let canon = self.lb.canonical_name_for(&minfo.fn_key);
+                                    let mut canon = self.lb.canonical_name_for(&minfo.fn_key);
+                                    let mut module_kind = t.module_kind;
+                                    if let Some((ref cl, pid)) = hotfix_closure {
+                                        if !cl.impl_methods.contains(&minfo.fn_key) {
+                                            continue;
+                                        }
+                                        if t.pkg_id != pid || t.module_kind != ModuleKind::Hotfix {
+                                            canon = format!("__hotfix_priv${canon}");
+                                            module_kind = ModuleKind::Hotfix;
+                                        }
+                                    }
                                     pending.push(PendingFn::ImplMethod {
                                         fn_key: minfo.fn_key.clone(),
                                         canon,
                                         target_ty: Box::new(im_def.target_ty.clone()),
                                         file: t.file.clone(),
                                         key_prefix: t.key_prefix.clone(),
-                                        module_kind: t.module_kind,
+                                        module_kind,
                                         decl: mdecl,
                                         minfo: Box::new(minfo.clone()),
                                     });
@@ -740,6 +839,9 @@ impl<'a> MirModuleBuilder<'a> {
                         }
                     }
                     Item::StateMachine(sm) => {
+                        if hotfix_closure.is_some() {
+                            continue;
+                        }
                         let sm_key = format!("{}{}", t.key_prefix, sm.name);
                         let canon = format!("__sm_step_{}", self.lb.canonical_name_for(&sm_key));
                         pending.push(PendingFn::SmStep {
@@ -756,15 +858,45 @@ impl<'a> MirModuleBuilder<'a> {
             }
         }
         for m in &self.info.mono_fn_decls {
-            if task_mod_ids.contains(&m.mod_id) {
+            if let Some((ref cl, pid)) = hotfix_closure {
+                if !cl.mono_fns.contains(&m.mono_key) {
+                    continue;
+                }
+                let mono_pkg_id = task_pkg_by_mod_id.get(&m.mod_id).copied();
+                let mut canon = self.lb.canonical_name_for(&m.mono_key);
+                let mut module_kind = m.module_kind;
+                if mono_pkg_id != Some(pid) || m.module_kind != ModuleKind::Hotfix {
+                    canon = format!("__hotfix_priv${canon}");
+                    module_kind = ModuleKind::Hotfix;
+                }
+                pending.push(PendingFn::Mono {
+                    canon,
+                    module_kind,
+                    mono: m,
+                });
+            } else if task_mod_ids.contains(&m.mod_id) {
                 let canon = self.lb.canonical_name_for(&m.mono_key);
-                pending.push(PendingFn::Mono { canon, mono: m });
+                pending.push(PendingFn::Mono {
+                    canon,
+                    module_kind: m.module_kind,
+                    mono: m,
+                });
             }
         }
         for (canon_key, pipe) in &self.info.owned_iter_types {
+            if let Some((ref cl, _)) = hotfix_closure {
+                if !cl.owned_iters.contains(canon_key) {
+                    continue;
+                }
+            }
             let key = owned_iter_next_fn_key(canon_key);
+            let canon = if is_hotfix_pack {
+                format!("__hotfix_priv${key}")
+            } else {
+                key.clone()
+            };
             pending.push(PendingFn::OwnedIterNext {
-                canon: key.clone(),
+                canon,
                 key,
                 pipe: pipe.clone(),
             });
@@ -856,7 +988,11 @@ impl<'a> MirModuleBuilder<'a> {
                         },
                     );
                 }
-                PendingFn::Mono { canon, mono } => {
+                PendingFn::Mono {
+                    canon,
+                    module_kind,
+                    mono,
+                } => {
                     let mut param_reg_tys = Vec::new();
                     let (has_sret, sret_layout_id, ret_reg_ty) =
                         match self.val_kind_of(&mono.ret_ty)? {
@@ -883,9 +1019,9 @@ impl<'a> MirModuleBuilder<'a> {
                         reads_lids.insert(lid);
                     }
                     let mut fflags = 0u32;
-                    if mono.module_kind == ModuleKind::State {
+                    if *module_kind == ModuleKind::State {
                         fflags |= fn_flags::IS_COLD_STATE;
-                    } else if mono.module_kind == ModuleKind::Hotfix {
+                    } else if *module_kind == ModuleKind::Hotfix {
                         fflags |= fn_flags::IS_HOTFIX;
                     }
                     if !mono.decl.ensures.is_empty() {
@@ -1062,11 +1198,13 @@ impl<'a> MirModuleBuilder<'a> {
                     decl,
                     ..
                 } => self.lower_user_fn(key, file, key_prefix, *module_kind, decl)?,
-                PendingFn::Mono { mono, .. } => self.lower_user_fn(
+                PendingFn::Mono {
+                    module_kind, mono, ..
+                } => self.lower_user_fn(
                     &mono.mono_key,
                     &mono.file,
                     &mono.key_prefix,
-                    mono.module_kind,
+                    *module_kind,
                     &mono.decl,
                 )?,
                 PendingFn::ImplMethod {
@@ -1124,7 +1262,13 @@ impl<'a> MirModuleBuilder<'a> {
             .as_deref()
             .and_then(|k| self.fn_sigs.get(k).map(|s| s.fn_id))
         {
-            Some(eid) => (jbc_flags::HAS_MAIN | jbc_flags::HAS_SOURCE_MAP, eid),
+            Some(eid) => {
+                let mut f = jbc_flags::HAS_MAIN | jbc_flags::HAS_SOURCE_MAP;
+                if is_hotfix_pack {
+                    f |= jbc_flags::HOTFIX_PACK;
+                }
+                (f, eid)
+            }
             None => {
                 let mut f = jbc_flags::HAS_SOURCE_MAP;
                 if is_hotfix_pack {
@@ -1313,10 +1457,18 @@ impl<'a> MirModuleBuilder<'a> {
     }
 
     fn lower_handler_method_fn(&mut self, job: &PendingHandlerMethod) -> Result<JbcFunc, String> {
+        let mut module_kind = job.module_kind;
+        let mut canonical_name = job.canonical_name.clone();
         let mut fflags = 0u32;
-        if job.module_kind == ModuleKind::State {
+        if self.is_hotfix_pack {
+            module_kind = ModuleKind::Hotfix;
+            fflags |= fn_flags::IS_HOTFIX;
+            if !canonical_name.starts_with("__hotfix_priv$") {
+                canonical_name = format!("__hotfix_priv${canonical_name}");
+            }
+        } else if module_kind == ModuleKind::State {
             fflags |= fn_flags::IS_COLD_STATE;
-        } else if job.module_kind == ModuleKind::Hotfix {
+        } else if module_kind == ModuleKind::Hotfix {
             fflags |= fn_flags::IS_HOTFIX;
         }
         if job.is_async {
@@ -1324,7 +1476,7 @@ impl<'a> MirModuleBuilder<'a> {
         }
         let sig = LoweredFnSig {
             fn_id: job.fn_id,
-            canonical_name: job.canonical_name.clone(),
+            canonical_name,
             has_sret: job.has_sret,
             sret_layout_id: job.sret_layout_id,
             param_reg_tys: job.param_reg_tys.clone(),
@@ -1337,7 +1489,7 @@ impl<'a> MirModuleBuilder<'a> {
             self,
             &job.file,
             &job.key_prefix,
-            job.module_kind,
+            module_kind,
             &sig,
             &job.ret_ty,
             false,
@@ -2371,7 +2523,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     pub(crate) fn load_leaf_from_ptr(&mut self, ptr: u16, lid: LayoutId, line: u32) -> Result<u16, String> {
-        let rt = RegTy::from_leaf_layout_kind(&self.mb.lb.layouts[lid as usize].kind)
+        let rt = RegTy::from_leaf_layout(lid, &self.mb.lb.layouts[lid as usize].kind)
             .ok_or_else(|| format!("layout L{lid} is not a leaf type"))?;
         if rt == RegTy::I128Lo {
             let r = self.alloc_i128_pair();
@@ -2997,6 +3149,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         enum IterSource {
             PtrReg(u16),
             FrameSlot { slot_idx: u32, lid: LayoutId },
+            HotListHandle { handle_reg: u16, opt_lid: LayoutId },
         }
 
         let (iter_src, len_reg, elem_ty, is_ringbuf) = match &ity {
@@ -3078,6 +3231,26 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     (IterSource::PtrReg(ptr), lr, (**elem).clone(), true)
                 }
             }
+            Ty::HotList(elem) => {
+                let hv = self.lower_expr_val(iter)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let hr = self.expect_reg(hv)?;
+                let lr = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, lr, hr, 0, line);
+                let opt_ty = Ty::Option(Box::new((**elem).clone()));
+                let opt_lid = self.mb.lb.intern_ty(&opt_ty)?;
+                (
+                    IterSource::HotListHandle {
+                        handle_reg: hr,
+                        opt_lid,
+                    },
+                    lr,
+                    (**elem).clone(),
+                    false,
+                )
+            }
             other => return Err(format!("unsupported ForIter iterable type {other}")),
         };
 
@@ -3094,36 +3267,104 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         });
         self.push_scope();
         if let Some(vn) = var {
-            let container_reg = match iter_src {
-                IterSource::PtrReg(r) => r,
+            let lv = match iter_src {
+                IterSource::HotListHandle {
+                    handle_reg,
+                    opt_lid,
+                } => {
+                    let sidx = self.alloc_frame_slot(opt_lid);
+                    let opt_p = self.alloc_reg(RegTy::MutPtr(opt_lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, opt_p, sidx, line);
+                    self.emit_rrr(
+                        Opcode::HotListOp,
+                        HotListOp::Get as u8,
+                        opt_p,
+                        handle_reg,
+                        idx_r,
+                        line,
+                    );
+                    let tag = self.alloc_reg(RegTy::U64);
+                    self.emit_rrr(Opcode::ReadTag, 0, tag, opt_p, 0, line);
+                    let zero = self.alloc_reg(RegTy::U64);
+                    self.emit_ri(Opcode::ConstU32Zero, 0, zero, 0, line);
+                    let some_br = self.cur_pc();
+                    self.emit_br(Opcode::JmpIfNeU64, 0, tag, zero, line);
+                    let none_jmp = self.cur_pc();
+                    self.emit_ri(Opcode::Jmp, 0, 0, 0, line);
+                    self.loop_stack
+                        .last_mut()
+                        .unwrap()
+                        .break_patches
+                        .push(none_jmp);
+                    let some_pc = self.cur_pc();
+                    self.patch_br(some_br, some_pc);
+                    self.extract_variant_field_as_local(opt_p, 1, 0, &elem_ty, line)?
+                }
+                IterSource::PtrReg(r) => {
+                    let elid = self.mb.lb.intern_ty(&elem_ty)?;
+                    let ep = self.alloc_reg(RegTy::ConstPtr(elid));
+                    if is_ringbuf {
+                        self.emit_rrr(Opcode::RingBufElemConstPtr, 0, ep, r, idx_r, line);
+                    } else {
+                        self.emit_rrr(Opcode::ElemConstPtr, 0, ep, r, idx_r, line);
+                    }
+                    match self.mb.val_kind_of(&elem_ty)? {
+                        ValKind::Unit => LocalVar::Unit,
+                        ValKind::Scalar(_) => {
+                            LocalVar::Reg(self.load_leaf_from_ptr(ep, elid, line)?)
+                        }
+                        ValKind::I128 => {
+                            LocalVar::I128(self.load_leaf_from_ptr(ep, elid, line)?)
+                        }
+                        ValKind::Agg(lid) => {
+                            if matches!(ity, Ty::Slice(_)) {
+                                // Slice<T> 在简律中严格只读且循环变量不可变，直接零拷贝绑定只读元素指针
+                                LocalVar::ConstPtr { reg: ep, lid }
+                            } else {
+                                let sidx = self.alloc_frame_slot(lid);
+                                let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                                self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
+                                let sz = self.mb.lb.layouts[lid as usize].size;
+                                self.emit_ptr_off(Opcode::CopyBytes, dp, ep, sz, line);
+                                LocalVar::Slot { slot_idx: sidx, lid }
+                            }
+                        }
+                    }
+                }
                 IterSource::FrameSlot { slot_idx, lid } => {
                     let mp = self.alloc_reg(RegTy::MutPtr(lid));
                     self.emit_ri(Opcode::FrameSlotPtr, 0, mp, slot_idx, line);
-                    self.ensure_const_ptr(mp, lid, true, line)
-                }
-            };
-            let elid = self.mb.lb.intern_ty(&elem_ty)?;
-            let ep = self.alloc_reg(RegTy::ConstPtr(elid));
-            if is_ringbuf {
-                self.emit_rrr(Opcode::RingBufElemConstPtr, 0, ep, container_reg, idx_r, line);
-            } else {
-                self.emit_rrr(Opcode::ElemConstPtr, 0, ep, container_reg, idx_r, line);
-            }
-            let lv = match self.mb.val_kind_of(&elem_ty)? {
-                ValKind::Unit => LocalVar::Unit,
-                ValKind::Scalar(_) => LocalVar::Reg(self.load_leaf_from_ptr(ep, elid, line)?),
-                ValKind::I128 => LocalVar::I128(self.load_leaf_from_ptr(ep, elid, line)?),
-                ValKind::Agg(lid) => {
-                    if matches!(ity, Ty::Slice(_)) {
-                        // Slice<T> 在简律中严格只读且循环变量不可变，直接零拷贝绑定只读元素指针
-                        LocalVar::ConstPtr { reg: ep, lid }
+                    let container_reg = self.ensure_const_ptr(mp, lid, true, line);
+                    let elid = self.mb.lb.intern_ty(&elem_ty)?;
+                    let ep = self.alloc_reg(RegTy::ConstPtr(elid));
+                    if is_ringbuf {
+                        self.emit_rrr(
+                            Opcode::RingBufElemConstPtr,
+                            0,
+                            ep,
+                            container_reg,
+                            idx_r,
+                            line,
+                        );
                     } else {
-                        let sidx = self.alloc_frame_slot(lid);
-                        let dp = self.alloc_reg(RegTy::MutPtr(lid));
-                        self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
-                        let sz = self.mb.lb.layouts[lid as usize].size;
-                        self.emit_ptr_off(Opcode::CopyBytes, dp, ep, sz, line);
-                        LocalVar::Slot { slot_idx: sidx, lid }
+                        self.emit_rrr(Opcode::ElemConstPtr, 0, ep, container_reg, idx_r, line);
+                    }
+                    match self.mb.val_kind_of(&elem_ty)? {
+                        ValKind::Unit => LocalVar::Unit,
+                        ValKind::Scalar(_) => {
+                            LocalVar::Reg(self.load_leaf_from_ptr(ep, elid, line)?)
+                        }
+                        ValKind::I128 => {
+                            LocalVar::I128(self.load_leaf_from_ptr(ep, elid, line)?)
+                        }
+                        ValKind::Agg(lid) => {
+                            let sidx = self.alloc_frame_slot(lid);
+                            let dp = self.alloc_reg(RegTy::MutPtr(lid));
+                            self.emit_ri(Opcode::FrameSlotPtr, 0, dp, sidx, line);
+                            let sz = self.mb.lb.layouts[lid as usize].size;
+                            self.emit_ptr_off(Opcode::CopyBytes, dp, ep, sz, line);
+                            LocalVar::Slot { slot_idx: sidx, lid }
+                        }
                     }
                 }
             };
@@ -3837,6 +4078,19 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if matches!(kind, LayoutKind::Unit) {
             return Ok(MirVal::Unit);
         }
+        if matches!(
+            kind,
+            LayoutKind::HotStrBuf
+                | LayoutKind::HotList { .. }
+                | LayoutKind::HotMap { .. }
+                | LayoutKind::HotSet { .. }
+                | LayoutKind::HotJson
+        ) {
+            let fp = self.alloc_reg(RegTy::ConstPtr(field_lid));
+            self.emit_ptr_off(Opcode::FieldConstPtr, fp, base_ptr, off, line);
+            let r = self.load_leaf_from_ptr(fp, field_lid, line)?;
+            return Ok(MirVal::Reg(r));
+        }
         // 聚合字段：若无指定目标槽且在同步函数，派生只读 FieldConstPtr（支撑 Hotfix 零拷贝嵌套状态机）；
         // 在异步函数中统一落入独立局部帧槽返回 MirVal::Slot，杜绝 ConstPtr 跨 await 存活！
         let fp = self.alloc_reg(RegTy::ConstPtr(field_lid));
@@ -4519,6 +4773,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let b = self.expect_reg(rv)?;
                     self.emit_rrr(Opcode::OptSliceEq, ne_aux, dst, a, b, line);
                 }
+                ValKind::Scalar(RegTy::HotHandle(_)) => {
+                    let a = self.expect_reg(lv)?;
+                    let b = self.expect_reg(rv)?;
+                    self.emit_rrr(Opcode::HotEq, ne_aux, dst, a, b, line);
+                }
                 ValKind::Scalar(_) => {
                     let w = match lt {
                         Ty::Int { width, .. } => width,
@@ -4958,9 +5217,24 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 MirVal::Ptr { .. } | MirVal::Slot { .. } => {
                     let (src_reg, lid, _) = self.expect_ptr(v, line)?;
                     let (dp, out_val) = self.resolve_target_ptr(dst_slot, lid, line);
-                    let sz = self.mb.lb.layouts[lid as usize].size;
-                    self.emit_ptr_off(Opcode::CopyBytes, dp, src_reg, sz, line);
+                    if self.mb.lb.layouts[lid as usize].contains_hot_handle() {
+                        self.emit_rrr(Opcode::HotCloneAgg, 0, dp, src_reg, 0, line);
+                    } else {
+                        let sz = self.mb.lb.layouts[lid as usize].size;
+                        self.emit_ptr_off(Opcode::CopyBytes, dp, src_reg, sz, line);
+                    }
                     Ok(out_val)
+                }
+                MirVal::Reg(src_reg)
+                    if matches!(
+                        self.reg_types.get(src_reg as usize),
+                        Some(RegTy::HotHandle(_))
+                    ) =>
+                {
+                    let rt = self.reg_types[src_reg as usize];
+                    let dst = self.alloc_reg(rt);
+                    self.emit_rrr(Opcode::HotClone, 0, dst, src_reg, 0, line);
+                    Ok(MirVal::Reg(dst))
                 }
                 other => Ok(other),
             };
@@ -5096,6 +5370,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             Ty::RingBuf(elem, cap) => {
                 self.lower_ringbuf_method(&elem, cap, receiver, method, args, expr_ty, dst_slot, line)
+            }
+            Ty::HotStrBuf => self.lower_hot_strbuf_method(receiver, method, args, line),
+            Ty::HotList(elem) => {
+                self.lower_hot_list_method(&elem, receiver, method, args, expr_ty, dst_slot, line)
+            }
+            Ty::HotMap(k_ty, v_ty) => self.lower_hot_map_method(
+                &k_ty, &v_ty, receiver, method, args, expr_ty, dst_slot, line,
+            ),
+            Ty::HotSet(elem) => self.lower_hot_set_method(&elem, receiver, method, args, line),
+            Ty::HotJson => {
+                self.lower_hot_json_method(receiver, method, args, expr_ty, dst_slot, line)
             }
             other => Err(format!("unsupported method call {other}.{method}")),
         }
@@ -5400,6 +5685,529 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             _ => Err(format!("unknown Option method '{method}'")),
+        }
+    }
+
+    /// 将参数值物化到紧邻新分配的寄存器窗口中（Unit 不分配寄存器返回 `None`，I128 占连续两槽）。
+    fn emit_hot_arg_into_next_reg(
+        &mut self,
+        val: MirVal,
+        ty: &Ty,
+        line: u32,
+    ) -> Result<Option<u16>, String> {
+        match self.mb.val_kind_of(ty)? {
+            ValKind::Unit => Ok(None),
+            ValKind::Scalar(rt) => {
+                let sr = self.expect_reg(val)?;
+                let dr = self.alloc_reg(rt);
+                self.emit_rrr(Opcode::Mov, 0, dr, sr, 0, line);
+                Ok(Some(dr))
+            }
+            ValKind::I128 => {
+                let sr = self.expect_i128(val)?;
+                let dr = self.alloc_i128_pair();
+                self.emit_rrr(Opcode::MovI128, 0, dr, sr, 0, line);
+                Ok(Some(dr))
+            }
+            ValKind::Agg(lid) => match val {
+                MirVal::Slot { slot_idx, .. } => {
+                    let dr = self.alloc_reg(RegTy::MutPtr(lid));
+                    self.emit_ri(Opcode::FrameSlotPtr, 0, dr, slot_idx, line);
+                    Ok(Some(dr))
+                }
+                MirVal::Ptr { reg, is_mut, .. } => {
+                    let dr = self.alloc_reg(if is_mut {
+                        RegTy::MutPtr(lid)
+                    } else {
+                        RegTy::ConstPtr(lid)
+                    });
+                    self.emit_rrr(Opcode::Mov, 0, dr, reg, 0, line);
+                    Ok(Some(dr))
+                }
+                _ => Err("expected aggregate value for std::hot operand".to_string()),
+            },
+        }
+    }
+
+    fn lower_std_hot_ctor(
+        &mut self,
+        hk: HotTypeKind,
+        member: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        if hk == HotTypeKind::Json && matches!(member, "parse" | "decimal_str") {
+            let av = self.lower_expr_val(&args[0])?;
+            if self.terminated {
+                return Ok(MirVal::Unit);
+            }
+            let sr = self.expect_reg(av)?;
+            let rlid = self.mb.lb.intern_ty(expr_ty)?;
+            let (dp, out_val) = self.resolve_target_ptr(dst_slot, rlid, line);
+            let op = if member == "parse" {
+                HotJsonOp::Parse
+            } else {
+                HotJsonOp::DecimalStr
+            };
+            self.emit_rrr(Opcode::HotJsonOp, op as u8, dp, sr, 0, line);
+            return Ok(out_val);
+        }
+
+        let (kind, arg_reg) = match (hk, member) {
+            (HotTypeKind::StrBuf, "new") => (HotNewKind::StrBufNew, 0u16),
+            (HotTypeKind::StrBuf, "with_cap") => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                (HotNewKind::StrBufWithCap, self.expect_reg(av)?)
+            }
+            (HotTypeKind::StrBuf, "from_str") => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                (HotNewKind::StrBufFromStr, self.expect_reg(av)?)
+            }
+            (HotTypeKind::List, "new") => (HotNewKind::ListNew, 0u16),
+            (HotTypeKind::List, "with_cap") => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                (HotNewKind::ListWithCap, self.expect_reg(av)?)
+            }
+            (HotTypeKind::Map, "new") => (HotNewKind::MapNew, 0u16),
+            (HotTypeKind::Set, "new") => (HotNewKind::SetNew, 0u16),
+            (HotTypeKind::Json, "null") => (HotNewKind::JsonNull, 0u16),
+            (HotTypeKind::Json, "array") => (HotNewKind::JsonArray, 0u16),
+            (HotTypeKind::Json, "object") => (HotNewKind::JsonObject, 0u16),
+            (HotTypeKind::Json, "bool") => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                (HotNewKind::JsonBool, self.expect_reg(av)?)
+            }
+            (HotTypeKind::Json, "int") => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                (HotNewKind::JsonInt, self.expect_reg(av)?)
+            }
+            (HotTypeKind::Json, "str") => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                (HotNewKind::JsonStr, self.expect_reg(av)?)
+            }
+            _ => return Err(format!("unknown std::hot constructor '{hk:?}::{member}'")),
+        };
+
+        let hlid = self.mb.lb.intern_ty(expr_ty)?;
+        let dst = self.alloc_reg(RegTy::HotHandle(hlid));
+        self.emit_rrr(Opcode::HotNew, kind as u8, dst, arg_reg, 0, line);
+        Ok(MirVal::Reg(dst))
+    }
+
+    fn lower_hot_strbuf_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let hr = self.expect_reg(rv)?;
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotLen, 1, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "push_str" | "push_byte" => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ar = self.expect_reg(av)?;
+                let op = if method == "push_str" {
+                    HotStrBufOp::PushStr
+                } else {
+                    HotStrBufOp::PushByte
+                };
+                self.emit_rrr(Opcode::HotStrBufOp, op as u8, 0, hr, ar, line);
+                Ok(MirVal::Unit)
+            }
+            "clear" => {
+                self.emit_rrr(Opcode::HotClear, 0, 0, hr, 0, line);
+                Ok(MirVal::Unit)
+            }
+            "as_str" => {
+                let dst = self.alloc_reg(RegTy::Str);
+                self.emit_rrr(Opcode::HotStrBufOp, HotStrBufOp::AsStr as u8, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("unknown std::hot::StrBuf method '{method}'")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_hot_list_method(
+        &mut self,
+        elem: &Ty,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let hr = self.expect_reg(rv)?;
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotLen, 1, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "push" => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ar = self.emit_hot_arg_into_next_reg(av, elem, line)?.unwrap_or(0);
+                self.emit_rrr(Opcode::HotListOp, HotListOp::Push as u8, 0, hr, ar, line);
+                Ok(MirVal::Unit)
+            }
+            "pop" => {
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                self.emit_rrr(Opcode::HotListOp, HotListOp::Pop as u8, dp, hr, 0, line);
+                Ok(out_val)
+            }
+            "get" => {
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                self.emit_rrr(Opcode::HotListOp, HotListOp::Get as u8, dp, hr, ir, line);
+                Ok(out_val)
+            }
+            "set" => {
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let vv = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                // `HotListOp::Set` 要求 `pair_base` 为 U64 下标，若元素非 Unit 则紧随 `pair_base + 1`
+                let pair_base = self.alloc_reg(RegTy::U64);
+                let idx_src = self.expect_reg(iv)?;
+                self.emit_rrr(Opcode::Mov, 0, pair_base, idx_src, 0, line);
+                let _ = self.emit_hot_arg_into_next_reg(vv, elem, line)?;
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotListOp, HotListOp::Set as u8, dst, hr, pair_base, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "clear" => {
+                self.emit_rrr(Opcode::HotClear, 0, 0, hr, 0, line);
+                Ok(MirVal::Unit)
+            }
+            _ => Err(format!("unknown std::hot::List method '{method}'")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_hot_map_method(
+        &mut self,
+        k_ty: &Ty,
+        v_ty: &Ty,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let hr = self.expect_reg(rv)?;
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotLen, 1, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "insert" => {
+                let kv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let vv = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                let kr = self.emit_hot_arg_into_next_reg(kv, k_ty, line)?;
+                let vr = self.emit_hot_arg_into_next_reg(vv, v_ty, line)?;
+                let kv_base = kr.or(vr).unwrap_or(0);
+                self.emit_rrr(Opcode::HotMapOp, HotMapOp::Insert as u8, dp, hr, kv_base, line);
+                Ok(out_val)
+            }
+            "get" | "remove" => {
+                let kv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let kr = self.emit_hot_arg_into_next_reg(kv, k_ty, line)?.unwrap_or(0);
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                let op = if method == "get" {
+                    HotMapOp::Get
+                } else {
+                    HotMapOp::Remove
+                };
+                self.emit_rrr(Opcode::HotMapOp, op as u8, dp, hr, kr, line);
+                Ok(out_val)
+            }
+            "contains_key" => {
+                let kv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let kr = self.emit_hot_arg_into_next_reg(kv, k_ty, line)?.unwrap_or(0);
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(
+                    Opcode::HotMapOp,
+                    HotMapOp::ContainsKey as u8,
+                    dst,
+                    hr,
+                    kr,
+                    line,
+                );
+                Ok(MirVal::Reg(dst))
+            }
+            "clear" => {
+                self.emit_rrr(Opcode::HotClear, 0, 0, hr, 0, line);
+                Ok(MirVal::Unit)
+            }
+            "keys" => {
+                let list_lid = self.mb.lb.intern_ty(&Ty::HotList(Box::new(k_ty.clone())))?;
+                let dst = self.alloc_reg(RegTy::HotHandle(list_lid));
+                self.emit_rrr(Opcode::HotMapOp, HotMapOp::Keys as u8, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("unknown std::hot::Map method '{method}'")),
+        }
+    }
+
+    fn lower_hot_set_method(
+        &mut self,
+        elem: &Ty,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let hr = self.expect_reg(rv)?;
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotLen, 1, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "insert" | "contains" | "remove" => {
+                let ev = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let er = self.emit_hot_arg_into_next_reg(ev, elem, line)?.unwrap_or(0);
+                let op = match method {
+                    "insert" => HotSetOp::Insert,
+                    "contains" => HotSetOp::Contains,
+                    _ => HotSetOp::Remove,
+                };
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotSetOp, op as u8, dst, hr, er, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "clear" => {
+                self.emit_rrr(Opcode::HotClear, 0, 0, hr, 0, line);
+                Ok(MirVal::Unit)
+            }
+            "to_list" => {
+                let list_lid = self.mb.lb.intern_ty(&Ty::HotList(Box::new(elem.clone())))?;
+                let dst = self.alloc_reg(RegTy::HotHandle(list_lid));
+                self.emit_rrr(Opcode::HotSetOp, HotSetOp::ToList as u8, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("unknown std::hot::Set method '{method}'")),
+        }
+    }
+
+    fn lower_hot_json_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let hr = self.expect_reg(rv)?;
+        match method {
+            "stringify" => {
+                let dst = self.alloc_reg(RegTy::Str);
+                self.emit_rrr(Opcode::HotJsonOp, HotJsonOp::Stringify as u8, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_null" => {
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotJsonOp, HotJsonOp::IsNull as u8, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::HotLen, 0, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "as_bool" | "as_i64" | "as_decimal_str" | "as_str" => {
+                let jop = match method {
+                    "as_bool" => HotJsonOp::AsBool,
+                    "as_i64" => HotJsonOp::AsI64,
+                    "as_decimal_str" => HotJsonOp::AsDecimalStr,
+                    _ => HotJsonOp::AsStr,
+                };
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                self.emit_rrr(Opcode::HotJsonOp, jop as u8, dp, hr, 0, line);
+                Ok(out_val)
+            }
+            "get_index" => {
+                let iv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ir = self.expect_reg(iv)?;
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                self.emit_rrr(Opcode::HotJsonOp, HotJsonOp::GetIndex as u8, dp, hr, ir, line);
+                Ok(out_val)
+            }
+            "get_field" => {
+                let kv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let kr = self.expect_reg(kv)?;
+                let olid = self.mb.lb.intern_ty(expr_ty)?;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                self.emit_rrr(Opcode::HotJsonOp, HotJsonOp::GetField as u8, dp, hr, kr, line);
+                Ok(out_val)
+            }
+            "push" => {
+                let vv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let vr = self.expect_reg(vv)?;
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::HotJsonOp, HotJsonOp::Push as u8, dst, hr, vr, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "set_field" => {
+                let kv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let vv = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let kv_base = self.emit_hot_arg_into_next_reg(kv, &Ty::Str, line)?.unwrap();
+                let _ = self.emit_hot_arg_into_next_reg(vv, &Ty::HotJson, line)?;
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(
+                    Opcode::HotJsonOp,
+                    HotJsonOp::SetField as u8,
+                    dst,
+                    hr,
+                    kv_base,
+                    line,
+                );
+                Ok(MirVal::Reg(dst))
+            }
+            "remove_field" => {
+                let kv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let kr = self.expect_reg(kv)?;
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(
+                    Opcode::HotJsonOp,
+                    HotJsonOp::RemoveField as u8,
+                    dst,
+                    hr,
+                    kr,
+                    line,
+                );
+                Ok(MirVal::Reg(dst))
+            }
+            "keys" => {
+                let list_lid = self.mb.lb.intern_ty(&Ty::HotList(Box::new(Ty::Str)))?;
+                let dst = self.alloc_reg(RegTy::HotHandle(list_lid));
+                self.emit_rrr(Opcode::HotJsonOp, HotJsonOp::Keys as u8, dst, hr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("unknown std::hot::Json method '{method}'")),
         }
     }
 
@@ -6159,6 +6967,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             match target {
                 ResolvedPathTarget::FnCall(fn_key) | ResolvedPathTarget::MonoFnCall(fn_key) => {
                     return self.lower_fn_call_by_key(&fn_key, args, is_await, dst_slot, line);
+                }
+                ResolvedPathTarget::StdHotCtor(hk, member) => {
+                    return self.lower_std_hot_ctor(hk, &member, args, expr_ty, dst_slot, line);
                 }
                 ResolvedPathTarget::BuiltinAssoc(ukey, mem) => {
                     let av = self.lower_expr_val(&args[0])?;
@@ -8219,6 +9030,171 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 reads.push(a);
                 reads.push(b);
             }
+            Opcode::HotNew => {
+                let (sub, dst, a, _) = dec_rrr(ins);
+                writes.push(dst);
+                if matches!(
+                    HotNewKind::from_u8(sub),
+                    Some(
+                        HotNewKind::StrBufWithCap
+                            | HotNewKind::StrBufFromStr
+                            | HotNewKind::ListWithCap
+                            | HotNewKind::JsonBool
+                            | HotNewKind::JsonInt
+                            | HotNewKind::JsonStr
+                    )
+                ) {
+                    reads.push(a);
+                }
+            }
+            Opcode::HotClone | Opcode::HotLen => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+            }
+            Opcode::HotCloneAgg => {
+                let (_, dp, sp, _) = dec_rrr(ins);
+                reads.push(dp);
+                reads.push(sp);
+            }
+            Opcode::HotClear => {
+                let (_, _, handle, _) = dec_rrr(ins);
+                reads.push(handle);
+            }
+            Opcode::HotStrBufOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                reads.push(handle);
+                match HotStrBufOp::from_u8(sub) {
+                    Some(HotStrBufOp::AsStr) => writes.push(dst),
+                    Some(HotStrBufOp::PushStr | HotStrBufOp::PushByte) => reads.push(arg),
+                    None => {}
+                }
+            }
+            Opcode::HotListOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                reads.push(handle);
+                let e_slots = self.hot_list_elem_slots(handle);
+                match HotListOp::from_u8(sub) {
+                    Some(HotListOp::Push) => {
+                        for k in 0..e_slots {
+                            reads.push(arg + k);
+                        }
+                        if e_slots > 1 {
+                            window = Some((arg, e_slots));
+                        }
+                    }
+                    Some(HotListOp::Pop) => reads.push(dst),
+                    Some(HotListOp::Get) => {
+                        reads.push(dst);
+                        reads.push(arg);
+                    }
+                    Some(HotListOp::Set) => {
+                        writes.push(dst);
+                        let total = 1 + e_slots;
+                        for k in 0..total {
+                            reads.push(arg + k);
+                        }
+                        window = Some((arg, total));
+                    }
+                    None => {}
+                }
+            }
+            Opcode::HotMapOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                reads.push(handle);
+                let (k_slots, v_slots) = self.hot_map_kv_slots(handle);
+                match HotMapOp::from_u8(sub) {
+                    Some(HotMapOp::Insert) => {
+                        reads.push(dst);
+                        let total = k_slots + v_slots;
+                        for k in 0..total {
+                            reads.push(arg + k);
+                        }
+                        if total > 1 {
+                            window = Some((arg, total));
+                        }
+                    }
+                    Some(HotMapOp::Get | HotMapOp::Remove) => {
+                        reads.push(dst);
+                        for k in 0..k_slots {
+                            reads.push(arg + k);
+                        }
+                        if k_slots > 1 {
+                            window = Some((arg, k_slots));
+                        }
+                    }
+                    Some(HotMapOp::ContainsKey) => {
+                        writes.push(dst);
+                        for k in 0..k_slots {
+                            reads.push(arg + k);
+                        }
+                        if k_slots > 1 {
+                            window = Some((arg, k_slots));
+                        }
+                    }
+                    Some(HotMapOp::Keys) => writes.push(dst),
+                    None => {}
+                }
+            }
+            Opcode::HotSetOp => {
+                let (sub, dst, handle, arg) = dec_rrr(ins);
+                reads.push(handle);
+                let e_slots = self.hot_set_elem_slots(handle);
+                match HotSetOp::from_u8(sub) {
+                    Some(HotSetOp::Insert | HotSetOp::Contains | HotSetOp::Remove) => {
+                        writes.push(dst);
+                        for k in 0..e_slots {
+                            reads.push(arg + k);
+                        }
+                        if e_slots > 1 {
+                            window = Some((arg, e_slots));
+                        }
+                    }
+                    Some(HotSetOp::ToList) => writes.push(dst),
+                    None => {}
+                }
+            }
+            Opcode::HotJsonOp => {
+                let (sub, dst, a, b) = dec_rrr(ins);
+                reads.push(a);
+                match HotJsonOp::from_u8(sub) {
+                    Some(
+                        HotJsonOp::Parse
+                        | HotJsonOp::DecimalStr
+                        | HotJsonOp::AsBool
+                        | HotJsonOp::AsI64
+                        | HotJsonOp::AsDecimalStr
+                        | HotJsonOp::AsStr,
+                    ) => {
+                        reads.push(dst);
+                    }
+                    Some(HotJsonOp::GetIndex | HotJsonOp::GetField) => {
+                        reads.push(dst);
+                        reads.push(b);
+                    }
+                    Some(HotJsonOp::Stringify | HotJsonOp::IsNull | HotJsonOp::Keys) => {
+                        writes.push(dst);
+                    }
+                    Some(HotJsonOp::Push | HotJsonOp::RemoveField) => {
+                        writes.push(dst);
+                        reads.push(b);
+                    }
+                    Some(HotJsonOp::SetField) => {
+                        writes.push(dst);
+                        reads.push(b);
+                        reads.push(b + 1);
+                        window = Some((b, 2));
+                    }
+                    None => {}
+                }
+            }
+            Opcode::HotEq => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                reads.push(b);
+            }
+            Opcode::HotGcSafepoint => {}
         }
         (writes, reads, window)
     }
@@ -8543,7 +9519,199 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let (aux, dst, a, b) = dec_rrr(ins);
                 enc_rrr(op, aux, mw(dst), mr(a), mr(b))
             }
+            Opcode::HotNew => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let na = if matches!(
+                    HotNewKind::from_u8(aux),
+                    Some(
+                        HotNewKind::StrBufWithCap
+                            | HotNewKind::StrBufFromStr
+                            | HotNewKind::ListWithCap
+                            | HotNewKind::JsonBool
+                            | HotNewKind::JsonInt
+                            | HotNewKind::JsonStr
+                    )
+                ) {
+                    mr(a)
+                } else {
+                    a
+                };
+                enc_rrr(op, aux, mw(dst), na, b)
+            }
+            Opcode::HotClone | Opcode::HotLen => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mw(dst), mr(a), b)
+            }
+            Opcode::HotCloneAgg => {
+                let (aux, dp, sp, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mr(dp), mr(sp), b)
+            }
+            Opcode::HotClear => {
+                let (aux, dst, handle, b) = dec_rrr(ins);
+                enc_rrr(op, aux, dst, mr(handle), b)
+            }
+            Opcode::HotStrBufOp => {
+                let (aux, dst, handle, arg) = dec_rrr(ins);
+                match HotStrBufOp::from_u8(aux) {
+                    Some(HotStrBufOp::AsStr) => enc_rrr(op, aux, mw(dst), mr(handle), arg),
+                    Some(HotStrBufOp::PushStr | HotStrBufOp::PushByte) => {
+                        enc_rrr(op, aux, dst, mr(handle), mr(arg))
+                    }
+                    None => ins,
+                }
+            }
+            Opcode::HotListOp => {
+                let (aux, dst, handle, arg) = dec_rrr(ins);
+                let e_slots = self.hot_list_elem_slots(handle);
+                match HotListOp::from_u8(aux) {
+                    Some(HotListOp::Push) => {
+                        let na = if e_slots == 1 || (e_slots > 1 && rewrite_writes) {
+                            mr(arg)
+                        } else {
+                            arg
+                        };
+                        enc_rrr(op, aux, dst, mr(handle), na)
+                    }
+                    Some(HotListOp::Pop) => enc_rrr(op, aux, mr(dst), mr(handle), arg),
+                    Some(HotListOp::Get) => enc_rrr(op, aux, mr(dst), mr(handle), mr(arg)),
+                    Some(HotListOp::Set) => {
+                        let na = if rewrite_writes { mr(arg) } else { arg };
+                        enc_rrr(op, aux, mw(dst), mr(handle), na)
+                    }
+                    None => ins,
+                }
+            }
+            Opcode::HotMapOp => {
+                let (aux, dst, handle, arg) = dec_rrr(ins);
+                let (k_slots, v_slots) = self.hot_map_kv_slots(handle);
+                match HotMapOp::from_u8(aux) {
+                    Some(HotMapOp::Insert) => {
+                        let total = k_slots + v_slots;
+                        let na = if total == 1 || (total > 1 && rewrite_writes) {
+                            mr(arg)
+                        } else {
+                            arg
+                        };
+                        enc_rrr(op, aux, mr(dst), mr(handle), na)
+                    }
+                    Some(HotMapOp::Get | HotMapOp::Remove) => {
+                        let na = if k_slots == 1 || (k_slots > 1 && rewrite_writes) {
+                            mr(arg)
+                        } else {
+                            arg
+                        };
+                        enc_rrr(op, aux, mr(dst), mr(handle), na)
+                    }
+                    Some(HotMapOp::ContainsKey) => {
+                        let na = if k_slots == 1 || (k_slots > 1 && rewrite_writes) {
+                            mr(arg)
+                        } else {
+                            arg
+                        };
+                        enc_rrr(op, aux, mw(dst), mr(handle), na)
+                    }
+                    Some(HotMapOp::Keys) => enc_rrr(op, aux, mw(dst), mr(handle), arg),
+                    None => ins,
+                }
+            }
+            Opcode::HotSetOp => {
+                let (aux, dst, handle, arg) = dec_rrr(ins);
+                let e_slots = self.hot_set_elem_slots(handle);
+                match HotSetOp::from_u8(aux) {
+                    Some(HotSetOp::Insert | HotSetOp::Contains | HotSetOp::Remove) => {
+                        let na = if e_slots == 1 || (e_slots > 1 && rewrite_writes) {
+                            mr(arg)
+                        } else {
+                            arg
+                        };
+                        enc_rrr(op, aux, mw(dst), mr(handle), na)
+                    }
+                    Some(HotSetOp::ToList) => enc_rrr(op, aux, mw(dst), mr(handle), arg),
+                    None => ins,
+                }
+            }
+            Opcode::HotJsonOp => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                match HotJsonOp::from_u8(aux) {
+                    Some(
+                        HotJsonOp::Parse
+                        | HotJsonOp::DecimalStr
+                        | HotJsonOp::AsBool
+                        | HotJsonOp::AsI64
+                        | HotJsonOp::AsDecimalStr
+                        | HotJsonOp::AsStr,
+                    ) => enc_rrr(op, aux, mr(dst), mr(a), b),
+                    Some(HotJsonOp::GetIndex | HotJsonOp::GetField) => {
+                        enc_rrr(op, aux, mr(dst), mr(a), mr(b))
+                    }
+                    Some(HotJsonOp::Stringify | HotJsonOp::IsNull | HotJsonOp::Keys) => {
+                        enc_rrr(op, aux, mw(dst), mr(a), b)
+                    }
+                    Some(HotJsonOp::Push | HotJsonOp::RemoveField) => {
+                        enc_rrr(op, aux, mw(dst), mr(a), mr(b))
+                    }
+                    Some(HotJsonOp::SetField) => {
+                        let nb = if rewrite_writes { mr(b) } else { b };
+                        enc_rrr(op, aux, mw(dst), mr(a), nb)
+                    }
+                    None => ins,
+                }
+            }
+            Opcode::HotEq => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mw(dst), mr(a), mr(b))
+            }
+            Opcode::HotGcSafepoint => ins,
         }
+    }
+
+    fn layout_reg_slots_for_mir(&self, lid: LayoutId) -> u16 {
+        match self.mb.lb.layouts.get(lid as usize).map(|l| &l.kind) {
+            Some(LayoutKind::Unit) | None => 0,
+            Some(LayoutKind::Int(IntWidth::I128)) => 2,
+            _ => 1,
+        }
+    }
+
+    fn hot_list_elem_slots(&self, handle: u16) -> u16 {
+        let Some(RegTy::HotHandle(hlid)) = self.reg_types.get(handle as usize) else {
+            return 0;
+        };
+        let Some(LayoutKind::HotList { elem_layout }) =
+            self.mb.lb.layouts.get(*hlid as usize).map(|l| &l.kind)
+        else {
+            return 0;
+        };
+        self.layout_reg_slots_for_mir(*elem_layout)
+    }
+
+    fn hot_set_elem_slots(&self, handle: u16) -> u16 {
+        let Some(RegTy::HotHandle(hlid)) = self.reg_types.get(handle as usize) else {
+            return 0;
+        };
+        let Some(LayoutKind::HotSet { elem_layout }) =
+            self.mb.lb.layouts.get(*hlid as usize).map(|l| &l.kind)
+        else {
+            return 0;
+        };
+        self.layout_reg_slots_for_mir(*elem_layout)
+    }
+
+    fn hot_map_kv_slots(&self, handle: u16) -> (u16, u16) {
+        let Some(RegTy::HotHandle(hlid)) = self.reg_types.get(handle as usize) else {
+            return (0, 0);
+        };
+        let Some(LayoutKind::HotMap {
+            key_layout,
+            val_layout,
+        }) = self.mb.lb.layouts.get(*hlid as usize).map(|l| &l.kind)
+        else {
+            return (0, 0);
+        };
+        (
+            self.layout_reg_slots_for_mir(*key_layout),
+            self.layout_reg_slots_for_mir(*val_layout),
+        )
     }
 
     /// 折叠相邻单消费 `Op tmp, ...; Mov dst, tmp` 为 `Op dst, ...`（消除 `let x = expr` 与 `x = expr` 冗余搬运）。
@@ -9382,6 +10550,539 @@ const fn fused_jmp_if_opcode(is_i64: bool, c: CmpCond) -> Opcode {
             CmpCond::Ge => Opcode::JmpIfGeU64,
         }
     }
+}
+
+/// 跨包热更包编译静态调用图 BFS 闭包结果。
+#[derive(Default)]
+pub(crate) struct HotfixReachableSet {
+    pub(crate) user_fns: HashSet<String>,
+    pub(crate) mono_fns: HashSet<String>,
+    pub(crate) impl_methods: HashSet<String>,
+    pub(crate) owned_iters: HashSet<String>,
+    pub(crate) required_states: BTreeSet<String>,
+    pub(crate) errors: Vec<String>,
+}
+
+enum ClosureWork {
+    User(String),
+    Mono(String),
+    ImplMethod(String),
+}
+
+struct ClosureCtx<'a> {
+    info: &'a TypeInfo,
+    hotfix_pkg_id: usize,
+    user_decls: HashMap<String, (usize, ModuleKind, &'a FnDecl)>,
+    mono_decls: HashMap<String, (usize, &'a MonoFnDecl)>,
+    impl_decls: HashMap<String, (usize, ModuleKind, &'a ImplMethodDef, &'a ImplMethodInfo)>,
+    cl: HotfixReachableSet,
+    queue: VecDeque<ClosureWork>,
+}
+
+impl<'a> ClosureCtx<'a> {
+    fn enqueue_fn_key(&mut self, key: &str) {
+        if self.user_decls.contains_key(key) {
+            if self.cl.user_fns.insert(key.to_string()) {
+                self.queue.push_back(ClosureWork::User(key.to_string()));
+            }
+        } else if self.mono_decls.contains_key(key) {
+            if self.cl.mono_fns.insert(key.to_string()) {
+                self.queue.push_back(ClosureWork::Mono(key.to_string()));
+            }
+        } else if self.impl_decls.contains_key(key) && self.cl.impl_methods.insert(key.to_string()) {
+            self.queue
+                .push_back(ClosureWork::ImplMethod(key.to_string()));
+        }
+    }
+
+    fn enqueue_impl_key(&mut self, key: &str) {
+        if self.impl_decls.contains_key(key) && self.cl.impl_methods.insert(key.to_string()) {
+            self.queue
+                .push_back(ClosureWork::ImplMethod(key.to_string()));
+        }
+    }
+
+    fn visit_pipe(&mut self, pipe: &IterPipeKind) {
+        if !pipe.is_borrowed() {
+            self.cl.owned_iters.insert(pipe.canon_key());
+        }
+        match pipe {
+            IterPipeKind::Take { inner }
+            | IterPipeKind::Skip { inner }
+            | IterPipeKind::StepBy { inner } => self.visit_pipe(inner),
+            IterPipeKind::Filter { inner, pred_fn } => {
+                self.enqueue_fn_key(pred_fn);
+                self.visit_pipe(inner);
+            }
+            IterPipeKind::Map { inner, map_fn, .. } => {
+                self.enqueue_fn_key(map_fn);
+                self.visit_pipe(inner);
+            }
+            IterPipeKind::Chain { first, second, .. } => {
+                self.visit_pipe(first);
+                self.visit_pipe(second);
+            }
+            IterPipeKind::UserOwned { ty, .. } => {
+                let tkey = ty.strip_refinement().target_type_key();
+                if let Some(m) = self
+                    .info
+                    .impls
+                    .get(&("Iterator".to_string(), tkey))
+                    .and_then(|im| im.methods.get("next"))
+                {
+                    self.enqueue_impl_key(&m.fn_key.clone());
+                }
+            }
+            IterPipeKind::Range { .. }
+            | IterPipeKind::ArrayRef { .. }
+            | IterPipeKind::SliceRef { .. }
+            | IterPipeKind::RingBufRef { .. }
+            | IterPipeKind::HotListRef { .. } => {}
+        }
+    }
+
+    fn visit_block(&mut self, blk: &Block, check_pulled_hotfix: bool) {
+        for s in &blk.stmts {
+            self.visit_stmt(s, check_pulled_hotfix);
+        }
+        if let Some(tail) = &blk.tail {
+            self.visit_expr(tail, check_pulled_hotfix);
+        }
+    }
+
+    fn visit_if(&mut self, node: &IfNode, check_pulled_hotfix: bool) {
+        self.visit_expr(&node.cond, check_pulled_hotfix);
+        self.visit_block(&node.then_block, check_pulled_hotfix);
+        if let Some(eb) = &node.else_branch {
+            match eb.as_ref() {
+                ElseBranch::Block(b) => self.visit_block(b, check_pulled_hotfix),
+                ElseBranch::ElseIf(ei) => self.visit_if(ei, check_pulled_hotfix),
+            }
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt, check_pulled_hotfix: bool) {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { value, .. } => {
+                self.visit_expr(value, check_pulled_hotfix);
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.visit_expr(target, check_pulled_hotfix);
+                self.visit_expr(value, check_pulled_hotfix);
+            }
+            Stmt::If(node) => self.visit_if(node, check_pulled_hotfix),
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.visit_expr(scrutinee, check_pulled_hotfix);
+                for a in arms {
+                    self.visit_expr(&a.body, check_pulled_hotfix);
+                }
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                self.visit_expr(start, check_pulled_hotfix);
+                self.visit_expr(end, check_pulled_hotfix);
+                self.visit_block(body, check_pulled_hotfix);
+            }
+            Stmt::ForIter { iter, body, .. } => {
+                if let Some(ity) = self.info.expr_tys.get(&iter.id) {
+                    let base = ity.strip_refinement();
+                    if let Ty::Iter(pipe) = &base {
+                        self.visit_pipe(pipe);
+                    } else if let Some(im) = self
+                        .info
+                        .impls
+                        .get(&("Iterator".to_string(), base.target_type_key()))
+                    {
+                        if let Some(m) = im.methods.get("next") {
+                            self.enqueue_impl_key(&m.fn_key.clone());
+                        }
+                        if let Some(item_ty) = im.assoc_types.get("Item").cloned() {
+                            let pipe = IterPipeKind::UserOwned {
+                                ty: Box::new(base),
+                                item: Box::new(item_ty),
+                            };
+                            self.cl.owned_iters.insert(pipe.canon_key());
+                        }
+                    }
+                }
+                self.visit_expr(iter, check_pulled_hotfix);
+                self.visit_block(body, check_pulled_hotfix);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr, check_pulled_hotfix: bool) {
+        if let Some(target) = self.info.resolved_paths.get(&expr.id) {
+            match target {
+                ResolvedPathTarget::FnCall(k) => self.enqueue_fn_key(&k.clone()),
+                ResolvedPathTarget::MonoFnCall(k) => {
+                    if self.mono_decls.contains_key(k) && self.cl.mono_fns.insert(k.clone()) {
+                        self.queue.push_back(ClosureWork::Mono(k.clone()));
+                    }
+                }
+                ResolvedPathTarget::StateBlockCtor(s)
+                | ResolvedPathTarget::StateMachineInit(s, _)
+                    if check_pulled_hotfix =>
+                {
+                    self.cl.errors.push(format!(
+                        "hotfix reachable helper cannot construct state/machine '{s}'"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        match self.info.resolved_methods.get(&expr.id) {
+            Some(ResolvedMethodTarget::ImplMethod { fn_key, .. }) => {
+                self.enqueue_impl_key(&fn_key.clone());
+            }
+            Some(ResolvedMethodTarget::IterOp { op, pipe }) => {
+                self.visit_pipe(pipe);
+                match op {
+                    IterMethodOp::Filter(k)
+                    | IterMethodOp::Map(k)
+                    | IterMethodOp::Any(k)
+                    | IterMethodOp::All(k)
+                    | IterMethodOp::Find(k)
+                    | IterMethodOp::Fold(k) => self.enqueue_fn_key(&k.clone()),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if let Some(fp) = self.info.format_plans.get(&expr.id) {
+            for arg in &fp.args {
+                if let crate::types::FormatArgMode::CustomDebugCall { fn_key, .. } = arg {
+                    self.enqueue_impl_key(&fn_key.clone());
+                }
+            }
+        }
+        if let Some(Ty::Iter(pipe)) = self
+            .info
+            .expr_tys
+            .get(&expr.id)
+            .map(|ety| ety.strip_refinement())
+        {
+            self.visit_pipe(&pipe);
+        }
+
+        match &expr.kind {
+            ExprKind::FieldAccess { base, .. } => self.visit_expr(base, check_pulled_hotfix),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if check_pulled_hotfix
+                    && method == "step"
+                    && self
+                        .info
+                        .expr_tys
+                        .get(&receiver.id)
+                        .is_some_and(|rty| matches!(rty.strip_refinement(), Ty::StateMachine(_)))
+                {
+                    self.cl.errors.push(
+                        "hotfix reachable helper cannot call StateMachine::step".to_string(),
+                    );
+                }
+                self.visit_expr(receiver, check_pulled_hotfix);
+                for a in args {
+                    self.visit_expr(a, check_pulled_hotfix);
+                }
+            }
+            ExprKind::Index { base, index } => {
+                self.visit_expr(base, check_pulled_hotfix);
+                self.visit_expr(index, check_pulled_hotfix);
+            }
+            ExprKind::Try { expr: inner } | ExprKind::Unary { expr: inner, .. } => {
+                self.visit_expr(inner, check_pulled_hotfix);
+            }
+            ExprKind::FnCall { args, .. }
+            | ExprKind::PathCall { args, .. }
+            | ExprKind::EmbedBytes { args }
+            | ExprKind::EmbedStr { args }
+            | ExprKind::Format { args } => {
+                for a in args {
+                    self.visit_expr(a, check_pulled_hotfix);
+                }
+            }
+            ExprKind::PathStruct { fields, .. } | ExprKind::StructLit { fields, .. } => {
+                if check_pulled_hotfix
+                    && self
+                        .info
+                        .expr_tys
+                        .get(&expr.id)
+                        .is_some_and(|ty| ty.contains_state_or_sm(self.info.tables()))
+                {
+                    self.cl.errors.push(
+                        "hotfix reachable helper cannot construct StateBlock or StateMachine"
+                            .to_string(),
+                    );
+                }
+                for (_, fe, _) in fields {
+                    self.visit_expr(fe, check_pulled_hotfix);
+                }
+            }
+            ExprKind::ArrayLit { elems } => {
+                for e in elems {
+                    self.visit_expr(e, check_pulled_hotfix);
+                }
+            }
+            ExprKind::ArrayRepeat { init, .. } => self.visit_expr(init, check_pulled_hotfix),
+            ExprKind::Range { start, end, .. } | ExprKind::Binary { left: start, right: end, .. } => {
+                self.visit_expr(start, check_pulled_hotfix);
+                self.visit_expr(end, check_pulled_hotfix);
+            }
+            ExprKind::If(node) => self.visit_if(node, check_pulled_hotfix),
+            ExprKind::Match { scrutinee, arms } => {
+                self.visit_expr(scrutinee, check_pulled_hotfix);
+                for a in arms {
+                    self.visit_expr(&a.body, check_pulled_hotfix);
+                }
+            }
+            ExprKind::Block(b) => self.visit_block(b, check_pulled_hotfix),
+            ExprKind::Await { call } => self.visit_expr(call, check_pulled_hotfix),
+            ExprKind::With(w) => {
+                for m in &w.methods {
+                    for s in &m.body {
+                        self.visit_stmt(s, check_pulled_hotfix);
+                    }
+                }
+                self.visit_block(&w.body, check_pulled_hotfix);
+            }
+            ExprKind::UnitLit
+            | ExprKind::IntLit { .. }
+            | ExprKind::DecLit { .. }
+            | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::Ident(_)
+            | ExprKind::SelfVal
+            | ExprKind::StateField { .. }
+            | ExprKind::EventField { .. }
+            | ExprKind::PathValue { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_pulled_fn(
+        &mut self,
+        pkg_id: usize,
+        module_kind: ModuleKind,
+        desc: &str,
+        params: &[Ty],
+        ret: &Ty,
+        reads: &[String],
+        effects: &[String],
+    ) -> bool {
+        if module_kind == ModuleKind::State {
+            self.cl.errors.push(format!(
+                "hotfix package cannot pull state-module function '{desc}'"
+            ));
+        }
+        for rk in reads {
+            self.cl.required_states.insert(rk.clone());
+        }
+        let is_pulled_non_hotfix =
+            pkg_id != self.hotfix_pkg_id || module_kind != ModuleKind::Hotfix;
+        if is_pulled_non_hotfix {
+            for p in params {
+                if p.contains_state_or_sm(self.info.tables()) {
+                    self.cl.errors.push(format!(
+                        "hotfix helper '{desc}' cannot take StateBlock/StateMachine parameter"
+                    ));
+                }
+            }
+            if ret.contains_state_or_sm(self.info.tables()) {
+                self.cl.errors.push(format!(
+                    "hotfix helper '{desc}' cannot return StateBlock/StateMachine"
+                ));
+            }
+            for ek in effects {
+                let short = ek.rsplit("::").next().unwrap_or(ek.as_str());
+                if matches!(short, "Fs" | "Process" | "Net" | "RawSocket" | "UnsafeHost") {
+                    self.cl.errors.push(format!(
+                        "hotfix helper '{desc}' cannot use forbidden effect '{short}'"
+                    ));
+                }
+            }
+        }
+        is_pulled_non_hotfix
+    }
+}
+
+/// 从指定热更包根函数出发执行静态调用图 BFS，收集全部可达跨包助函数、拥有型迭代器与冷态依赖。
+pub(crate) fn compute_hotfix_reachable_closure(
+    modules: &[ParsedModule],
+    info: &TypeInfo,
+    hotfix_pkg_id: usize,
+) -> HotfixReachableSet {
+    let mut mod_pkg_map = HashMap::new();
+    let mut user_decls = HashMap::new();
+    let mut impl_decls = HashMap::new();
+    let mut mono_decls = HashMap::new();
+
+    for pm in modules {
+        mod_pkg_map.insert(pm.mod_id, pm.pkg_id);
+        for (item_idx, item) in pm.program.items.iter().enumerate() {
+            match item {
+                Item::Fn(f) if f.type_params.is_empty() => {
+                    let key = format!("{}{}", pm.key_prefix, f.name);
+                    user_decls.insert(key, (pm.pkg_id, pm.effective_kind, f));
+                }
+                Item::Impl(im) => {
+                    if let Some(im_def) = info
+                        .impls
+                        .values()
+                        .find(|d| d.ast_loc == Some((pm.mod_id, item_idx)))
+                    {
+                        for mdecl in &im.methods {
+                            if let Some(minfo) = im_def.methods.get(&mdecl.name) {
+                                impl_decls.insert(
+                                    minfo.fn_key.clone(),
+                                    (pm.pkg_id, pm.effective_kind, mdecl, minfo),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for m in &info.mono_fn_decls {
+        let pkg_id = mod_pkg_map.get(&m.mod_id).copied().unwrap_or(usize::MAX);
+        mono_decls.insert(m.mono_key.clone(), (pkg_id, m));
+    }
+
+    let mut ctx = ClosureCtx {
+        info,
+        hotfix_pkg_id,
+        user_decls,
+        mono_decls,
+        impl_decls,
+        cl: HotfixReachableSet::default(),
+        queue: VecDeque::new(),
+    };
+
+    // 1. 注册热更包自身的全部非泛型函数、impl 方法与本包单态化实例为 BFS 根集
+    let hotfix_roots: Vec<ClosureWork> = {
+        let mut roots = Vec::new();
+        for (k, (pid, _, _)) in &ctx.user_decls {
+            if *pid == hotfix_pkg_id {
+                roots.push(ClosureWork::User(k.clone()));
+            }
+        }
+        for (k, (pid, _, _, _)) in &ctx.impl_decls {
+            if *pid == hotfix_pkg_id {
+                roots.push(ClosureWork::ImplMethod(k.clone()));
+            }
+        }
+        for (k, (pid, _)) in &ctx.mono_decls {
+            if *pid == hotfix_pkg_id {
+                roots.push(ClosureWork::Mono(k.clone()));
+            }
+        }
+        roots
+    };
+    for r in hotfix_roots {
+        match r {
+            ClosureWork::User(k) => {
+                if ctx.cl.user_fns.insert(k.clone()) {
+                    ctx.queue.push_back(ClosureWork::User(k));
+                }
+            }
+            ClosureWork::Mono(k) => {
+                if ctx.cl.mono_fns.insert(k.clone()) {
+                    ctx.queue.push_back(ClosureWork::Mono(k));
+                }
+            }
+            ClosureWork::ImplMethod(k) => {
+                if ctx.cl.impl_methods.insert(k.clone()) {
+                    ctx.queue.push_back(ClosureWork::ImplMethod(k));
+                }
+            }
+        }
+    }
+
+    // 2. 广度优先遍历可达调用图
+    while let Some(item) = ctx.queue.pop_front() {
+        match item {
+            ClosureWork::User(key) => {
+                let Some(&(pkg_id, mkind, decl)) = ctx.user_decls.get(&key) else {
+                    continue;
+                };
+                let (params, ret, effects) = ctx
+                    .info
+                    .fn_sigs
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| (Vec::new(), Ty::Unit, Vec::new()));
+                let reads = ctx.info.fn_reads.get(&key).cloned().unwrap_or_default();
+                let check_pulled =
+                    ctx.validate_pulled_fn(pkg_id, mkind, &key, &params, &ret, &reads, &effects);
+                for req in &decl.requires {
+                    ctx.visit_expr(req, check_pulled);
+                }
+                for ens in &decl.ensures {
+                    ctx.visit_expr(ens, check_pulled);
+                }
+                for s in &decl.body {
+                    ctx.visit_stmt(s, check_pulled);
+                }
+            }
+            ClosureWork::Mono(mkey) => {
+                let Some(&(pkg_id, mono)) = ctx.mono_decls.get(&mkey) else {
+                    continue;
+                };
+                let check_pulled = ctx.validate_pulled_fn(
+                    pkg_id,
+                    mono.module_kind,
+                    &mkey,
+                    &mono.param_tys,
+                    &mono.ret_ty,
+                    &mono.reads,
+                    &mono.effects,
+                );
+                for req in &mono.decl.requires {
+                    ctx.visit_expr(req, check_pulled);
+                }
+                for ens in &mono.decl.ensures {
+                    ctx.visit_expr(ens, check_pulled);
+                }
+                for s in &mono.decl.body {
+                    ctx.visit_stmt(s, check_pulled);
+                }
+            }
+            ClosureWork::ImplMethod(fkey) => {
+                let Some(&(pkg_id, mkind, mdecl, minfo)) = ctx.impl_decls.get(&fkey) else {
+                    continue;
+                };
+                let check_pulled = ctx.validate_pulled_fn(
+                    pkg_id,
+                    mkind,
+                    &fkey,
+                    &minfo.params,
+                    &minfo.ret_ty,
+                    &minfo.reads,
+                    &minfo.effects,
+                );
+                for req in &mdecl.requires {
+                    ctx.visit_expr(req, check_pulled);
+                }
+                for ens in &mdecl.ensures {
+                    ctx.visit_expr(ens, check_pulled);
+                }
+                for s in &mdecl.body {
+                    ctx.visit_stmt(s, check_pulled);
+                }
+            }
+        }
+    }
+
+    ctx.cl
 }
 
 const fn load_off_opcode_for_kind(kind: &LayoutKind) -> Option<Opcode> {

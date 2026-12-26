@@ -1,0 +1,6 @@
+hotfix module;
+import std::hot::{List, Map};
+
+struct BadMap {
+    m: Map<List<I64>, I64>,
+}

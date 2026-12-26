@@ -1,0 +1,5 @@
+import std::hot::{StrBuf};
+
+fn main() -> I64 uses [] {
+    return 0;
+}

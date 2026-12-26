@@ -32,7 +32,7 @@ impl VmCore {
                 lay.size
             )));
         }
-        if !lay.contains_str() {
+        if !lay.contains_str() && !lay.contains_hot_handle() {
             return Ok(HostVal::Bytes(bytes.to_vec()));
         }
         self.unmarshal_layout_structured_at(lid, bytes, 0)
@@ -271,6 +271,15 @@ impl VmCore {
                     tag,
                     fields: vec![s1, s2],
                 })
+            }
+            LayoutKind::HotStrBuf
+            | LayoutKind::HotList { .. }
+            | LayoutKind::HotMap { .. }
+            | LayoutKind::HotSet { .. }
+            | LayoutKind::HotJson => {
+                let h = read_u64_le(slice);
+                self.hot_heap.validate_handle(h, Some(lid))?;
+                Ok(HostVal::HotHandle(h))
             }
         }
     }
@@ -584,6 +593,18 @@ impl VmCore {
                 buf[base] = *tag as u8;
                 self.marshal_host_val_at(*str_layout, &fields[0], buf, base + 8)?;
                 self.marshal_host_val_at(*str_layout, &fields[1], buf, base + 16)
+            }
+            (
+                LayoutKind::HotStrBuf
+                | LayoutKind::HotList { .. }
+                | LayoutKind::HotMap { .. }
+                | LayoutKind::HotSet { .. }
+                | LayoutKind::HotJson,
+                HostVal::HotHandle(h),
+            ) => {
+                self.hot_heap.validate_handle(*h, Some(lid))?;
+                buf[base..base + 8].copy_from_slice(&h.to_le_bytes());
+                Ok(())
             }
             _ => Err(VmTrap::HostError(format!(
                 "HostVal mismatch for layout L{lid} ({:?})",

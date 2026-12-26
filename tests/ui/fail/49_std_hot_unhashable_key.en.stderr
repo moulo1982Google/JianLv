@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/49_std_hot_unhashable_key.jian:5:5: error [E_STD_HOT_UNHASHABLE_KEY]: key/element type 'List<I64>' in Map<K, V> is not hashable or equatable

@@ -602,7 +602,18 @@ impl Checker {
         self.collect_single_fn_sig(m.mod_id, loc.item_idx, f);
         if let Some((ptys, rty, _)) = self.info.fn_sigs.get(fk).cloned() {
             for (p, pt) in f.params.iter().zip(ptys.iter()) {
-                if self.const_fn_forbids_ty(pt) {
+                if pt.contains_hot_handle(self.tables()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_STD_HOT_FORBIDDEN_IN_PURE",
+                            "E_STD_HOT_FORBIDDEN_IN_PURE.msg",
+                            &self.file,
+                            p.span,
+                        )
+                        .with_arg("context", &f.name),
+                    );
+                    header_ok = false;
+                } else if self.const_fn_forbids_ty(pt) {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_CONST_FN_FORBIDDEN_CONSTRUCT",
@@ -616,7 +627,18 @@ impl Checker {
                     header_ok = false;
                 }
             }
-            if self.const_fn_forbids_ty(&rty) {
+            if rty.contains_hot_handle(self.tables()) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_STD_HOT_FORBIDDEN_IN_PURE",
+                        "E_STD_HOT_FORBIDDEN_IN_PURE.msg",
+                        &self.file,
+                        f.span,
+                    )
+                    .with_arg("context", &f.name),
+                );
+                header_ok = false;
+            } else if self.const_fn_forbids_ty(&rty) {
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_CONST_FN_FORBIDDEN_CONSTRUCT",
@@ -662,11 +684,16 @@ impl Checker {
     }
 
     fn const_fn_forbids_ty(&self, ty: &Ty) -> bool {
-        ty.contains_state_or_sm(self.tables()) || matches!(ty.strip_refinement(), Ty::StateView(_))
+        ty.contains_state_or_sm(self.tables())
+            || matches!(ty.strip_refinement(), Ty::StateView(_))
+            || ty.contains_hot_handle(self.tables())
     }
 
     fn validate_const_decl_ty(&self, ty: &Ty) -> Result<(), String> {
         let base = ty.strip_refinement();
+        if base.contains_hot_handle(self.tables()) {
+            return Err("std::hot managed types are forbidden in const".to_string());
+        }
         match &base {
             Ty::Unit
             | Ty::Bool
@@ -675,6 +702,11 @@ impl Checker {
             | Ty::Bps { .. }
             | Ty::Str
             | Ty::FixedStr(_) => Ok(()),
+            Ty::HotStrBuf
+            | Ty::HotList(_)
+            | Ty::HotMap(_, _)
+            | Ty::HotSet(_)
+            | Ty::HotJson => Err("std::hot managed types are forbidden in const".to_string()),
             Ty::StateBlock(_) | Ty::StateMachine(_) | Ty::StateView(_) | Ty::Slice(_) => {
                 Err("cold state, state machine, StateView and Slice are forbidden in const".to_string())
             }
@@ -1094,7 +1126,15 @@ impl Checker {
     ) {
         match tr {
             TypeRef::Unit | TypeRef::Bool | TypeRef::Str => {}
-            TypeRef::Named { name, range, .. } => {
+            TypeRef::Named {
+                name,
+                type_args,
+                range,
+                ..
+            } => {
+                for ta in type_args {
+                    self.scan_typeref_deps(ta, scope, out, as_wire_bytes);
+                }
                 if let Some(r) = range {
                     self.scan_scalar_bound_deps(&r.0, scope, out);
                     self.scan_scalar_bound_deps(&r.1, scope, out);
@@ -1121,8 +1161,14 @@ impl Checker {
                 }
             }
             TypeRef::Qualified {
-                segments, range, ..
+                segments,
+                type_args,
+                range,
+                ..
             } => {
+                for ta in type_args {
+                    self.scan_typeref_deps(ta, scope, out, as_wire_bytes);
+                }
                 if let Some(r) = range {
                     self.scan_scalar_bound_deps(&r.0, scope, out);
                     self.scan_scalar_bound_deps(&r.1, scope, out);

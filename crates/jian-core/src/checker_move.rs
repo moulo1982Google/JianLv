@@ -83,10 +83,13 @@ impl Checker {
     pub(crate) fn extract_first_state_view_key(&self, ty: &Ty) -> Option<String> {
         match ty {
             Ty::StateView(k) => Some(k.clone()),
-            Ty::Option(i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::RingBuf(i, _) => {
-                self.extract_first_state_view_key(i)
-            }
-            Ty::Result(ok, err) => self
+            Ty::Option(i)
+            | Ty::Array(i, _)
+            | Ty::Slice(i)
+            | Ty::RingBuf(i, _)
+            | Ty::HotList(i)
+            | Ty::HotSet(i) => self.extract_first_state_view_key(i),
+            Ty::Result(ok, err) | Ty::HotMap(ok, err) => self
                 .extract_first_state_view_key(ok)
                 .or_else(|| self.extract_first_state_view_key(err)),
             _ => None,
@@ -204,8 +207,10 @@ impl Checker {
                     if self.info.fn_sigs.contains_key(name) {
                         return Some((name.clone(), SymKind::Fn));
                     }
-                    if self.info.traits.contains_key(name) {
-                        return Some((name.clone(), SymKind::Trait));
+                    if let Some(td) = self.info.traits.get(name) {
+                        if !td.is_builtin {
+                            return Some((name.clone(), SymKind::Trait));
+                        }
                     }
                     if self.info.generic_fns.contains_key(name) {
                         return Some((name.clone(), SymKind::Fn));
@@ -217,9 +222,12 @@ impl Checker {
                         return Some((name.clone(), SymKind::Fn));
                     }
                 }
-                // 2. 查当前模块显式导入符号
+                // 2. 查当前模块显式导入符号（须优先于内置特征如 `Json`/`Eq`，避免 `import std::hot::Json` 被 `@derive(Json)` 遮蔽）
                 if let Some(sym) = self.scope.imported_syms.get(name) {
                     return Some((sym.canonical_key.clone(), sym.kind));
+                }
+                if !self.scope.is_multi_module && self.info.traits.contains_key(name) {
+                    return Some((name.clone(), SymKind::Trait));
                 }
                 // 3. 内置 Console 效应全局可用
                 if name == "Console" {
@@ -267,6 +275,24 @@ impl Checker {
                     .imported_mods
                     .values()
                     .any(|m| m.pkg_id == crate::std_host::STD_HOST_PKG_ID)
+                    || self
+                        .scope
+                        .imported_syms
+                        .values()
+                        .any(|s| s.canonical_key == key);
+                if !imported_here {
+                    return None;
+                }
+                let meta = self.scope.item_meta.get(&key)?;
+                Some((meta.canonical_key.clone(), meta.kind))
+            }
+            [p0, p1, sym] if p0 == "std" && p1 == "hot" => {
+                let key = format!("std::hot::{sym}");
+                let imported_here = self
+                    .scope
+                    .imported_mods
+                    .values()
+                    .any(|m| m.pkg_id == crate::std_hot::STD_HOT_PKG_ID)
                     || self
                         .scope
                         .imported_syms

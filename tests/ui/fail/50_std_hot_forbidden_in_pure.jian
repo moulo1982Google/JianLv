@@ -1,0 +1,8 @@
+hotfix module;
+import std::hot::{List};
+
+fn bad(xs: List<I64>) -> U64 uses []
+    requires xs.len() > 0
+{
+    return xs.len();
+}

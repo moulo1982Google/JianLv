@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/47_std_hot_requires_hotfix.jian:1:1: 错误 [E_STD_HOT_REQUIRES_HOTFIX]: 仅限热更模块（`hotfix module;`）导入或使用 `std::hot` 容器类型（位于 `std::hot`）

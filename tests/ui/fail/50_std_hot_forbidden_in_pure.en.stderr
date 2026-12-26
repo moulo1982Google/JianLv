@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/50_std_hot_forbidden_in_pure.jian:5:14: error [E_STD_HOT_FORBIDDEN_IN_PURE]: pure or compile-time context 'bad' cannot use `std::hot` managed containers

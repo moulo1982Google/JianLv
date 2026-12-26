@@ -37,6 +37,7 @@ pub static JIT_RT_TABLE: JitRtTable = JitRtTable {
     restore_handler_mark: jit_rt_restore_handler_mark,
     append_trap_frame: jit_rt_append_trap_frame,
     derive_or_str_op: jit_rt_derive_or_str_op,
+    hot_heap_op: jit_rt_hot_heap_op,
 };
 
 /// 一次性从 `*mut VmCore` 重新派生全部固定缓冲区指针与标量状态写回 `JitVmCtx`。
@@ -100,6 +101,7 @@ where
 #[derive(Clone, Copy)]
 struct UnwindRollbackMark {
     reg_top: usize,
+    hot_frame_len: usize,
     stack_top: usize,
     call_depth: u32,
     handler_mark: Option<u64>,
@@ -119,6 +121,7 @@ unsafe fn capture_unwind_rollback(ctx: *mut JitVmCtx) -> Option<UnwindRollbackMa
         let vm = &*bridge.vm_ptr;
         Some(UnwindRollbackMark {
             reg_top: vm.reg_top(),
+            hot_frame_len: vm.active_hot_frames_len(),
             stack_top: (*ctx).stack_top,
             call_depth: (*ctx).call_depth,
             handler_mark: vm.save_handler_mark().ok(),
@@ -148,6 +151,7 @@ unsafe fn record_ffi_panic(
                 let vm_ptr = bridge.vm_ptr;
                 if let Some(rb) = rollback {
                     let vm = &mut *vm_ptr;
+                    vm.truncate_active_hot_frames(rb.hot_frame_len);
                     vm.set_reg_top(rb.reg_top);
                     vm.set_stack_top(rb.stack_top);
                     vm.set_call_depth(rb.call_depth);
@@ -726,6 +730,84 @@ extern "C" fn jit_rt_derive_or_str_op(
                     Err(t) => {
                         (*ctx).trap_pc = pc;
                         vm_trap_to_jit_code(&t)
+                    }
+                }
+            })
+        }
+    }))
+    .unwrap_or(TRAP_UNREACHABLE)
+}
+
+extern "C" fn jit_rt_hot_heap_op(
+    ctx: *mut JitVmCtx,
+    op_aux: u32,
+    extra_u32: u32,
+    args_ptr: *const u64,
+    out_val: *mut u64,
+    pc: u32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return TRAP_UNREACHABLE;
+        }
+        // SAFETY: `args_ptr` 指向生成码 6 槽栈区，`out_val` 指向有效栈槽；调用期间由 `with_vm_and_bridge` 统一管理借用并刷新指针。
+        unsafe {
+            let args = [
+                *args_ptr,
+                *args_ptr.add(1),
+                *args_ptr.add(2),
+                *args_ptr.add(3),
+                *args_ptr.add(4),
+                *args_ptr.add(5),
+            ];
+            with_vm_and_bridge(ctx, |vm, bridge| match op_aux {
+                0xFFFF_0001 => {
+                    match vm.push_active_hot_frame_checked(
+                        args[0] as usize,
+                        args[1] as usize,
+                        args[2] as usize,
+                    ) {
+                        Ok(reg_base) => {
+                            *out_val = reg_base as u64;
+                            EXEC_OK
+                        }
+                        Err(t) => {
+                            (*ctx).trap_pc = pc;
+                            vm_trap_to_jit_code(&t)
+                        }
+                    }
+                }
+                0xFFFF_0002 => {
+                    vm.pop_active_hot_frame(args[0] as usize);
+                    EXEC_OK
+                }
+                _ => {
+                    let op_u8 = ((op_aux >> 8) & 0xFF) as u8;
+                    let aux = (op_aux & 0xFF) as u8;
+                    match vm.jit_hot_heap_op(op_u8, aux, extra_u32, &args) {
+                        Ok(v) => {
+                            *out_val = v;
+                            EXEC_OK
+                        }
+                        Err(VmTrap::HostError(msg)) => {
+                            let fn_id = (*ctx).trap_fn_id as usize;
+                            bridge.pending_trap = Some(Box::new(vm.build_trap_for_fn(
+                                fn_id,
+                                VmTrap::HostError(msg),
+                                pc as usize,
+                            )));
+                            (*ctx).trap_pc = pc;
+                            TRAP_HOST_ERROR
+                        }
+                        Err(VmTrap::OutOfFuel) => {
+                            (*ctx).trap_pc = pc;
+                            (*ctx).trap_aux1 = (*ctx).fuel_limit;
+                            TRAP_OUT_OF_FUEL
+                        }
+                        Err(t) => {
+                            (*ctx).trap_pc = pc;
+                            vm_trap_to_jit_code(&t)
+                        }
                     }
                 }
             })

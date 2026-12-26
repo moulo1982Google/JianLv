@@ -23,6 +23,7 @@ pub mod parser;
 pub mod pkg;
 pub mod project_check;
 pub mod std_host;
+pub mod std_hot;
 pub mod types;
 
 /// 统一布局模块门面：合并 `jian-vm` 纯运行期布局校核与 `jian-core` 编译器 `LayoutBuilder`。
@@ -421,6 +422,132 @@ pub fn compile_to_jbc_with_base_dir(
         .with_arg("detail", msg)]
     })?;
     let _ = jbc_verify::verify_jbc_bytes(file, &bytes)?;
+    Ok((bytes, out.diagnostics))
+}
+
+/// 将单文件热更源码（须以 `hotfix module;` 开头）编译为带 `HOTFIX_PACK` 标记的 `.jbc` 字节流。
+///
+/// 若包含合法 `main() -> Int`，自动同时保留 `HAS_MAIN | HOTFIX_PACK | HAS_SOURCE_MAP`。
+pub fn compile_hotfix_source_to_jbc(
+    file: &str,
+    src: &str,
+) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let base_dir = embed::infer_single_file_base_dir(file);
+    let (out, info) = check_source_with_info_and_base_dir(file, src, base_dir.as_deref());
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
+    let prog = out.program.expect("program must exist when no errors");
+    let info = info.expect("type info must exist when no errors");
+    if prog.module_kind != ast::ModuleKind::Hotfix {
+        return Err(vec![Diagnostic::error_key(
+            "E_HOTFIX_INVALID_PACK",
+            "E_HOTFIX_INVALID_PACK.msg",
+            file,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", "hotfix source must declare `hotfix module;`")]);
+    }
+    let module = mir::lower_program_to_jbc(file, &prog, &info).map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_HOTFIX_INVALID_PACK",
+            "E_HOTFIX_INVALID_PACK.msg",
+            file,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let bytes = jbc::encode_jbc(&module).map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_HOTFIX_INVALID_PACK",
+            "E_HOTFIX_INVALID_PACK.msg",
+            file,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let _ = jbc_verify::verify_jbc_bytes(file, &bytes)?;
+    Ok((bytes, out.diagnostics))
+}
+
+/// 将多文件包或工作区中的指定热更成员编译为带 `HOTFIX_PACK` 标记的独立 `.jbc` 字节流。
+///
+/// 通过静态调用图 BFS 仅拉取可达跨包纯算辅助函数并重命名为 `__hotfix_priv$...`，
+/// 支持 `layer = "hotfix"` 的 `lib` 或 `app`（带合法 `main` 时保留 `HAS_MAIN`）。
+pub fn compile_hotfix_project_to_jbc(
+    input: &Path,
+    opts: &ResolveOptions,
+    hotfix_pkg_name: Option<&str>,
+) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let disp = pkg::normalize_display_path(input);
+    let manifest_path = pkg::resolve_manifest_path(input).ok_or_else(|| {
+        vec![Diagnostic::error_key(
+            "E_MANIFEST_INVALID_PATH",
+            "E_MANIFEST_INVALID_PATH.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("path", &disp)]
+    })?;
+    let graph = pkg::resolve_package_graph(&manifest_path, opts)?;
+    let requested = hotfix_pkg_name.or(opts.target_package.as_deref());
+    let hotfix_pkg_id = pkg::select_target_hotfix(&graph, requested)?;
+
+    let out = project_check::check_project_graph(graph, opts);
+    if out.has_errors() {
+        return Err(out.diagnostics);
+    }
+    let has_non_hotfix_mod = out
+        .modules
+        .iter()
+        .any(|m| m.pkg_id == hotfix_pkg_id && m.effective_kind != ast::ModuleKind::Hotfix);
+    if has_non_hotfix_mod {
+        return Err(vec![Diagnostic::error_key(
+            "E_HOTFIX_INVALID_PACK",
+            "E_HOTFIX_INVALID_PACK.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg(
+            "detail",
+            format!(
+                "target package '{}' must be a `hotfix` layer package or contain only `hotfix module;` files",
+                out.graph.packages[hotfix_pkg_id].name
+            ),
+        )]);
+    }
+
+    let entry_pkg_id = if out.graph.packages[hotfix_pkg_id].kind == manifest::PkgKind::App {
+        Some(hotfix_pkg_id)
+    } else {
+        None
+    };
+    let module = mir::lower_project_to_jbc(
+        &out.graph,
+        &out.modules,
+        &out.info,
+        entry_pkg_id,
+        Some(hotfix_pkg_id),
+    )
+    .map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_HOTFIX_INVALID_PACK",
+            "E_HOTFIX_INVALID_PACK.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let bytes = jbc::encode_jbc(&module).map_err(|msg| {
+        vec![Diagnostic::error_key(
+            "E_HOTFIX_INVALID_PACK",
+            "E_HOTFIX_INVALID_PACK.msg",
+            &disp,
+            Span::new(1, 1, 1),
+        )
+        .with_arg("detail", msg)]
+    })?;
+    let _ = jbc_verify::verify_jbc_bytes(&disp, &bytes)?;
     Ok((bytes, out.diagnostics))
 }
 
