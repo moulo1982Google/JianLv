@@ -93,14 +93,13 @@ flowchart LR
 
 ## 2. 分阶段工程细则（`v0.1.0 -> v1.0.0`）
 
-### 2.0 当前已落地基线：`v0.2.0`（Step 1A + Step 1B 全量落地）真实代码库实况
+### 2.0 当前已落地基线：`v0.4.0`（Step 1A–3B 全量封版）真实代码库实况
 
-截至本版路线图修订，仓库 `d:\UGit\Rust\jian`（远端 `https://github.com/moulo1982Google/JianLv.git`）已完成 **`v0.2.0`（Step 1A `cefd391` + Step 1B `4600fc7`）** 全部能力（**Rust 零外部依赖、`#![forbid(unsafe_code)]`、`cargo test` 170+ 全绿与 `clippy -D warnings` 零告警，均通过 `Gemini Carbon (High)` 设计与实现双阶段多轮独立对抗评审签批**）：
+截至本版路线图修订，仓库 `d:\UGit\Rust\jian`（远端 `https://github.com/moulo1982Google/JianLv.git`）已正式封版 **`v0.4.0`**（含 Step 1A/1B、Step 2A/2B、Step 3A/3B 全部交付，双平台 Rust 1.101 `clippy -D warnings` 零告警、安全审计通过、默认 **444 项** / `--features jit` **448 项**测试全绿、四 Crate 合并行覆盖率全仓 **84.37%** / 核心模块 **85.20%**，所有阶段均通过 `Gemini Carbon (High)` 设计与实现双阶段独立对抗评审签批）：
 
-- **Step 1A 核心语言与前端**：精确位宽整数（`I8..I128`/`U8..U64`、`Int=I64`）、`10^8` 定点量纲与自定义 `unit`、广义区间精化、`struct` / 三态 `enum` / `Option` / `Result` + `?`、面向表达式的穷尽 `if`/`match`、栈容器（`Array`/`FixedStr`/`RingBuf`）、有界 `for` 循环、非逃逸 `Slice<T>` 静态健全性、`quant_core` 纯简律位级对拍测试与多语言诊断配置表（`locales/{zh,en}.messages` 100% 键一致）。
-- **Step 1B 工程骨架、冷热隔离、一等状态机 Move 与 UI 测试网**：目录即模块防火墙、三档可见性与 6 类 `E_VISIBILITY_LEAK`、声明式 `Jian.toml`/确定性 `Jian.lock`（纯 Rust FIPS 180-4 SHA-256、MVS 不动点收敛与根可达性剪枝、`[workspace]`、`path`/`git`/`vendor`、`--offline`/`--frozen`、`allow_effects` 防火墙、冷态单主版本铁律）、`state module`/`hotfix module` 冷热隔离与非逃逸 `StateView<S>`、一等 `state machine` 与三档控制流敏感 Move 检查器、多包零碰撞 Rust 代码生成，以及 67 组中英双语 UI 黄金快照测试框架（`tests/ui/`）。
-- **内置 `jian lsp` 与本地 VS Code 插件（`0.2.0`）**：零依赖跨文件离线 `src/lsp.rs`（内存未存盘 overlay、跨文件跳转、可见性过滤补全、状态机与导入项补全、联动诊断刷新、`F5` 运行与 `jian-lang-0.2.0.vsix` 离线打包）；完整 DAP 源码断点调试规划于 Step 7 (`v0.8.0`)。
-- **工程防跑偏与规范基建**：仓根 `SKILL.md`、`AGENTS.md`（含 §5 双阶段独立评审与 §6 发版覆盖率红线）、`README.md`，以及全仓简体中文代码注释与 Git 提交规范。
+- **Step 1A/1B（`v0.2.0` ✅）**：精确位宽整数、`10^8` 定点量纲与自定义 `unit`、广义区间精化、ADTs/`Option`/`Result`+`?`、穷尽 `if`/`match`、栈容器、目录即模块防火墙与三档可见性、声明式 `Jian.toml`/`Jian.lock`（MVS/workspace/git/vendor/`allow_effects`）、`state`/`hotfix` 冷热隔离、`StateView<S>`、一等 `state machine` Move 检查器与双语 UI 快照测试网。
+- **Step 2A/2B（`v0.3.0` ✅）**：`Jian-MIR` 与跨平台无装箱强类型 `.jbc`、6 阶段强制 Bytecode Verifier、纯 Rust 零依赖 `#![forbid(unsafe_code)]` 的 `jian-vm` Tier-0 虚拟机、有界无栈协程池、词法 `with` 效应处理器与 WAL 录制回放、虚拟标准库 `std::host`、单文件可执行体 `jian build --exe`（`JIAN_EXE_V1`）、全局缓存与 Cranelift 冒烟通路。
+- **Step 3A/3B（`v0.4.0` ✅）**：138 指令 `.jbc` v0.3 全量 Cranelift `0.138` Tier-1 JIT（懒编译 `Tiered` / 急切 `JitEager` / 后台异步 `BgCompileHandle` / 协程分段 JIT）、共用翻译器 `--aot`（`JIAN_AOT_V1` / `JIAN_EAO_V1` + 纯安全跨平台 COFF/ELF 白名单审计与 W^X 加载器）、硬件精确 `JitSourceMap`、L2 百万轮 Tier-0/Tier-1 差分对拍与 L4 零堆分配验证；以及极简 `trait`/`impl` 与受限泛型单态化、双层零堆惰性 `Iterator`、编译器内建 `@derive(Eq, Clone, Debug, Bytes, Json)`、`format(...)`、Tier-0 沙盒 `const fn`、`embed_bytes`/`embed_str`、零配置幂等格式化器 `jian fmt`，以及 `SKILL.md` 跨 AI 实战反馈协议。
 
 ---
 
@@ -115,7 +114,7 @@ flowchart LR
 
 ---
 
-### 2.2 Step 2 (`v0.3.0`)：`Jian-MIR`、无装箱 `.jbc` 校验器、`jian-vm` Tier-0、Cranelift 冒烟通路、无栈协程与单文件 `.exe`
+### 2.2 Step 2 (`v0.3.0` ✅ 已完成)：`Jian-MIR`、无装箱 `.jbc` 校验器、`jian-vm` Tier-0、Cranelift 冒烟通路、无栈协程与单文件 `.exe`
 
 - **JIT 就绪确定性中端 `Jian-MIR` 与跨平台 `.jbc` 字节码**：从第一天起锁死**无装箱标量寄存器 + 编译期固定 `repr(C)` 扁平聚合布局 + 强类型定宽三地址指令 + 统一 `VMContext` 调用约定 + 热计数/安全点槽位**，并嵌入包导出接口签名哈希与**冷态 `state` 布局指纹（Schema Hash）**——热更加载器硬拒任何变更冷态数据结构的增量包（动结构必须走停机/滚动重启，绝不做在线结构热迁移）；单模块前端 `< 5ms`，正式退役外部 `rustc` 转译脚手架。
 - **强制字节码校验器（Bytecode Verifier）**：加载任何 `.jbc`（含网络下发的热更包）前 100% 校验魔数、版本、寄存器类型安全、跳转边界、冷状态偏移与权限表。
@@ -127,7 +126,7 @@ flowchart LR
 
 ---
 
-### 2.3 Step 3 (`v0.4.0`)：`jian-vm` 全量 Tier-1 Cranelift JIT / `--aot` 共用编译、SourceMap、内建 `@derive` / `const fn` / `trait`+`Iterator` 与百万轮对拍
+### 2.3 Step 3 (`v0.4.0` ✅ 已完成)：`jian-vm` 全量 Tier-1 Cranelift JIT / `--aot` 共用编译、SourceMap、内建 `@derive` / `const fn` / `trait`+`Iterator` 与百万轮对拍
 
 - **全量分层 JIT + `--aot` 共用翻译器（对标 .NET CLR / Wasmtime）**：`cranelift-jit`（支持 `jian run` **按函数懒 JIT** 与后台热更 JIT）与 `cranelift-object`（支持 `jian build --exe --aot` 与冷核预编译缓存）**100% 共用同一份 `Jian-MIR -> Cranelift IR` 翻译器**；支持无栈协程 JIT 恢复与 **JIT SourceMap** 精准行号回溯。
 - **贴近 `.jbc` 的语言收口与零过程宏替代**：落地极简 `trait`（方法签名强制 `uses [...]` 上限子集律、禁 `uses E` 效应多态）+ 惰性 `Iterator`（`next` 锁死 `uses []`、含未消费 `#[must_use]` 告警）、编译器原生白名单 `@derive(Eq, Clone, Debug, Bytes, Json)`、跑在 `jian-vm` 纯算沙盒的 `const fn`、沙盒内建 `embed_bytes`/`embed_str`、以及零配置 `jian fmt`（`--check` 100% 幂等）。
@@ -143,6 +142,7 @@ flowchart LR
 - **`std::hot` 隔离托管堆（仅限 `hotfix module`）**：提供 `Str`/`StrBuf`、`List<T>`、`Map<K, V>`、`Set<T>`、`Json`；默认**单次调用 Arena `O(1)` 归零**，跨帧轻量缓存启用 `<= 100µs` 有界步进式增量 GC，配合指令步数 Fuel 上限彻底隔离坏脚本。
 - **桌面 App 分级热更新协议**：针对形态 1 打出的单文件 `.exe`，支持从远端/本地拉取经签名校验的几十 KB `.jbc` 热更包替换逻辑层，大版本变更冷状态/宿主时提示整包升级。
 - **三场景验收与测试网 L5**：在 Web 服务（5,000 QPS）、桌面单文件 App 与 `ATR` 量化策略三场景实测热更 `< 5ms` 不断连、0 丢热态；通过混沌热更压测（注入 30 组死循环/越界/ABI 错配坏包自动拦截回滚，RSS 内存曲线无泄漏）。
+- **第一波轻量实战倒逼（Step 4 落稳后立即开展）**：基于 `std::hot`（`List`/`Map`/`Set`/`Json`）+ `std::host::Http`/`Fs` + `embed_bytes` + 桌面 `.jbc` 分级热更，以“单文件本地服务 `.exe` + 浏览器 `--app` 无地址栏窗口（零 Tauri / 零 Node 依赖）”形态先行试水重写内部工具域逻辑后端（如地图/配置编辑器）与轻量 Web/KV 原型，趁早检验 `std::hot` 与热更工程手感。
 
 ---
 
@@ -185,8 +185,12 @@ flowchart LR
 - **双宿硬门槛与官方外围生态包（不染核心语法）**：
   1. **沙盒代码生成 `[[codegen]]` / `jian gen`**：仅限当前主工程/Workspace 显式声明 `script`/`inputs`/`outputs`/`allow_effects`（跑在 `jian-vm` 沙盒、自动追踪 `inputs` 哈希、三方库严禁静默运行）；
   2. **首个官方独立生态包 `jian-protobuf` + `protoc-gen-jian`**：独立仓库、标准 `protoc` 外部插件机制（不入 Google 主仓、不染核心语言），纯简律 `Slice<U8>` 零拷贝 Proto3 编解码（对外跨语言协议走 Protobuf，对内热路径走 `#[repr(C)]` 零拷贝，内部 WAL 走 `@derive(Bytes)`）；
-  3. **`TiangZ` 业务层去 `deno_core` 实测**：保留 `TiangZ` 纯 Rust 底座与 `TiangZ-DBProxy`，嵌入 `jian-vm` 与 `jian-protobuf` 跑通 `EntryScene` + `unordered` 邮箱 + `KeyedLock` + `DBProxy` 异步登录存盘 + 帧间 3s 排空热更；
-  4. **`rust_quant` 嵌入实测**：加载冷核风控/OMS `.jbc` + 热更策略 `.jbc`，回归 100% 通过、冷路径 0 堆分配、盘中 `< 5ms` 热更不断连。
+  3. **外围便携嵌入底座（零侵入核心，按需外挂）**：
+     - **`crates/jian-wasm`（`wasm32` 纯解释器便携包 + 网页在线 Playground）**：直接将零依赖 `#![forbid(unsafe_code)]` 的 `jian-vm` Tier-0（及可选 `jian-core`）编译至 `wasm32-unknown-unknown`，支撑新手教程零后端交互沙盒、浏览器工具校验与 Web/小游戏同源 `.jbc` 逻辑执行（绝不另起分裂的 `MIR -> .wasm` 编译后端）；
+     - **`crates/jian-ffi`（薄层 C ABI 静态库 `jian_vm.h` + `.lib/.a`）**：为跨语言/跨引擎嵌入定型最小稳定 C ABI（创建 VM、加载并校验 `.jbc`、注册宿主 `effect` 回调、冷态零拷贝读写与 `< 5ms` 安全点热更），同时为 **Unreal Engine C++ 插件（`jian-ue`）** 与 **Unity C# 插件（`jian-unity`）** 打好无痛接入底座；
+  4. **`TiangZ` 业务层去 `deno_core` 实测**：保留 `TiangZ` 纯 Rust 底座与 `TiangZ-DBProxy`，嵌入 `jian-vm` 与 `jian-protobuf` 跑通 `EntryScene` + `unordered` 邮箱 + `KeyedLock` + `DBProxy` 异步登录存盘 + 帧间 3s 排空热更；
+  5. **`rust_quant` 嵌入实测**：加载冷核风控/OMS `.jbc` + 热更策略 `.jbc`，回归 100% 通过、冷路径 0 堆分配、盘中 `< 5ms` 热更不断连；
+  6. **`1.0` 冻前实战倒逼练兵场（切 `v1.0.0` 前暂停冻结、重型应用检验）**：利用 `v0.9.0` 集中构建 Web 框架、内存 KV、反向代理、`TiangZ` 简律复刻 0.1、Rust/Go/LuaJIT 基准擂台与系统新手教程，依 `SKILL.md` 实战摩擦协议把暴露的 `bug`/`dx`/`stdlib`/`lang` 痛点彻底闭环后再切 `v1.0.0`。
 
 ---
 
@@ -233,4 +237,17 @@ flowchart TD
 3. **绝不同时维护多套分裂的后端产物**：不走源码转译 Rust + 独立 AOT + 独立脚本 VM 的老路，也不绑定沉重 C++ LLVM；统一为单一 `.jbc` + 单一纯 Rust `jian-vm`（解释器 + Cranelift JIT）。
 4. **绝不往核心语言里塞领域语法糖、C/Rust 宏、黑盒构建脚本与同义多写法**：明确拒绝 `@state_timer`、`@http_route`、运算符重载、隐式类型转换、类继承、`import *` 通配符、C 文本宏、Rust `macro_rules!`/图灵完备过程宏与三方依赖静默 `build.rs`/`postinstall`。
 5. **绝不滑向不可判定的交互式学术定理证明器或绑死单一指令集的机器码证明体系**：形式化证明严格收敛于固定 `rlimit` 的毫秒级可自动判定 SMT 子集（配合 `.jbc` 6 阶段 Verifier、百万轮 Tier-0/Tier-1/AOT 差分对拍与 Step 9 核心验证器自证），明确拒绝要求 AI 手写交互式立方/依赖类型证明或将语言绑定至单一 x86-64 Linux 处理器形式模型，守住跨平台、低心智成本、毫秒热更与真实业务可生产底线。
-6. **绝不在 `v1.0.0` 前自研跨平台桌面 GUI 框架**：轻量化替代 Electron 的桌面壳归为 **1.0+ 远期外围宿主生态 `jian-desktop`**（复用 Rust 成熟 `tao` + `wry` 系统原生 WebView，仅向上暴露薄层 `effect WebView / Window` 与 `.jbc` 增量热更新），零行代码进语言核心、零天拖慢 `v1.0.0` 主线。
+6. **绝不在 `v1.0.0` 前自研跨平台桌面 GUI 框架，也绝不为 3D 渲染/骨骼蒙皮妥协引入裸浮点**：轻量化替代 Electron/Tauri 的桌面壳归为外围生态 `jian-desktop`（`tao + wry` 薄壳），游戏客户端 3D 渲染、物理、骨骼动画与浮点插值留在引擎原生（UE C++/蓝图、Unity C#/HybridCLR、浏览器 Canvas/Rust-WASM），零行代码进语言核心、零妥协破坏零裸浮点确定性根基。
+
+### 3.3 外围宿主生态与跨引擎逻辑核演进表（零侵入核心语法）
+
+> 定位原则：**一核通吃逻辑层，表现与渲染归宿主**。以下生态组件全部以独立外围 Crate/仓库交付，不增加 `jian-vm` / `jian-core` 任何第三方依赖，也不拖慢 `v1.0.0` 主线冻结。
+
+| 外围生态项目 | 切入时机 | 底层机制 | 适用场景与清晰边界 |
+| :--- | :--- | :--- | :--- |
+| **`jian-protobuf` + `protoc-gen-jian`** | **Step 8（`v0.9.0`）** | 标准 `protoc` 插件 + 纯简律 `Slice<U8>` 零拷贝 Proto3 | 跨语言网络协议（`TiangZ` 客户端/服务端/DBProxy 通信） |
+| **`jian-wasm` + 在线 Playground** | **Step 8（`v0.9.0`）** | `jian-vm`（Tier-0）+ `jian-core` 直编 `wasm32` + 薄层 `wasm-bindgen` | 官网新手教程零后端沙盒、浏览器工具校验、Web/小游戏同源 `.jbc` 数值与战斗计算（不替代前端 Canvas/浮点动画数学） |
+| **`jian-ffi`（C ABI 静态库）** | **Step 8（`v0.9.0`）定型 ABI，1.0 冻结** | 零依赖 `jian-vm` 导出最小 `extern "C"` 头文件 `jian_vm.h` + `.lib/.a` | 跨语言嵌入底座（C/C++/C#/Swift/Kotlin 统一接入，iOS 默认关 JIT 跑 Tier-0 解释器合法过审） |
+| **`jian-desktop`（轻量桌面薄壳）** | **Step 8 后 / `v1.0+`** | Rust 成熟 `tao`（原生窗口）+ `wry`（系统 WebView）约 300 行薄壳 + `jian-vm` | 替代重型 Tauri/Electron 构建链，向简律暴露 `effect Window/WebView/FileDialog`，服务内部桌面工具（如 `MapCreator`）与 5ms `.jbc` 分级热更新 |
+| **`jian-ue`（Unreal Engine 逻辑核热更插件）** | **`v1.0+`（依赖 `jian-ffi` 冻结）** | UE C++ 插件直链 `jian-ffi` 静态库 + 定点 `Fixed <-> float` 边界桥接 | **直击 UE 原生 C++ 缺客户端代码热更的痛点**：将战斗结算、技能/BUFF 状态机、数值公式、活动规则与服务端 `TiangZ` 共用同一份 `.jbc` 并 5ms 热更；Actor/物理/动画蓝图/粒子留给 UE 原生 C++ 与蓝图 |
+| **`jian-unity`（Unity 同源逻辑核插件）** | **`v1.0+`（按需）** | Unity C# P/Invoke 调 `jian-ffi` 静态库（iOS 走纯 Tier-0） | 仅面向**服务端同为简律**的项目实现前后端 `.jbc` 逐位一致零重写复用；**不与 HybridCLR 竞争** Unity 客户端 UI 与 3D 表现层脚本 |
