@@ -21,8 +21,8 @@ use std::fmt::Write as _;
 pub const JBC_MAGIC: [u8; 4] = *b"JBC\0";
 /// 当前格式主版本号。
 pub const JBC_FORMAT_MAJOR: u16 = 0;
-/// 当前格式次版本号（v0.4 兼容解码 v0.1/v0.2/v0.3，并新增 `std::hot` 托管堆句柄与 `0xB0..=0xBB` 指令）。
-pub const JBC_FORMAT_MINOR: u16 = 4;
+/// 当前格式次版本号（v0.5 兼容解码 v0.1..=v0.4，新增 `Opcode::StrOp (0xAF)` 只读字符串原语）。
+pub const JBC_FORMAT_MINOR: u16 = 5;
 /// 固定文件头字节长度。
 pub const JBC_HEADER_LEN: usize = 120;
 
@@ -680,6 +680,8 @@ pub enum Opcode {
     LayoutFromBytes = 0xAD,
     /// Step 3B (v0.3)：受配额保护的不可变字符串拼接 `dst = concat(a, b)`。
     StrConcat = 0xAE,
+    /// Step 4B (v0.5)：不可变只读字符串方法族（子码 `StrOpKind 0..=11`，全层可用）。
+    StrOp = 0xAF,
 
     // 11. `std::hot` 隔离托管堆指令（v0.4 扩展 0xB0..=0xBB，仅限 ModuleKind::Hotfix）
     HotNew = 0xB0,
@@ -837,6 +839,7 @@ impl Opcode {
             0xAC => Some(Self::LayoutToBytes),
             0xAD => Some(Self::LayoutFromBytes),
             0xAE => Some(Self::StrConcat),
+            0xAF => Some(Self::StrOp),
             0xB0 => Some(Self::HotNew),
             0xB1 => Some(Self::HotClone),
             0xB2 => Some(Self::HotCloneAgg),
@@ -859,6 +862,61 @@ impl Opcode {
             self,
             Self::Jmp | Self::JumpTable | Self::Ret | Self::RetI128 | Self::RetVoid | Self::Trap
         )
+    }
+}
+
+/// `Opcode::StrOp (0xAF)` 子操作码编码（Step 4B / `.jbc` v0.5，0..=11）。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrOpKind {
+    Len = 0,
+    IsEmpty = 1,
+    StartsWith = 2,
+    EndsWith = 3,
+    Contains = 4,
+    StripPrefix = 5,
+    StripSuffix = 6,
+    Trim = 7,
+    IndexOf = 8,
+    ByteAt = 9,
+    SliceBytes = 10,
+    Replace = 11,
+}
+
+impl StrOpKind {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Len),
+            1 => Some(Self::IsEmpty),
+            2 => Some(Self::StartsWith),
+            3 => Some(Self::EndsWith),
+            4 => Some(Self::Contains),
+            5 => Some(Self::StripPrefix),
+            6 => Some(Self::StripSuffix),
+            7 => Some(Self::Trim),
+            8 => Some(Self::IndexOf),
+            9 => Some(Self::ByteAt),
+            10 => Some(Self::SliceBytes),
+            11 => Some(Self::Replace),
+            _ => None,
+        }
+    }
+
+    /// 是否将结果写入 `dst` 指向的 `MutPtr(Option<...>)`（而非直接写入目标寄存器 `dst`）。
+    pub const fn writes_option_ptr(self) -> bool {
+        matches!(
+            self,
+            Self::StripPrefix
+                | Self::StripSuffix
+                | Self::IndexOf
+                | Self::ByteAt
+                | Self::SliceBytes
+        )
+    }
+
+    /// 是否读取连续寄存器对 `[b, b+1]`。
+    pub const fn uses_b_pair(self) -> bool {
+        matches!(self, Self::SliceBytes | Self::Replace)
     }
 }
 
@@ -2380,9 +2438,12 @@ pub fn disasm_module(m: &JbcModule) -> String {
                 .map(|o| format!("{o:?}"))
                 .unwrap_or_else(|| format!("UNKNOWN(0x{op_raw:02x})"));
             if let Some(op) = op_opt {
-                if (0xB0..=0xBB).contains(&op_raw) {
+                if (0xAF..=0xBB).contains(&op_raw) {
                     let (aux, dst, a, b) = dec_rrr(ins);
                     let sub_info = match op {
+                        Opcode::StrOp => StrOpKind::from_u8(aux)
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| format!("sub={aux}")),
                         Opcode::HotNew => HotNewKind::from_u8(aux)
                             .map(|k| format!("{k:?}"))
                             .unwrap_or_else(|| format!("sub={aux}")),

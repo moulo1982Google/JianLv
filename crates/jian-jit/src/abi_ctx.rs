@@ -132,6 +132,8 @@ pub struct JitBridgeState {
     pub tier1_ptr: *const dyn Tier1Engine,
     pub host_ptr: *mut dyn HostHandler,
     pub pending_trap: Option<Box<VmTrapError>>,
+    /// 暂存叶子运行期辅助抛出的 `VmTrap::HostError` 动态文本，待 `leaf_trap_blk` 填好精确 `trap_fn_id`/`trap_pc` 后统一物化。
+    pub pending_host_error_msg: Option<String>,
 }
 
 /// 判定已校验 `.jbc` 模块中的目标函数是否满足 Step 3A 全量 JIT/AOT 编译安全限额。

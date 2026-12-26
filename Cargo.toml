@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "jian"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Jian (简律) — AI-first language with explicit effects, typestate state machines, unit/refinement types, bounded coroutines, and Tier-0/Tier-1 VM"
 

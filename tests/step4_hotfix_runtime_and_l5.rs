@@ -1664,8 +1664,8 @@ fn main() -> I64 uses [] {
     vm.reset_fuel(None);
     vm.rollback_hotfix(0).unwrap();
 
-    // 29: 无限 List::push 内存炸弹（HotHeapOom + 安全回滚）
-    let oom_src = "hotfix module;\nimport std::hot::{ List };\npub fn bomb() -> I64 uses [] {\n    let mut xs: List<I64> = List::new();\n    for i in 0_i64..3000000_i64 { xs.push(i); }\n    return 0;\n}\n";
+    // 29: 无限 List::push 内存炸弹（HotHeapOom + 安全回滚，超出 64 MiB 默认配额）
+    let oom_src = "hotfix module;\nimport std::hot::{ List };\npub fn bomb() -> I64 uses [] {\n    let mut xs: List<I64> = List::new();\n    for i in 0_i64..10000000_i64 { xs.push(i); }\n    return 0;\n}\n";
     let (jbc29, _) = compile_hotfix_source_to_jbc("oom29.jian", oom_src).unwrap();
     let pack29 = encode_hotfix_pack(29, "l5_app", &jbc29, Some((&seed, "k1"))).unwrap();
     let p29 = PreparedHotfix::prepare(&pack29, &policy, Some("l5_app"), &base_ver, &HotfixAbiPolicy::Any, precompile_opt()).unwrap();

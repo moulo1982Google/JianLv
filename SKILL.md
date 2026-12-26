@@ -15,7 +15,7 @@ description: 简律 (Jian) v0.5.0 语言编写、多文件工程、冷热状态�
 
 | 类别 | 类型与语法 | 所有权档位与核心规则 |
 | :--- | :--- | :--- |
-| **单元/基础** | `Unit`（`()`）、`Bool`、`Str` | `ValueCopy`；`-> Unit` 函数**必须显式写 `return ();`** |
+| **单元/基础** | `Unit`（`()`）、`Bool`、`Str` | `ValueCopy`；`-> Unit` 函数**必须显式写 `return ();`**；`Str` 内置 12 个全层可用只读方法：`.len()`、`.is_empty()`、`.starts_with(p)`、`.ends_with(s)`、`.contains(n)`、`.strip_prefix(p)`、`.strip_suffix(s)`、`.trim()`、`.index_of(n)`、`.byte_at(i)`、`.slice_bytes(st, en)`、`.replace(from, to)`（单串与 JSON 上限 8 MiB，支持 `const fn`） |
 | **精确位宽整数** | `I8`/`I16`/`I32`/`I64`(`Int`)/`I128`、`U8`/`U16`/`U32`/`U64` | `ValueCopy`；同位宽运算，溢出 trap；无损扩宽 `T::from(x)`，收窄 `T::try_from(x)`；后缀须带 `_`（如 `42_u32`、`-128_i8`） |
 | **`10^8` 定点量纲** | `Price`(`_px`)、`Qty`(`_qty`)、`Notional`(`_nt`)；自定义 `unit U = Fixed<scale = S> [suffix tag];`（`0..=12`） | `ValueCopy`；非零裸整数禁止赋给 `Fixed`（唯 `0` 可裸用）；跨模块后缀需显式导入该 `unit` 符号方激活 |
 | **广义精化区间** | `T<min..=max>`（整数、定点、`Bps<min..=max>`） | `ValueCopy`；静态子区间校验与运行时形参守卫 |
@@ -53,7 +53,7 @@ description: 简律 (Jian) v0.5.0 语言编写、多文件工程、冷热状态�
   - `hotfix module` 同样受高危效应防火墙约束，禁止 `with` 拦截或调用 `Process`/`Fs`/`Net`/`RawSocket`/`UnsafeHost`。
 - **零文件内置虚拟宿主包 `std::host`**：
   - 仅当显式 `import std::host [as h];`、`import std::host::Sym [as A];` 或 `import std::host::{ Http, HttpReq, Timer };` 时按需激活（与用户自定义同名 `effect` 零冲突）；
-  - 提供 `Console`、`Clock`、`Log`、`Timer`（`schedule_ms` / `cancel` / `async next_expired`）、`Process`（`spawn`，`hotfix` 禁入）、`Http`（`listen` / `local_port` / `async next_req` / `respond` / `close`）与结构体 `HttpReq { req_id: U64, method: Str, path: Str, body: Str }`。
+  - 提供 `Console`、`Clock`、`Log`、`Timer`（`schedule_ms` / `cancel` / `async next_expired`）、`Process`（`spawn` / `spawn_detached`，`hotfix` 禁入）、`Http`（`bind` / `local_port` / `async next_req` / `respond` / `respond_with_type` / `close`）、`Fs`（`read_text` / `write_text_atomic` / `exists` / `is_dir` / `mkdir_all` / `rename` / `remove_file` / `list_dir` / `file_size` / `mtime_ms` / `sha256` / `read_head_hex` / `cwd` / `respond_http_file`，`hotfix` 禁入）与结构体 `HttpReq { req_id: U64, method: Str, path: Str, body: Str }`。
 
 ### 5. `trait` / `impl`、受限泛型、惰性 `Iterator`、`@derive`、`const fn` 与 `embed_*`（Step 3B 新增）
 
@@ -74,7 +74,7 @@ description: 简律 (Jian) v0.5.0 语言编写、多文件工程、冷热状态�
 - **统一拓扑 `const fn` / `const` 与编译期资产嵌入**：
   - `const NAME: Ty = expr;` 与 `const fn f(...) -> Ret uses [] { ... }` 在 `jian-vm` Tier-0 隔离沙盒求值（1,000,000 fuel、深度 64、栈 256 KiB、零冷态/零协程/零外部效应），支持递归、定点数、结构体/枚举/数组与 `@derive`；禁止在 `const` 中调用非 `const` 函数或手写 `impl Debug`；
   - 常量可用于数组/`FixedStr`/`RingBuf` 容量、精化区间边界与 `match` 常量/区间模式（`CONST`、`-CONST`、`LO..=HI`）；局部变量/形参/循环变量禁止遮蔽可见顶层 `const`（`E_CONST_SHADOWED`）；
-  - `embed_bytes("rel/path") -> Array<U8, N>` 与 `embed_str("rel/path") -> Str` 经 5 层 `canonicalize` 路径沙盒校验（禁绝对路径/`..`/符号链接逃逸，单文件 `<= 64 KiB`、单模块 `<= 256 KiB`、`embed_bytes` 禁 0 字节、`embed_str` 强校验 UTF-8），自动纳入 `Jian.lock` / 离线 `vendor` 与编译缓存哈希。
+  - `embed_bytes("rel/path") -> Array<U8, N>` 与 `embed_str("rel/path") -> Str` 经 5 层 `canonicalize` 路径沙盒校验（禁绝对路径/`..`/符号链接逃逸，`embed_bytes` 单文件 `<= 64 KiB`、`embed_str` 单文件 `<= 1 MiB`、单模块累计 `<= 4 MiB`、`embed_bytes` 禁 0 字节、`embed_str` 强校验 UTF-8），自动纳入 `Jian.lock` / 离线 `vendor` 与编译缓存哈希。
 
 ### 6. `std::hot` 隔离托管堆容器（Step 4 · 仅限 `hotfix module;`）
 
@@ -112,7 +112,7 @@ description: 简律 (Jian) v0.5.0 语言编写、多文件工程、冷热状态�
 # 1. 静态检查（支持单文件、工程目录或 Jian.toml）
 cargo run --quiet -- check --format json <file.jian|dir|Jian.toml> [--lang zh|en] [--offline] [--frozen]
 
-# 2. 编译为安全 Rust 源码（仅限旧子集）、跨平台 .jbc v0.4 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
+# 2. 编译为安全 Rust 源码（仅限旧子集）、跨平台 .jbc v0.5 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
 cargo run --quiet -- compile [--emit rust|jbc|aot|obj] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out.rs|out.jbc|out.jaot|out.o> [-p <pkg>]
 
 # 3. 零 rustc/链接器打包单文件可执行体（可选 --aot 嵌入原生码；--hotfix-pubkey 焊死只读热更信任公钥）
@@ -146,7 +146,7 @@ cargo run --quiet -- lsp --lang zh
 ## 五、编译器与虚拟机演进铁律（改 `crates/*/src/*.rs` / `src/*.rs` 时必守）
 
 1. **零硬编码诊断文案**：所有诊断与修复提示必须成对登记至 `locales/zh.messages` 与 `locales/en.messages`（英文目录零 CJK 泄露）。
-2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 150 指令 `.jbc` v0.4 `0x00..=0xBB` Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
+2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖（其中冷层 `std::host::Fs` 基于纯 Rust `std` 逐段 `symlink_metadata` 校验，定位为冷层授信宿主能力而非无 TOCTOU 的多租户不可信沙盒）；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 151 指令 `.jbc` v0.5 `0x00..=0xBB` Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
 3. **双阶段独立审卷门禁**：严格遵守 `AGENTS.md` §5（设计与测试规格 + 代码与测试均须过 `Gemini Carbon (High)` 独立对抗评审）。
 4. **提交前硬门禁**：
    ```powershell

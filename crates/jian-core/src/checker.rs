@@ -6753,6 +6753,93 @@ impl Checker {
                 }
                 _ => None,
             },
+            Ty::Str => match method {
+                "len" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::u64(), vec![])))
+                }
+                "is_empty" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "starts_with" | "ends_with" | "contains" => {
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, &args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &aty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Bool, vec![])))
+                }
+                "strip_prefix" | "strip_suffix" => {
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, &args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &aty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(Box::new(Ty::Str)), vec![])))
+                }
+                "trim" => {
+                    let _ = check_arity(self, 0);
+                    Some(Some((Ty::Str, vec![])))
+                }
+                "index_of" => {
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, &args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &aty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(Box::new(Ty::u64())), vec![])))
+                }
+                "byte_at" => {
+                    if check_arity(self, 1) {
+                        if let Some((aty, _)) =
+                            self.check_expr(&args[0], env, &args_ctx, Some(&Ty::u64()))
+                        {
+                            self.check_assignable(&Ty::u64(), &aty, &args[0], args[0].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(Box::new(Ty::u8())), vec![])))
+                }
+                "slice_bytes" => {
+                    if check_arity(self, 2) {
+                        let a0_ctx = self.ctx_with_extra_exprs(&args_ctx, env, &args[1..]);
+                        if let Some((s_ty, _)) =
+                            self.check_expr(&args[0], env, &a0_ctx, Some(&Ty::u64()))
+                        {
+                            self.check_assignable(&Ty::u64(), &s_ty, &args[0], args[0].span, method);
+                        }
+                        if let Some((e_ty, _)) =
+                            self.check_expr(&args[1], env, &args_ctx, Some(&Ty::u64()))
+                        {
+                            self.check_assignable(&Ty::u64(), &e_ty, &args[1], args[1].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Option(Box::new(Ty::Str)), vec![])))
+                }
+                "replace" => {
+                    if check_arity(self, 2) {
+                        let a0_ctx = self.ctx_with_extra_exprs(&args_ctx, env, &args[1..]);
+                        if let Some((f_ty, _)) =
+                            self.check_expr(&args[0], env, &a0_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &f_ty, &args[0], args[0].span, method);
+                        }
+                        if let Some((t_ty, _)) =
+                            self.check_expr(&args[1], env, &args_ctx, Some(&Ty::Str))
+                        {
+                            self.check_assignable(&Ty::Str, &t_ty, &args[1], args[1].span, method);
+                        }
+                    }
+                    Some(Some((Ty::Str, vec![])))
+                }
+                _ => None,
+            },
             Ty::HotStrBuf
             | Ty::HotList(_)
             | Ty::HotMap(_, _)

@@ -2,10 +2,12 @@
 
 use jian::diag::{diagnostics_to_json_with_catalog, Diagnostic, Span};
 use jian::exe_pack::{EmbeddedHotfixConfig, EmbeddedPayload};
-use jian::host::{run_jbc_bytes_with_std_host, run_vm_with_host_loop, WalMode};
+use jian::host::{
+    default_cli_vm_config, run_jbc_bytes_with_cli_defaults, run_vm_with_host_loop, WalMode,
+};
 use jian::i18n::{Locale, MessageCatalog};
 use jian::pkg::{self, ResolveOptions};
-use jian::vm::{Vm, VmConfig};
+use jian::vm::Vm;
 use jian::VmRunError;
 use jian_vm::desktop_update::DesktopHotfixManager;
 use jian_vm::ed25519::{ed25519_generate_seed, ed25519_public_key_from_seed};
@@ -180,7 +182,7 @@ fn execute_with_optional_startup_hotfix(
     label: &str,
     jbc_bytes: &[u8],
     aot_bytes: Option<&[u8]>,
-    vm_cfg: VmConfig,
+    fuel_limit: Option<u64>,
     wal_mode: &WalMode,
     hotfix_dir: Option<&Path>,
     trust_policy: &HotfixTrustPolicy,
@@ -192,6 +194,7 @@ fn execute_with_optional_startup_hotfix(
     jian::validate_jbc_runnable_main(label, &verified_base, true)
         .map_err(VmRunError::Diagnostics)?;
 
+    let vm_cfg = default_cli_vm_config(&verified_base, fuel_limit);
     let mut vm = Vm::new(verified_base.clone(), vm_cfg)
         .map_err(|d| VmRunError::Diagnostics(vec![*d]))?;
 
@@ -536,17 +539,11 @@ fn main() {
                     EmbeddedPayload::JbcAndAot { jbc, aot } => (jbc, Some(aot)),
                 };
 
-                let vm_cfg = VmConfig {
-                    fuel_limit,
-                    max_cold_bytes: 0,
-                    ..VmConfig::default()
-                };
-
                 if active_hf_dir.is_none() && aot_bytes_opt.is_none() {
-                    match run_jbc_bytes_with_std_host(
+                    match run_jbc_bytes_with_cli_defaults(
                         &exe_disp,
                         &jbc_bytes,
-                        vm_cfg,
+                        fuel_limit,
                         &WalMode::None,
                         true,
                     ) {
@@ -625,7 +622,7 @@ fn main() {
                     &exe_disp,
                     &jbc_bytes,
                     aot_bytes_opt.as_deref(),
-                    vm_cfg,
+                    fuel_limit,
                     &WalMode::None,
                     active_hf_dir.as_deref(),
                     &trust_policy,
@@ -698,11 +695,7 @@ fn main() {
                 process::exit(1);
             }
         };
-        let vm_cfg = VmConfig {
-            max_cold_bytes: 0,
-            ..VmConfig::default()
-        };
-        match run_jbc_bytes_with_std_host(file, &bytes, vm_cfg, &WalMode::None, true) {
+        match run_jbc_bytes_with_cli_defaults(file, &bytes, None, &WalMode::None, true) {
             Ok(code) => process::exit(code as i32),
             Err(VmRunError::Diagnostics(diags)) => {
                 let catalog = MessageCatalog::builtin(default_locale);
@@ -1610,11 +1603,6 @@ fn main() {
         "run" => {
             let is_jbc_input = !project_mode && file.ends_with(".jbc");
             if is_jbc_input || backend == "vm" || backend == "tiered" || backend == "jit" {
-                let vm_cfg = VmConfig {
-                    fuel_limit,
-                    max_cold_bytes: 0,
-                    ..VmConfig::default()
-                };
                 let trust_policy = if let Some(ref pk_path) = hotfix_pubkey {
                     let Ok(pk) = read_keyfile_32(pk_path, &catalog, &format) else {
                         process::exit(1);
@@ -1635,7 +1623,7 @@ fn main() {
                             label,
                             bytes,
                             None,
-                            vm_cfg.clone(),
+                            fuel_limit,
                             &wal_mode,
                             hotfix_dir.as_deref(),
                             &trust_policy,
@@ -1643,7 +1631,7 @@ fn main() {
                             Some(backend),
                         );
                     }
-                    run_jbc_bytes_with_std_host(label, bytes, vm_cfg.clone(), &wal_mode, true)
+                    run_jbc_bytes_with_cli_defaults(label, bytes, fuel_limit, &wal_mode, true)
                 };
                 let res = if is_jbc_input {
                     let bytes = match fs::read(&file) {

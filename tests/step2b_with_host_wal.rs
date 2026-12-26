@@ -663,6 +663,9 @@ pub async fn mock_test(path_in: Str) -> Result<I64, Str> uses [] {{
             fn respond(req_id: U64, status: U16, body: Str) -> Result<Unit, Str> {{
                 return Result::Ok(());
             }}
+            fn respond_with_type(req_id: U64, status: U16, content_type: Str, body: Str) -> Result<Unit, Str> {{
+                return Result::Ok(());
+            }}
             fn close(server_id: U64) -> Unit {{ return (); }}
         }} in {{
             await serve_once(1_u64)

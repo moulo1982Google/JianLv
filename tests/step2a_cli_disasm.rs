@@ -161,7 +161,7 @@ fn t5_03_and_t5_04_compile_jbc_verify_run_and_disasm() {
         .unwrap();
     assert!(dis.status.success());
     let txt = String::from_utf8_lossy(&dis.stdout);
-    assert!(txt.contains("JBC v0.4"));
+    assert!(txt.contains("JBC v0.5"));
     assert!(txt.contains("cold_schema_hash:"));
     assert!(txt.contains("export_abi_hash:"));
     assert!(txt.contains("Layouts"));

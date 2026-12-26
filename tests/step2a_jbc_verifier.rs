@@ -1038,7 +1038,7 @@ fn t2_26_and_t2_27_verifier_roundtrip_disasm_and_int_ops() {
     let verified = verify_jbc_bytes("valid.jbc", &bytes).unwrap();
     assert_eq!(verified.module().functions.len(), 1);
     let txt = disasm_module(verified.module());
-    assert!(txt.contains("JBC v0.4"));
+    assert!(txt.contains("JBC v0.5"));
     assert!(txt.contains("cold_schema_hash:"));
     assert!(txt.contains("ConstI32Sign"));
 }

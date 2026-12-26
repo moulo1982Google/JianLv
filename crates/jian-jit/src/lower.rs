@@ -25,7 +25,7 @@ use cranelift_module::Module;
 use jian_vm::abi::{IntWidth, OPT_SLICE_NONE, REGION_COLD, REGION_STACK};
 use jian_vm::jbc::{
     code_to_int_width, dec_br, dec_call, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, HotJsonOp,
-    HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, JbcModule, Opcode, RegTy,
+    HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, JbcModule, Opcode, RegTy, StrOpKind,
 };
 use jian_vm::layout::LayoutKind;
 use std::collections::{BTreeSet, HashMap};
@@ -545,6 +545,21 @@ fn mark_inst_read_regs(
             }
             if op == Opcode::StrConcat {
                 mark(b as usize);
+            }
+        }
+        Opcode::StrOp => {
+            let (sub, dst, a, b) = dec_rrr(ins);
+            if let Some(kind) = StrOpKind::from_u8(sub) {
+                if kind.writes_option_ptr() {
+                    mark(dst as usize);
+                }
+                mark(a as usize);
+                if !matches!(kind, StrOpKind::Len | StrOpKind::IsEmpty | StrOpKind::Trim) {
+                    mark(b as usize);
+                }
+                if kind.uses_b_pair() {
+                    mark(b as usize + 1);
+                }
             }
         }
         _ => {
@@ -4881,6 +4896,64 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     let code_r = env.fb.inst_results(call)[0];
                     env.emit_check_leaf_rt_code(code_r, pc);
                     if writes_reg {
+                        let out_v = env.fb.ins().load(types::I64, env.mem_trusted, out_addr, 0);
+                        env.fb.def_var(env.reg_vars[dst as usize], out_v);
+                    }
+                }
+                Opcode::StrOp => {
+                    let (sub, dst, a, b) = dec_rrr(ins);
+                    let kind = StrOpKind::from_u8(sub).ok_or_else(|| {
+                        JitCompileError::Backend(format!("invalid StrOp sub={sub}"))
+                    })?;
+                    env.add_since((pc - last_accounted_pc + 1) as i64);
+                    env.emit_charge_fuel_inline(pc);
+                    last_accounted_pc = pc + 1;
+
+                    let writes_opt = kind.writes_option_ptr();
+                    let z = env.fb.ins().iconst(types::I64, 0);
+                    let dst_v = if writes_opt {
+                        env.fb.use_var(env.reg_vars[dst as usize])
+                    } else {
+                        z
+                    };
+                    let opt_lid = if writes_opt {
+                        func.reg_types[dst as usize].ptr_layout().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let a_v = env.fb.use_var(env.reg_vars[a as usize]);
+                    let b_v = if matches!(kind, StrOpKind::Len | StrOpKind::IsEmpty | StrOpKind::Trim)
+                    {
+                        z
+                    } else {
+                        env.fb.use_var(env.reg_vars[b as usize])
+                    };
+                    let b1_v = if kind.uses_b_pair() {
+                        env.fb.use_var(env.reg_vars[(b + 1) as usize])
+                    } else {
+                        z
+                    };
+
+                    let args_addr = env.fb.ins().stack_addr(env.ptr_ty, env.scratch_4_slot, 0);
+                    env.fb.ins().store(env.mem_trusted, dst_v, args_addr, 0);
+                    env.fb.ins().store(env.mem_trusted, a_v, args_addr, 8);
+                    env.fb.ins().store(env.mem_trusted, b_v, args_addr, 16);
+                    env.fb.ins().store(env.mem_trusted, b1_v, args_addr, 24);
+
+                    let out_addr = env.fb.ins().stack_addr(env.ptr_ty, env.scratch_out_slot, 0);
+                    let fn_ptr = env.load_rt_fn(offset_of!(JitRtTable, derive_or_str_op));
+                    let op_aux = (((Opcode::StrOp as u32) << 8) | (sub as u32)) as i64;
+                    let op_aux_v = env.fb.ins().iconst(types::I32, op_aux);
+                    let lid_v = env.fb.ins().iconst(types::I32, opt_lid as i64);
+                    let pc_v = env.fb.ins().iconst(types::I32, pc as i64);
+                    let call = env.fb.ins().call_indirect(
+                        env.sigs.derive_or_str_op,
+                        fn_ptr,
+                        &[env.ctx_ptr, op_aux_v, lid_v, args_addr, out_addr, pc_v],
+                    );
+                    let code_r = env.fb.inst_results(call)[0];
+                    env.emit_check_leaf_rt_code(code_r, pc);
+                    if !writes_opt {
                         let out_v = env.fb.ins().load(types::I64, env.mem_trusted, out_addr, 0);
                         env.fb.def_var(env.reg_vars[dst as usize], out_v);
                     }

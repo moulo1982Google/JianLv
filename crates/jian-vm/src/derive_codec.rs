@@ -11,10 +11,10 @@ use crate::layout::{compute_wire_bytes, FieldDesc, LayoutId, LayoutKind, TypeLay
 use crate::vm::decode_ptr;
 use std::fmt::Write as _;
 
-/// 单次 `Debug` / `Json` / `StrConcat` 输出字节硬上限（1 MiB）。
-pub const MAX_SINGLE_STR_BYTES: usize = 1024 * 1024;
-/// JSON 解析输入字节硬上限（1 MiB）。
-pub const MAX_JSON_INPUT_BYTES: usize = 1024 * 1024;
+/// 单次 `Debug` / `Json` / `StrConcat` / `StrOp` 输出字节硬上限（8 MiB）。
+pub const MAX_SINGLE_STR_BYTES: usize = 8 * 1024 * 1024;
+/// JSON 解析输入字节硬上限（8 MiB）。
+pub const MAX_JSON_INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// JSON 解析最大嵌套深度（防栈溢出 DoS）。
 pub const MAX_JSON_DEPTH: usize = 64;
 
@@ -501,22 +501,35 @@ fn format_layout_debug_mem(
         LayoutKind::StateMachineError { str_layout } => {
             let tag = bytes[0];
             let s1_h = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-            let s2_h = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
             let _ = str_layout;
             let s1 = strings.get(s1_h).ok_or_else(|| "invalid Str".to_string())?;
-            let s2 = strings.get(s2_h).ok_or_else(|| "invalid Str".to_string())?;
             let name = short_type_name(&lay.canonical_name);
-            let var_name = match tag {
-                0 => "Denied",
-                1 => "NoMatchingGuard",
-                2 => "UnhandledEvent",
+            match tag {
+                0 => {
+                    let s2_h = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+                    let s2 = strings.get(s2_h).ok_or_else(|| "invalid Str".to_string())?;
+                    let _ = write!(out, "{name}::Denied {{ state: ");
+                    write_debug_escaped_str(s1, out, MAX_SINGLE_STR_BYTES)?;
+                    out.push_str(", event: ");
+                    write_debug_escaped_str(s2, out, MAX_SINGLE_STR_BYTES)?;
+                    out.push_str(" }");
+                }
+                1 => {
+                    let _ = write!(out, "{name}::TerminalState {{ state: ");
+                    write_debug_escaped_str(s1, out, MAX_SINGLE_STR_BYTES)?;
+                    out.push_str(" }");
+                }
+                2 => {
+                    let s2_h = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+                    let s2 = strings.get(s2_h).ok_or_else(|| "invalid Str".to_string())?;
+                    let _ = write!(out, "{name}::NoMatchingGuard {{ state: ");
+                    write_debug_escaped_str(s1, out, MAX_SINGLE_STR_BYTES)?;
+                    out.push_str(", event: ");
+                    write_debug_escaped_str(s2, out, MAX_SINGLE_STR_BYTES)?;
+                    out.push_str(" }");
+                }
                 _ => return Err(format!("invalid sm error tag {tag}")),
-            };
-            let _ = write!(out, "{name}::{var_name} {{ state: ");
-            write_debug_escaped_str(s1, out, MAX_SINGLE_STR_BYTES)?;
-            out.push_str(", event: ");
-            write_debug_escaped_str(s2, out, MAX_SINGLE_STR_BYTES)?;
-            out.push_str(" }");
+            }
         }
         LayoutKind::Option {
             payload_off,

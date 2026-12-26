@@ -5,7 +5,10 @@
 //! - 复用 `crate::check_source` 与多语言诊断配置表，实时推送诊断（红/黄波浪线与修复建议）；
 //! - 提供基础文档大纲 (`documentSymbol`)、悬停提示 (`hover`)、跳转定义 (`definition`) 与补全 (`completion`)。
 
-use crate::ast::{EffectDecl, FnDecl, Item, Program, StateMachineDecl};
+use crate::ast::{
+    Block, EffectDecl, ElseBranch, Expr, ExprKind, FnDecl, Item, Program, StateMachineDecl, Stmt,
+    TypeRef,
+};
 use crate::diag::{Diagnostic, Severity, Span};
 use crate::i18n::{Locale, MessageCatalog};
 use crate::pkg::{self, ResolveOptions};
@@ -681,7 +684,14 @@ impl<'a> LspServer<'a> {
                     }
                 }
             }
-            return build_member_completions(&prefix_owner, is_colon_colon, &prog, self.locale);
+            return build_member_completions(
+                &prefix_owner,
+                is_colon_colon,
+                &prog,
+                src,
+                line,
+                self.locale,
+            );
         }
 
         let mut items: Vec<(&str, u8, String)> = Vec::new();
@@ -878,10 +888,14 @@ impl<'a> LspServer<'a> {
     }
 }
 
+const STR_LITERAL_OWNER: &str = "\0str_lit";
+
 fn build_member_completions(
     owner: &str,
     is_colon_colon: bool,
     prog: &Program,
+    src: &str,
+    line: usize,
     locale: Locale,
 ) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
@@ -970,6 +984,56 @@ fn build_member_completions(
         };
         entries.push(("println".to_string(), println_doc.to_string()));
         entries.push(("print".to_string(), print_doc.to_string()));
+    } else if owner == "Fs" {
+        for (m, sig) in [
+            ("read_text", "fn read_text(path: Str) -> Result<Str, Str>"),
+            ("write_text_atomic", "fn write_text_atomic(path: Str, contents: Str) -> Result<Unit, Str>"),
+            ("exists", "fn exists(path: Str) -> Bool"),
+            ("is_dir", "fn is_dir(path: Str) -> Bool"),
+            ("mkdir_all", "fn mkdir_all(path: Str) -> Result<Unit, Str>"),
+            ("rename", "fn rename(from: Str, to: Str) -> Result<Unit, Str>"),
+            ("remove_file", "fn remove_file(path: Str) -> Result<Unit, Str>"),
+            ("list_dir", "fn list_dir(path: Str) -> Result<Str, Str>"),
+            ("file_size", "fn file_size(path: Str) -> Result<U64, Str>"),
+            ("mtime_ms", "fn mtime_ms(path: Str) -> Result<I64, Str>"),
+            ("sha256", "fn sha256(path: Str) -> Result<Str, Str>"),
+            ("read_head_hex", "fn read_head_hex(path: Str, max_bytes: U64) -> Result<Str, Str>"),
+            ("cwd", "fn cwd() -> Result<Str, Str>"),
+            ("respond_http_file", "fn respond_http_file(req_id: U64, status: U16, content_type: Str, path: Str) -> Result<Unit, Str>"),
+        ] {
+            entries.push((m.to_string(), sig.to_string()));
+        }
+    } else if owner == "Http" {
+        for (m, sig) in [
+            ("bind", "fn bind(addr: Str) -> Result<U64, Str>"),
+            ("local_port", "fn local_port(sid: U64) -> Result<U16, Str>"),
+            ("next_req", "async fn next_req(sid: U64) -> Result<HttpReq, Str>"),
+            ("respond", "fn respond(req_id: U64, status: U16, body: Str) -> Result<Unit, Str>"),
+            ("respond_with_type", "fn respond_with_type(req_id: U64, status: U16, content_type: Str, body: Str) -> Result<Unit, Str>"),
+            ("close", "fn close(sid: U64) -> Unit"),
+        ] {
+            entries.push((m.to_string(), sig.to_string()));
+        }
+    } else if owner == "Process" {
+        entries.push(("spawn".to_string(), "fn spawn(cmd: Str, arg: Str) -> Result<I64, Str>".to_string()));
+        entries.push(("spawn_detached".to_string(), "fn spawn_detached(cmd: Str, arg: Str) -> Result<I64, Str>".to_string()));
+    } else if owner == STR_LITERAL_OWNER || is_str_receiver_ident(owner, prog, src, line) {
+        for (m, sig) in [
+            ("len", "fn len(self) -> U64"),
+            ("is_empty", "fn is_empty(self) -> Bool"),
+            ("starts_with", "fn starts_with(self, prefix: Str) -> Bool"),
+            ("ends_with", "fn ends_with(self, suffix: Str) -> Bool"),
+            ("contains", "fn contains(self, needle: Str) -> Bool"),
+            ("strip_prefix", "fn strip_prefix(self, prefix: Str) -> Option<Str>"),
+            ("strip_suffix", "fn strip_suffix(self, suffix: Str) -> Option<Str>"),
+            ("trim", "fn trim(self) -> Str"),
+            ("index_of", "fn index_of(self, needle: Str) -> Option<U64>"),
+            ("byte_at", "fn byte_at(self, idx: U64) -> Option<U8>"),
+            ("slice_bytes", "fn slice_bytes(self, start: U64, end: U64) -> Option<Str>"),
+            ("replace", "fn replace(self, from: Str, to: Str) -> Str"),
+        ] {
+            entries.push((m.to_string(), sig.to_string()));
+        }
     } else {
         for item in &prog.items {
             if let Item::Effect(eff) = item {
@@ -1003,6 +1067,155 @@ fn build_member_completions(
     }
     out.push(']');
     out
+}
+
+/// 递归检测语句切片中是否将 `ident` 绑定为 `Str` 类型。
+fn stmts_have_str_binding(stmts: &[Stmt], ident: &str) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name: Some(n), ty, .. } if n == ident && matches!(ty, TypeRef::Str) => {
+                return true;
+            }
+            Stmt::If(if_node) => {
+                if block_has_str_binding(&if_node.then_block, ident) {
+                    return true;
+                }
+                let mut cur = if_node.else_branch.as_deref();
+                while let Some(br) = cur {
+                    match br {
+                        ElseBranch::Block(b) => {
+                            if block_has_str_binding(b, ident) {
+                                return true;
+                            }
+                            break;
+                        }
+                        ElseBranch::ElseIf(ei) => {
+                            if block_has_str_binding(&ei.then_block, ident) {
+                                return true;
+                            }
+                            cur = ei.else_branch.as_deref();
+                        }
+                    }
+                }
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    if expr_has_str_binding(&arm.body, ident) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIter { body, .. }
+                if block_has_str_binding(body, ident) =>
+            {
+                return true;
+            }
+            Stmt::Expr { value, .. } | Stmt::Return { value, .. }
+                if expr_has_str_binding(value, ident) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 递归检测代码块中是否将 `ident` 绑定为 `Str` 类型。
+fn block_has_str_binding(block: &Block, ident: &str) -> bool {
+    if stmts_have_str_binding(&block.stmts, ident) {
+        return true;
+    }
+    if let Some(tail) = &block.tail {
+        if expr_has_str_binding(tail, ident) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_has_str_binding(expr: &Expr, ident: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) => block_has_str_binding(b, ident),
+        ExprKind::With(w) => block_has_str_binding(&w.body, ident),
+        _ => false,
+    }
+}
+
+/// 判断光标前点访问接收者标识符是否为 `Str` 类型（覆盖常量、函数形参、局部变量、`HttpReq`/结构体 `Str` 字段及未闭合行词法兜底）。
+fn is_str_receiver_ident(owner: &str, prog: &Program, src: &str, cursor_line: usize) -> bool {
+    if owner == "Str" || owner.is_empty() {
+        return false;
+    }
+    // 1. AST 顶层常量、结构体/冷态 Str 字段及函数形参/局部 let 绑定
+    for item in &prog.items {
+        match item {
+            Item::Const(c) if c.name == owner && matches!(c.ty, TypeRef::Str) => return true,
+            Item::Struct(st) => {
+                if st
+                    .fields
+                    .iter()
+                    .any(|f| f.name == owner && matches!(f.ty, TypeRef::Str))
+                {
+                    return true;
+                }
+            }
+            Item::StateBlock(sb) => {
+                if sb
+                    .fields
+                    .iter()
+                    .any(|f| f.name == owner && matches!(f.ty, TypeRef::Str))
+                {
+                    return true;
+                }
+            }
+            Item::Fn(f) => {
+                if f.params
+                    .iter()
+                    .any(|p| p.name == owner && matches!(p.ty, TypeRef::Str))
+                {
+                    return true;
+                }
+                if stmts_have_str_binding(&f.body, owner) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // 2. 内置 `HttpReq` 的三个 `Str` 字段（如 `req.path.` / `req.method.` / `req.body.`）
+    if matches!(owner, "path" | "method" | "body")
+        && src
+            .lines()
+            .nth(cursor_line)
+            .is_some_and(|l| l.contains(&format!(".{owner}.")))
+    {
+        return true;
+    }
+    // 3. 编辑中途语法未闭合时的轻量词法兜底（向上扫描当前行及之前声明中的 `<owner>: Str`）
+    for raw_line in src.lines().take(cursor_line.saturating_add(1)) {
+        let code = raw_line.split("//").next().unwrap_or("");
+        let mut rest = code;
+        while let Some(idx) = rest.find(owner) {
+            let left_ok = idx == 0
+                || !is_ident_char(rest[..idx].chars().next_back().unwrap_or(' '));
+            let after = &rest[idx + owner.len()..];
+            if left_ok {
+                if let Some(after_colon) = after.trim_start().strip_prefix(':') {
+                    let ty_tok: String = after_colon
+                        .trim_start()
+                        .chars()
+                        .take_while(|&c| is_ident_char(c))
+                        .collect();
+                    if ty_tok == "Str" {
+                        return true;
+                    }
+                }
+            }
+            rest = &rest[idx + owner.len()..];
+        }
+    }
+    false
 }
 
 fn format_fn_signature(f: &FnDecl) -> String {
@@ -1285,6 +1498,68 @@ fn lookup_builtin_hover(qualifier: Option<&str>, word: &str, locale: Locale) -> 
         };
     }
 
+    if qualifier == Some("Fs") {
+        return match (word, locale) {
+            ("read_text", Locale::Zh) => Some("```jian\nFs.read_text(path: Str) -> Result<Str, Str>\n```\n安全读取普通 UTF-8 文本文件（上限 8 MiB，拒绝符号链接与目录）。"),
+            ("read_text", Locale::En) => Some("```jian\nFs.read_text(path: Str) -> Result<Str, Str>\n```\nRead a regular UTF-8 text file up to 8 MiB (rejects symlinks and directories)."),
+            ("write_text_atomic", Locale::Zh) => Some("```jian\nFs.write_text_atomic(path: Str, contents: Str) -> Result<Unit, Str>\n```\n同目录临时文件 `sync_all` + 原子 `rename` 写盘（上限 8 MiB，拒绝覆盖软链或目录）。"),
+            ("write_text_atomic", Locale::En) => Some("```jian\nFs.write_text_atomic(path: Str, contents: Str) -> Result<Unit, Str>\n```\nAtomically write UTF-8 text via sibling temp file + `sync_all` + `rename` (max 8 MiB)."),
+            ("exists", Locale::Zh) => Some("```jian\nFs.exists(path: Str) -> Bool\n```\n检测非软链路径是否存在（任一祖先或末端为符号链接则返回 `false`）。"),
+            ("exists", Locale::En) => Some("```jian\nFs.exists(path: Str) -> Bool\n```\nCheck whether a non-symlink path exists."),
+            ("is_dir", Locale::Zh) => Some("```jian\nFs.is_dir(path: Str) -> Bool\n```\n检测路径是否为真实目录（符号链接目录返回 `false`）。"),
+            ("is_dir", Locale::En) => Some("```jian\nFs.is_dir(path: Str) -> Bool\n```\nCheck whether path is a real directory (returns `false` for symlinks)."),
+            ("mkdir_all", Locale::Zh) => Some("```jian\nFs.mkdir_all(path: Str) -> Result<Unit, Str>\n```\n递归创建目录（拒绝经符号链接父目录穿透）。"),
+            ("mkdir_all", Locale::En) => Some("```jian\nFs.mkdir_all(path: Str) -> Result<Unit, Str>\n```\nRecursively create directories (rejects symlink ancestors)."),
+            ("rename", Locale::Zh) => Some("```jian\nFs.rename(from: Str, to: Str) -> Result<Unit, Str>\n```\n重命名/移动文件（拒绝源或目标为符号链接或覆写目录）。"),
+            ("rename", Locale::En) => Some("```jian\nFs.rename(from: Str, to: Str) -> Result<Unit, Str>\n```\nRename/move a file (rejects symlinks and overwriting directories)."),
+            ("remove_file", Locale::Zh) => Some("```jian\nFs.remove_file(path: Str) -> Result<Unit, Str>\n```\n删除普通文件（拒绝目录与符号链接）。"),
+            ("remove_file", Locale::En) => Some("```jian\nFs.remove_file(path: Str) -> Result<Unit, Str>\n```\nRemove a regular file (rejects directories and symlinks)."),
+            ("list_dir", Locale::Zh) => Some("```jian\nFs.list_dir(path: Str) -> Result<Str, Str>\n```\n列出目录非软链条目名，排序后输出严格 RFC 8259 JSON 数组字符串（上限 65536 条 / 8 MiB）。"),
+            ("list_dir", Locale::En) => Some("```jian\nFs.list_dir(path: Str) -> Result<Str, Str>\n```\nList sorted non-symlink directory entry names as a strict RFC 8259 JSON array string."),
+            ("file_size", Locale::Zh) => Some("```jian\nFs.file_size(path: Str) -> Result<U64, Str>\n```\n返回普通文件字节大小（拒绝软链与目录）。"),
+            ("file_size", Locale::En) => Some("```jian\nFs.file_size(path: Str) -> Result<U64, Str>\n```\nReturn regular file size in bytes (rejects symlinks and directories)."),
+            ("mtime_ms", Locale::Zh) => Some("```jian\nFs.mtime_ms(path: Str) -> Result<I64, Str>\n```\n返回普通文件修改时间相对 Unix 纪元的毫秒时间戳。"),
+            ("mtime_ms", Locale::En) => Some("```jian\nFs.mtime_ms(path: Str) -> Result<I64, Str>\n```\nReturn regular file modification time in milliseconds since Unix epoch."),
+            ("sha256", Locale::Zh) => Some("```jian\nFs.sha256(path: Str) -> Result<Str, Str>\n```\n分块流式计算普通文件 64 字符小写 SHA-256 十六进制摘要（恒定 64 KiB 缓冲）。"),
+            ("sha256", Locale::En) => Some("```jian\nFs.sha256(path: Str) -> Result<Str, Str>\n```\nCompute streaming 64-char lowercase SHA-256 hex digest of a regular file."),
+            ("read_head_hex", Locale::Zh) => Some("```jian\nFs.read_head_hex(path: Str, max_bytes: U64) -> Result<Str, Str>\n```\n读取普通文件前 `min(max_bytes, 65536)` 字节并编码为小写十六进制字符串（供解析 PNG/JPEG 头等）。"),
+            ("read_head_hex", Locale::En) => Some("```jian\nFs.read_head_hex(path: Str, max_bytes: U64) -> Result<Str, Str>\n```\nRead up to `min(max_bytes, 65536)` leading bytes as lowercase hex."),
+            ("cwd", Locale::Zh) => Some("```jian\nFs.cwd() -> Result<Str, Str>\n```\n返回当前工作目录路径字符串。"),
+            ("cwd", Locale::En) => Some("```jian\nFs.cwd() -> Result<Str, Str>\n```\nReturn current working directory path string."),
+            ("respond_http_file", Locale::Zh) => Some("```jian\nFs.respond_http_file(req_id: U64, status: U16, content_type: Str, path: Str) -> Result<Unit, Str>\n```\n零整读流式回写磁盘普通文件至 HTTP 请求（上限 64 MiB，64 KiB 分块，前置校验失败绝不消费 `req_id`）。"),
+            ("respond_http_file", Locale::En) => Some("```jian\nFs.respond_http_file(req_id: U64, status: U16, content_type: Str, path: Str) -> Result<Unit, Str>\n```\nStream a regular disk file directly to an in-flight HTTP request (up to 64 MiB; pre-check errors never consume `req_id`)."),
+            _ => None,
+        };
+    }
+
+    if qualifier == Some("Http") {
+        return match (word, locale) {
+            ("bind", Locale::Zh) => Some("```jian\nHttp.bind(addr: Str) -> Result<U64, Str>\n```\n绑定本地 TCP 地址启动内置 HTTP/1.1 监听服务，返回 `server_id`。"),
+            ("bind", Locale::En) => Some("```jian\nHttp.bind(addr: Str) -> Result<U64, Str>\n```\nBind a local TCP address and return an HTTP/1.1 `server_id`."),
+            ("local_port", Locale::Zh) => Some("```jian\nHttp.local_port(sid: U64) -> Result<U16, Str>\n```\n查询指定 HTTP 服务实际绑定的本地端口（配合 `:0` 动态端口）。"),
+            ("local_port", Locale::En) => Some("```jian\nHttp.local_port(sid: U64) -> Result<U16, Str>\n```\nQuery the actual bound local TCP port for an HTTP server."),
+            ("next_req", Locale::Zh) => Some("```jian\nawait Http.next_req(sid: U64) -> Result<HttpReq, Str>\n```\n异步挂起等待下一个完整 HTTP/1.1 请求（请求头 ≤ 16 KiB，请求体 ≤ 8 MiB）。"),
+            ("next_req", Locale::En) => Some("```jian\nawait Http.next_req(sid: U64) -> Result<HttpReq, Str>\n```\nAsynchronously await the next HTTP/1.1 request (headers <= 16 KiB, body <= 8 MiB)."),
+            ("respond", Locale::Zh) => Some("```jian\nHttp.respond(req_id: U64, status: U16, body: Str) -> Result<Unit, Str>\n```\n以 `text/plain; charset=utf-8` 回写 HTTP 响应并关闭连接。"),
+            ("respond", Locale::En) => Some("```jian\nHttp.respond(req_id: U64, status: U16, body: Str) -> Result<Unit, Str>\n```\nSend a `text/plain; charset=utf-8` HTTP response and close the connection."),
+            ("respond_with_type", Locale::Zh) => Some("```jian\nHttp.respond_with_type(req_id: U64, status: U16, content_type: Str, body: Str) -> Result<Unit, Str>\n```\n以自定义 `Content-Type` 回写 HTTP 响应（严格拒止空串、CRLF 与 NUL 注入，前置校验失败不消费 `req_id`）。"),
+            ("respond_with_type", Locale::En) => Some("```jian\nHttp.respond_with_type(req_id: U64, status: U16, content_type: Str, body: Str) -> Result<Unit, Str>\n```\nSend an HTTP response with custom `Content-Type` (rejects empty/CRLF/NUL without consuming `req_id`)."),
+            ("close", Locale::Zh) => Some("```jian\nHttp.close(sid: U64) -> Unit\n```\n关闭 HTTP 监听服务并清理所属未完成请求。"),
+            ("close", Locale::En) => Some("```jian\nHttp.close(sid: U64) -> Unit\n```\nClose an HTTP server and drop its pending in-flight requests."),
+            _ => None,
+        };
+    }
+
+    if qualifier == Some("Process") {
+        return match (word, locale) {
+            ("spawn", Locale::Zh) => Some("```jian\nProcess.spawn(cmd: Str, arg: Str) -> Result<I64, Str>\n```\n同步拉起外部子进程并等待退出码（`hotfix module` 严禁调用）。"),
+            ("spawn", Locale::En) => Some("```jian\nProcess.spawn(cmd: Str, arg: Str) -> Result<I64, Str>\n```\nSynchronously spawn a child process and return its exit code (forbidden in `hotfix module`)."),
+            ("spawn_detached", Locale::Zh) => Some("```jian\nProcess.spawn_detached(cmd: Str, arg: Str) -> Result<I64, Str>\n```\n非阻塞拉起后台分离进程（标准输入输出接 null，宿主定期 `try_wait` 收割防僵尸，上限 256 个；`hotfix module` 严禁调用）。"),
+            ("spawn_detached", Locale::En) => Some("```jian\nProcess.spawn_detached(cmd: Str, arg: Str) -> Result<I64, Str>\n```\nNon-blockingly spawn a detached background process with null stdio and bounded reaper table (max 256; forbidden in `hotfix module`)."),
+            _ => None,
+        };
+    }
+
     match (word, locale) {
         ("uses", Locale::Zh) => Some("**`uses [...]`** — 强制显式能力声明。纯函数须写 `uses []`；调用外部能力（如 `Console`）必须在列表中显式申领。"),
         ("uses", Locale::En) => Some("**`uses [...]`** — Mandatory explicit capability clause. Pure functions declare `uses []`; effectful calls require declaring the effect."),
@@ -1310,8 +1585,12 @@ fn lookup_builtin_hover(qualifier: Option<&str>, word: &str, locale: Locale) -> 
         ("await", Locale::En) => Some("**`await <callee>(...)`** — Direct-Await suspension expression; `await sleep(...)` is statically forbidden (use `std::host::Timer`)."),
         ("with", Locale::Zh) => Some("**`with <Effect> { ... } in { ... }`** — 词法作用域效应处理器：传递拦截并消除目标效应依赖，仅允许捕获不可变标量原语或 `Str`。"),
         ("with", Locale::En) => Some("**`with <Effect> { ... } in { ... }`** — Lexically scoped effect handler that discharges the target effect and only captures immutable scalars or `Str`."),
-        ("Http", Locale::Zh) => Some("**`std::host::Http`** — 内置纯标准库 HTTP/1.1 宿主效应（`bind` / `local_port` / `async next_req` / `respond` / `close`），需经 `import std::host::{ Http, HttpReq };` 导入。"),
-        ("Http", Locale::En) => Some("**`std::host::Http`** — Built-in stdlib HTTP/1.1 host effect (`bind` / `local_port` / `async next_req` / `respond` / `close`); import via `import std::host::{ Http, HttpReq };`."),
+        ("Http", Locale::Zh) => Some("**`std::host::Http`** — 内置纯标准库 HTTP/1.1 宿主效应（`bind` / `local_port` / `async next_req` / `respond` / `respond_with_type` / `close`），需经 `import std::host::{ Http, HttpReq };` 导入。"),
+        ("Http", Locale::En) => Some("**`std::host::Http`** — Built-in stdlib HTTP/1.1 host effect (`bind` / `local_port` / `async next_req` / `respond` / `respond_with_type` / `close`); import via `import std::host::{ Http, HttpReq };`."),
+        ("Fs", Locale::Zh) => Some("**`std::host::Fs`** — 内置冷层文件系统宿主效应（`read_text` / `write_text_atomic` / `exists` / `is_dir` / `mkdir_all` / `rename` / `remove_file` / `list_dir` / `file_size` / `mtime_ms` / `sha256` / `read_head_hex` / `cwd` / `respond_http_file`），`hotfix module` 严禁调用。"),
+        ("Fs", Locale::En) => Some("**`std::host::Fs`** — Built-in cold-layer filesystem host effect (`read_text` / `write_text_atomic` / `exists` / `is_dir` / `mkdir_all` / `rename` / `remove_file` / `list_dir` / `file_size` / `mtime_ms` / `sha256` / `read_head_hex` / `cwd` / `respond_http_file`); forbidden in `hotfix module`."),
+        ("Process", Locale::Zh) => Some("**`std::host::Process`** — 内置冷层子进程宿主效应（`spawn` / `spawn_detached`），`hotfix module` 严禁调用。"),
+        ("Process", Locale::En) => Some("**`std::host::Process`** — Built-in cold-layer process host effect (`spawn` / `spawn_detached`); forbidden in `hotfix module`."),
         ("HttpReq", Locale::Zh) => Some("**`std::host::HttpReq`** — 内置 HTTP 请求结构体：`{ req_id: U64, method: Str, path: Str, body: Str }`。"),
         ("HttpReq", Locale::En) => Some("**`std::host::HttpReq`** — Built-in HTTP request struct: `{ req_id: U64, method: Str, path: Str, body: Str }`."),
         ("Timer", Locale::Zh) => Some("**`std::host::Timer`** — 内置单线程异步定时器队列效应（`schedule_ms` / `cancel` / `async next_expired`）。"),
@@ -1477,6 +1756,16 @@ fn qualifier_prefix_before_cursor(
     };
     let bytes = before_sep.as_bytes();
     let mut end = bytes.len();
+    if !is_colon_colon && end > 0 && bytes[end - 1] == b'"' {
+        let mut i = end - 1;
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                return Some((STR_LITERAL_OWNER.to_string(), false));
+            }
+        }
+        return None;
+    }
     if is_colon_colon && end > 0 && bytes[end - 1] == b'>' {
         let mut depth = 0usize;
         while end > 0 {

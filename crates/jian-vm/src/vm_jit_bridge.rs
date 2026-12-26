@@ -14,7 +14,7 @@ use crate::hot_heap::{
 };
 use crate::jbc::{
     code_to_int_width, ArithOp, CmpCond, HotJsonOp, HotListOp, HotMapOp, HotNewKind, HotSetOp,
-    HotStrBufOp, IntMethodOp, JbcModule, Opcode, RegTy,
+    HotStrBufOp, IntMethodOp, JbcModule, Opcode, RegTy, StrOpKind,
 };
 use crate::jbc_verify::VerifiedModule;
 use crate::jit_hook::Tier1Engine;
@@ -845,6 +845,10 @@ impl VmCore {
                 combined.push_str(s1);
                 combined.push_str(s2);
                 self.intern_dynamic_str_checked(combined)
+            }
+            Opcode::StrOp => {
+                let kind = StrOpKind::from_u8(aux).ok_or(VmTrap::Unreachable)?;
+                self.exec_str_op(kind, lid, args)
             }
             Opcode::LayoutDebug => {
                 let rendered = crate::derive_codec::format_layout_debug_entry_with_hot_heap(
@@ -2948,6 +2952,400 @@ impl VmCore {
                 Ok(0)
             }
             _ => Err(VmTrap::Unreachable),
+        }
+    }
+
+    #[inline]
+    fn charge_str_work_fuel(&mut self, work_bytes: usize) -> Result<(), VmTrap> {
+        if self.config.fuel_limit.is_some() {
+            let extra = (work_bytes / 64) as u64;
+            if extra > 0 {
+                if self.fuel_remaining < extra {
+                    self.fuel_remaining = 0;
+                    return Err(VmTrap::OutOfFuel);
+                }
+                self.fuel_remaining -= extra;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_opt_scalar_to_stack(
+        &mut self,
+        dst_ptr_bits: u64,
+        opt_lid: LayoutId,
+        val: Option<&[u8]>,
+    ) -> Result<(), VmTrap> {
+        let (region, base) = decode_ptr(dst_ptr_bits)?;
+        if region != REGION_STACK {
+            return Err(VmTrap::Unreachable);
+        }
+        let (sz, payload_off) = {
+            let lay = self
+                .module
+                .module()
+                .layouts
+                .get(opt_lid as usize)
+                .ok_or(VmTrap::Unreachable)?;
+            let LayoutKind::Option { payload_off, .. } = lay.kind else {
+                return Err(VmTrap::Unreachable);
+            };
+            (lay.size as usize, payload_off as usize)
+        };
+        let end = base.checked_add(sz).ok_or(VmTrap::Unreachable)?;
+        if end > self.stack_mem.len() {
+            return Err(VmTrap::Unreachable);
+        }
+        self.stack_mem[base..end].fill(0);
+        if let Some(bytes) = val {
+            let p_start = base.checked_add(payload_off).ok_or(VmTrap::Unreachable)?;
+            let p_end = p_start.checked_add(bytes.len()).ok_or(VmTrap::Unreachable)?;
+            if p_end > end {
+                return Err(VmTrap::Unreachable);
+            }
+            self.stack_mem[base] = 1;
+            self.stack_mem[p_start..p_end].copy_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    /// 执行 `.jbc` v0.5 `Opcode::StrOp (0xAF)` 全量 12 子码（Tier-0 与 Tier-1/AOT 单源共享）。
+    pub(crate) fn exec_str_op(
+        &mut self,
+        kind: StrOpKind,
+        opt_lid: LayoutId,
+        args: [u64; 4],
+    ) -> Result<u64, VmTrap> {
+        let a_h = args[1];
+        match kind {
+            StrOpKind::Len => {
+                let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                Ok(s.len() as u64)
+            }
+            StrOpKind::IsEmpty => {
+                let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                Ok(u64::from(s.is_empty()))
+            }
+            StrOpKind::StartsWith => {
+                let (res, work) = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let p = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    (s.starts_with(p.as_str()), s.len().min(p.len()))
+                };
+                self.charge_str_work_fuel(work)?;
+                Ok(u64::from(res))
+            }
+            StrOpKind::EndsWith => {
+                let (res, work) = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let p = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    (s.ends_with(p.as_str()), s.len().min(p.len()))
+                };
+                self.charge_str_work_fuel(work)?;
+                Ok(u64::from(res))
+            }
+            StrOpKind::Contains => {
+                let (res, work) = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let p = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    (s.contains(p.as_str()), s.len().saturating_add(p.len()))
+                };
+                self.charge_str_work_fuel(work)?;
+                Ok(u64::from(res))
+            }
+            StrOpKind::StripPrefix => {
+                enum Outcome {
+                    None(usize),
+                    ReuseA(usize),
+                    Empty(usize),
+                    Alloc(String, usize),
+                }
+                let out = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let p = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    let scan = s.len().min(p.len());
+                    if p.is_empty() {
+                        Outcome::ReuseA(scan)
+                    } else if let Some(rest) = s.strip_prefix(p.as_str()) {
+                        let work = scan.saturating_add(rest.len());
+                        if rest.is_empty() {
+                            Outcome::Empty(work)
+                        } else {
+                            Outcome::Alloc(rest.to_string(), work)
+                        }
+                    } else {
+                        Outcome::None(scan)
+                    }
+                };
+                match out {
+                    Outcome::None(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, None)?;
+                    }
+                    Outcome::ReuseA(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&a_h.to_le_bytes()))?;
+                    }
+                    Outcome::Empty(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&0u64.to_le_bytes()))?;
+                    }
+                    Outcome::Alloc(rest, w) => {
+                        self.charge_str_work_fuel(w)?;
+                        let h = self.intern_dynamic_str_checked(rest)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&h.to_le_bytes()))?;
+                    }
+                }
+                Ok(0)
+            }
+            StrOpKind::StripSuffix => {
+                enum Outcome {
+                    None(usize),
+                    ReuseA(usize),
+                    Empty(usize),
+                    Alloc(String, usize),
+                }
+                let out = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let p = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    let scan = s.len().min(p.len());
+                    if p.is_empty() {
+                        Outcome::ReuseA(scan)
+                    } else if let Some(rest) = s.strip_suffix(p.as_str()) {
+                        let work = scan.saturating_add(rest.len());
+                        if rest.is_empty() {
+                            Outcome::Empty(work)
+                        } else {
+                            Outcome::Alloc(rest.to_string(), work)
+                        }
+                    } else {
+                        Outcome::None(scan)
+                    }
+                };
+                match out {
+                    Outcome::None(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, None)?;
+                    }
+                    Outcome::ReuseA(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&a_h.to_le_bytes()))?;
+                    }
+                    Outcome::Empty(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&0u64.to_le_bytes()))?;
+                    }
+                    Outcome::Alloc(rest, w) => {
+                        self.charge_str_work_fuel(w)?;
+                        let h = self.intern_dynamic_str_checked(rest)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&h.to_le_bytes()))?;
+                    }
+                }
+                Ok(0)
+            }
+            StrOpKind::Trim => {
+                enum Outcome {
+                    ReuseA(usize),
+                    Empty(usize),
+                    Alloc(String, usize),
+                }
+                let out = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let t = s.trim();
+                    if t.len() == s.len() {
+                        Outcome::ReuseA(s.len())
+                    } else if t.is_empty() {
+                        Outcome::Empty(s.len())
+                    } else {
+                        Outcome::Alloc(t.to_string(), s.len().saturating_add(t.len()))
+                    }
+                };
+                match out {
+                    Outcome::ReuseA(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        Ok(a_h)
+                    }
+                    Outcome::Empty(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        Ok(0)
+                    }
+                    Outcome::Alloc(t, w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.intern_dynamic_str_checked(t)
+                    }
+                }
+            }
+            StrOpKind::IndexOf => {
+                let (pos, work) = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let needle = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    let found = if needle.is_empty() {
+                        Some(0u64)
+                    } else {
+                        s.find(needle.as_str()).map(|i| i as u64)
+                    };
+                    (found, s.len().saturating_add(needle.len()))
+                };
+                self.charge_str_work_fuel(work)?;
+                match pos {
+                    Some(i) => self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&i.to_le_bytes()))?,
+                    None => self.write_opt_scalar_to_stack(args[0], opt_lid, None)?,
+                }
+                Ok(0)
+            }
+            StrOpKind::ByteAt => {
+                let b_opt = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    usize::try_from(args[2])
+                        .ok()
+                        .and_then(|idx| s.as_bytes().get(idx).copied())
+                };
+                match b_opt {
+                    Some(b) => self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&[b]))?,
+                    None => self.write_opt_scalar_to_stack(args[0], opt_lid, None)?,
+                }
+                Ok(0)
+            }
+            StrOpKind::SliceBytes => {
+                enum Outcome {
+                    None,
+                    ReuseA(usize),
+                    Empty,
+                    Alloc(String, usize),
+                }
+                let out = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    match (usize::try_from(args[2]), usize::try_from(args[3])) {
+                        (Ok(st), Ok(en))
+                            if st <= en
+                                && en <= s.len()
+                                && s.is_char_boundary(st)
+                                && s.is_char_boundary(en) =>
+                        {
+                            let len = en - st;
+                            if len == 0 {
+                                Outcome::Empty
+                            } else if st == 0 && en == s.len() {
+                                Outcome::ReuseA(len)
+                            } else {
+                                Outcome::Alloc(s[st..en].to_string(), len)
+                            }
+                        }
+                        _ => Outcome::None,
+                    }
+                };
+                match out {
+                    Outcome::None => {
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, None)?;
+                    }
+                    Outcome::Empty => {
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&0u64.to_le_bytes()))?;
+                    }
+                    Outcome::ReuseA(w) => {
+                        self.charge_str_work_fuel(w)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&a_h.to_le_bytes()))?;
+                    }
+                    Outcome::Alloc(sub, w) => {
+                        self.charge_str_work_fuel(w)?;
+                        let h = self.intern_dynamic_str_checked(sub)?;
+                        self.write_opt_scalar_to_stack(args[0], opt_lid, Some(&h.to_le_bytes()))?;
+                    }
+                }
+                Ok(0)
+            }
+            StrOpKind::Replace => {
+                let s_len = self
+                    .strings
+                    .get(a_h as usize)
+                    .ok_or(VmTrap::Unreachable)?
+                    .len();
+                let from_len = self
+                    .strings
+                    .get(args[2] as usize)
+                    .ok_or(VmTrap::Unreachable)?
+                    .len();
+                if from_len == 0 {
+                    // `from.is_empty()` 直接复用原句柄且不膨胀
+                    self.charge_str_work_fuel(s_len)?;
+                    return Ok(a_h);
+                }
+                // 先在受检上限与燃料配额内分段扫描拼装，彻底防止 `replace` 放大 OOM 或绕过燃料限额
+                let fuel_cap = if self.config.fuel_limit.is_some() {
+                    Some(self.fuel_remaining)
+                } else {
+                    None
+                };
+                enum ReplaceRes {
+                    NoMatch,
+                    OutOfFuel,
+                    TooLarge(usize),
+                    Done(String, usize),
+                }
+                let replaced = {
+                    let s = self.strings.get(a_h as usize).ok_or(VmTrap::Unreachable)?;
+                    let from = self.strings.get(args[2] as usize).ok_or(VmTrap::Unreachable)?;
+                    let to = self.strings.get(args[3] as usize).ok_or(VmTrap::Unreachable)?;
+                    if let Some(first_pos) = s.find(from.as_str()) {
+                        let max_len = crate::derive_codec::MAX_SINGLE_STR_BYTES;
+                        let mut out = String::with_capacity(s.len().min(max_len));
+                        let mut cursor = 0usize;
+                        let mut next_match = Some(first_pos);
+                        let mut early: Option<ReplaceRes> = None;
+                        while let Some(pos) = next_match {
+                            let prefix = &s[cursor..pos];
+                            let needed = out
+                                .len()
+                                .checked_add(prefix.len())
+                                .and_then(|v| v.checked_add(to.len()));
+                            if needed.is_none_or(|n| n > max_len) {
+                                early = Some(ReplaceRes::TooLarge(max_len));
+                                break;
+                            }
+                            out.push_str(prefix);
+                            out.push_str(to);
+                            cursor = pos + from.len();
+                            if let Some(rem) = fuel_cap {
+                                if ((s.len().saturating_add(out.len())) / 64) as u64 > rem {
+                                    early = Some(ReplaceRes::OutOfFuel);
+                                    break;
+                                }
+                            }
+                            next_match = s[cursor..].find(from.as_str()).map(|rel| cursor + rel);
+                        }
+                        if let Some(err_res) = early {
+                            err_res
+                        } else {
+                            let tail = &s[cursor..];
+                            if out.len().checked_add(tail.len()).is_none_or(|n| n > max_len) {
+                                ReplaceRes::TooLarge(max_len)
+                            } else {
+                                out.push_str(tail);
+                                let work = s.len().saturating_add(out.len());
+                                ReplaceRes::Done(out, work)
+                            }
+                        }
+                    } else {
+                        ReplaceRes::NoMatch
+                    }
+                };
+                match replaced {
+                    ReplaceRes::NoMatch => {
+                        self.charge_str_work_fuel(s_len)?;
+                        Ok(a_h)
+                    }
+                    ReplaceRes::OutOfFuel => {
+                        self.fuel_remaining = 0;
+                        Err(VmTrap::OutOfFuel)
+                    }
+                    ReplaceRes::TooLarge(max_len) => Err(VmTrap::HostError(format!(
+                        "string replace output exceeds single-string limit {max_len}"
+                    ))),
+                    ReplaceRes::Done(out, work) => {
+                        self.charge_str_work_fuel(work)?;
+                        self.intern_dynamic_str_checked(out)
+                    }
+                }
+            }
         }
     }
 }

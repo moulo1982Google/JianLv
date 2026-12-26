@@ -16,7 +16,7 @@ use crate::jbc::{
     code_to_int_width, dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr,
     decode_jbc, fn_flags, jbc_flags, jbc_limits, ArithOp, CmpCond, HotJsonOp, HotListOp,
     HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, IntMethodOp, JbcFunc, JbcModule, Opcode, RegTy,
-    TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
+    StrOpKind, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{
     analyze_layout_derive_caps, compute_cold_schema_hash, compute_cold_table_hash,
@@ -2858,6 +2858,104 @@ impl<'a> Verifier<'a> {
                         if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
                             def_handles.push(dst);
                         }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::StrOp => {
+                    let (sub, dst, a, b) = dec_rrr(ins);
+                    if self.m.format_minor < 5 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrOp requires JBC v0.5+");
+                    } else if let Some(kind) = StrOpKind::from_u8(sub) {
+                        if self.expect_reg_ty(f, a, RegTy::Str, pc) {
+                            read_handles.push(a);
+                        }
+                        match kind {
+                            StrOpKind::Len => {
+                                if b != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrOp::Len b must be 0");
+                                }
+                                self.expect_reg_ty(f, dst, RegTy::U64, pc);
+                            }
+                            StrOpKind::IsEmpty => {
+                                if b != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrOp::IsEmpty b must be 0");
+                                }
+                                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                            }
+                            StrOpKind::StartsWith | StrOpKind::EndsWith | StrOpKind::Contains => {
+                                if self.expect_reg_ty(f, b, RegTy::Str, pc) {
+                                    read_handles.push(b);
+                                }
+                                self.expect_reg_ty(f, dst, RegTy::Bool, pc);
+                            }
+                            StrOpKind::StripPrefix | StrOpKind::StripSuffix => {
+                                if self.expect_reg_ty(f, b, RegTy::Str, pc) {
+                                    read_handles.push(b);
+                                }
+                                // `MutPtr` 目标槽只读指针句柄，绝不加入 `def_handles`
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::Str)) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            StrOpKind::Trim => {
+                                if b != 0 {
+                                    self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrOp::Trim b must be 0");
+                                }
+                                if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                                    def_handles.push(dst);
+                                }
+                            }
+                            StrOpKind::IndexOf => {
+                                if self.expect_reg_ty(f, b, RegTy::Str, pc) {
+                                    read_handles.push(b);
+                                }
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::Int(IntWidth::U64))) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            StrOpKind::ByteAt => {
+                                self.expect_reg_ty(f, b, RegTy::U64, pc);
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::Int(IntWidth::U8))) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            StrOpKind::SliceBytes => {
+                                self.expect_reg_ty(f, b, RegTy::U64, pc);
+                                match b.checked_add(1) {
+                                    Some(b1) if (b1 as usize) < f.reg_types.len() => {
+                                        self.expect_reg_ty(f, b1, RegTy::U64, pc);
+                                    }
+                                    _ => {
+                                        self.err_inst("E_JBC_REG_OOB", &fname, pc, "StrOp::SliceBytes b+1 out of bounds");
+                                    }
+                                }
+                                if self.expect_mut_opt_matching(f, dst, pc, |k| matches!(k, LayoutKind::Str)) {
+                                    read_handles.push(dst);
+                                }
+                            }
+                            StrOpKind::Replace => {
+                                if self.expect_reg_ty(f, b, RegTy::Str, pc) {
+                                    read_handles.push(b);
+                                }
+                                match b.checked_add(1) {
+                                    Some(b1) if (b1 as usize) < f.reg_types.len() => {
+                                        if self.expect_reg_ty(f, b1, RegTy::Str, pc) {
+                                            read_handles.push(b1);
+                                        }
+                                    }
+                                    _ => {
+                                        self.err_inst("E_JBC_REG_OOB", &fname, pc, "StrOp::Replace b+1 out of bounds");
+                                    }
+                                }
+                                if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                                    def_handles.push(dst);
+                                }
+                            }
+                        }
+                    } else {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, format!("StrOp invalid sub={sub}"));
                     }
                     if let Some(n) = fallthrough {
                         succs.push(n);

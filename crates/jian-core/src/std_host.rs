@@ -26,6 +26,7 @@ pub const KEY_LOG: &str = "std::host::Log";
 pub const KEY_TIMER: &str = "std::host::Timer";
 pub const KEY_PROCESS: &str = "std::host::Process";
 pub const KEY_HTTP: &str = "std::host::Http";
+pub const KEY_FS: &str = "std::host::Fs";
 pub const KEY_CONSOLE: &str = "Console";
 
 /// 判断导入声明是否指向内置虚拟包 `std::host`。
@@ -33,15 +34,16 @@ pub fn is_std_host_import(imp: &ImportDecl) -> bool {
     imp.path.len() >= 2 && imp.path[0] == "std" && imp.path[1] == "host"
 }
 
-/// 构造虚拟 `std::host` 模块暴露的全部 7 个顶层符号映射。
+/// 构造虚拟 `std::host` 模块暴露的全部 8 个顶层符号映射。
 pub fn std_host_module_items() -> HashMap<String, ImportedSym> {
-    let entries: [(&str, &str, SymKind); 7] = [
+    let entries: [(&str, &str, SymKind); 8] = [
         ("Console", KEY_CONSOLE, SymKind::Effect),
         ("Clock", KEY_CLOCK, SymKind::Effect),
         ("Log", KEY_LOG, SymKind::Effect),
         ("Timer", KEY_TIMER, SymKind::Effect),
         ("Process", KEY_PROCESS, SymKind::Effect),
         ("Http", KEY_HTTP, SymKind::Effect),
+        ("Fs", KEY_FS, SymKind::Effect),
         ("HttpReq", KEY_HTTP_REQ, SymKind::Struct),
     ];
     let mut out = HashMap::with_capacity(entries.len());
@@ -156,6 +158,13 @@ pub fn register_std_host_symbol(
                     Ty::Result(Box::new(Ty::i64()), Box::new(Ty::Str)),
                 ),
             );
+            ms.insert(
+                "spawn_detached".to_string(),
+                (
+                    vec![Ty::Str, Ty::Str],
+                    Ty::Result(Box::new(Ty::i64()), Box::new(Ty::Str)),
+                ),
+            );
             info.effect_sigs
                 .entry(KEY_PROCESS.to_string())
                 .or_insert(ms);
@@ -244,7 +253,14 @@ pub fn register_std_host_symbol(
             ms.insert(
                 "respond".to_string(),
                 (
-                    vec![Ty::u64(), u16_ty, Ty::Str],
+                    vec![Ty::u64(), u16_ty.clone(), Ty::Str],
+                    Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Str)),
+                ),
+            );
+            ms.insert(
+                "respond_with_type".to_string(),
+                (
+                    vec![Ty::u64(), u16_ty, Ty::Str, Ty::Str],
                     Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Str)),
                 ),
             );
@@ -264,6 +280,64 @@ pub fn register_std_host_symbol(
                 vis: Visibility::Pub,
                 forbidden_in_hotfix: false,
                 canonical_effect_id: Some(KEY_HTTP.to_string()),
+            });
+        }
+        "Fs" => {
+            let u16_ty = Ty::Int {
+                width: IntWidth::U16,
+                range: None,
+            };
+            let res_str = || Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str));
+            let res_unit = || Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Str));
+            let mut ms = HashMap::new();
+            ms.insert("read_text".to_string(), (vec![Ty::Str], res_str()));
+            ms.insert(
+                "write_text_atomic".to_string(),
+                (vec![Ty::Str, Ty::Str], res_unit()),
+            );
+            ms.insert("exists".to_string(), (vec![Ty::Str], Ty::Bool));
+            ms.insert("is_dir".to_string(), (vec![Ty::Str], Ty::Bool));
+            ms.insert("mkdir_all".to_string(), (vec![Ty::Str], res_unit()));
+            ms.insert("rename".to_string(), (vec![Ty::Str, Ty::Str], res_unit()));
+            ms.insert("remove_file".to_string(), (vec![Ty::Str], res_unit()));
+            ms.insert("list_dir".to_string(), (vec![Ty::Str], res_str()));
+            ms.insert(
+                "file_size".to_string(),
+                (
+                    vec![Ty::Str],
+                    Ty::Result(Box::new(Ty::u64()), Box::new(Ty::Str)),
+                ),
+            );
+            ms.insert(
+                "mtime_ms".to_string(),
+                (
+                    vec![Ty::Str],
+                    Ty::Result(Box::new(Ty::i64()), Box::new(Ty::Str)),
+                ),
+            );
+            ms.insert("sha256".to_string(), (vec![Ty::Str], res_str()));
+            ms.insert(
+                "read_head_hex".to_string(),
+                (vec![Ty::Str, Ty::u64()], res_str()),
+            );
+            ms.insert("cwd".to_string(), (vec![], res_str()));
+            ms.insert(
+                "respond_http_file".to_string(),
+                (vec![Ty::u64(), u16_ty, Ty::Str, Ty::Str], res_unit()),
+            );
+            info.effect_sigs.entry(KEY_FS.to_string()).or_insert(ms);
+            info.type_display
+                .entry(KEY_FS.to_string())
+                .or_insert_with(|| KEY_FS.to_string());
+            item_meta.entry(KEY_FS.to_string()).or_insert(ItemMeta {
+                canonical_key: KEY_FS.to_string(),
+                def_name: "Fs".to_string(),
+                kind: SymKind::Effect,
+                pkg_id: STD_HOST_PKG_ID,
+                mod_id: STD_HOST_MOD_ID,
+                vis: Visibility::Pub,
+                forbidden_in_hotfix: true,
+                canonical_effect_id: Some(KEY_FS.to_string()),
             });
         }
         _ => {}
@@ -462,7 +536,7 @@ fn is_http_req_layout(layouts: &[TypeLayout], lay: &TypeLayout) -> bool {
     true
 }
 
-/// 字节码层精确白名单校核：仅放行内置 `Console` 与 `std::host::{Clock, Log, Timer, Process, Http}` 且方法签名 100% 匹配。
+/// 字节码层精确白名单校核：仅放行内置 `Console` 与 `std::host::{Clock, Log, Timer, Process, Http, Fs}` 且方法签名与热更禁令 100% 匹配。
 pub fn is_valid_std_host_effect_desc(eff: &EffectDesc, layouts: &[TypeLayout]) -> bool {
     match eff.canonical_id.as_str() {
         KEY_CONSOLE => eff.methods.iter().all(|m| {
@@ -512,19 +586,22 @@ pub fn is_valid_std_host_effect_desc(eff: &EffectDesc, layouts: &[TypeLayout]) -
             }
             _ => false,
         }),
-        KEY_PROCESS => eff.methods.iter().all(|m| match m.name.as_str() {
-            "spawn" => {
-                !m.is_async
-                    && m.has_sret
-                    && m.ret_reg_ty == RegTy::Void
-                    && m.param_reg_tys
-                        == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str, RegTy::Str]
-                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
-                        matches!(ok.kind, LayoutKind::Int(IntWidth::I64))
-                    })
-            }
-            _ => false,
-        }),
+        KEY_PROCESS => {
+            eff.is_forbidden_hotfix
+                && eff.methods.iter().all(|m| match m.name.as_str() {
+                    "spawn" | "spawn_detached" => {
+                        !m.is_async
+                            && m.has_sret
+                            && m.ret_reg_ty == RegTy::Void
+                            && m.param_reg_tys
+                                == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str, RegTy::Str]
+                            && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                                matches!(ok.kind, LayoutKind::Int(IntWidth::I64))
+                            })
+                    }
+                    _ => false,
+                })
+        }
         KEY_HTTP => eff.methods.iter().all(|m| match m.name.as_str() {
             "bind" => {
                 !m.is_async
@@ -568,6 +645,22 @@ pub fn is_valid_std_host_effect_desc(eff: &EffectDesc, layouts: &[TypeLayout]) -
                         matches!(ok.kind, LayoutKind::Unit)
                     })
             }
+            "respond_with_type" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys
+                        == [
+                            RegTy::MutPtr(m.sret_layout_id),
+                            RegTy::U64,
+                            RegTy::U16,
+                            RegTy::Str,
+                            RegTy::Str,
+                        ]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Unit)
+                    })
+            }
             "close" => {
                 !m.is_async
                     && !m.has_sret
@@ -576,6 +669,99 @@ pub fn is_valid_std_host_effect_desc(eff: &EffectDesc, layouts: &[TypeLayout]) -
             }
             _ => false,
         }),
+        KEY_FS => {
+            eff.is_forbidden_hotfix
+                && eff.methods.iter().all(|m| match m.name.as_str() {
+            "read_text" | "list_dir" | "sha256" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Str)
+                    })
+            }
+            "write_text_atomic" | "rename" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys
+                        == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str, RegTy::Str]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Unit)
+                    })
+            }
+            "exists" | "is_dir" => {
+                !m.is_async
+                    && !m.has_sret
+                    && m.param_reg_tys == [RegTy::Str]
+                    && m.ret_reg_ty == RegTy::Bool
+            }
+            "mkdir_all" | "remove_file" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Unit)
+                    })
+            }
+            "file_size" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Int(IntWidth::U64))
+                    })
+            }
+            "mtime_ms" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Int(IntWidth::I64))
+                    })
+            }
+            "read_head_hex" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys
+                        == [RegTy::MutPtr(m.sret_layout_id), RegTy::Str, RegTy::U64]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Str)
+                    })
+            }
+            "cwd" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys == [RegTy::MutPtr(m.sret_layout_id)]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Str)
+                    })
+            }
+            "respond_http_file" => {
+                !m.is_async
+                    && m.has_sret
+                    && m.ret_reg_ty == RegTy::Void
+                    && m.param_reg_tys
+                        == [
+                            RegTy::MutPtr(m.sret_layout_id),
+                            RegTy::U64,
+                            RegTy::U16,
+                            RegTy::Str,
+                            RegTy::Str,
+                        ]
+                    && is_result_layout(layouts, m.sret_layout_id, |ok| {
+                        matches!(ok.kind, LayoutKind::Unit)
+                    })
+            }
+            _ => false,
+        })
+        }
         _ => false,
     }
 }

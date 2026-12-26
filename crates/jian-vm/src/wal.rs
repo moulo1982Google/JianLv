@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 
 pub const WAL_MAGIC: [u8; 8] = *b"JWAL_V1\0";
 pub const WAL_HEADER_BYTES: usize = 72;
-pub const MAX_WAL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WAL_RECORD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_WAL_DEPTH: usize = 64;
 
 /// `JWAL_V1` 确定性事件条目。

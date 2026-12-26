@@ -18,7 +18,7 @@ use crate::jbc::{
     enc_ptr_off, enc_ptr_var, enc_ri, enc_rrr, fn_flags, int_width_to_code, jbc_flags, ArithOp,
     CmpCond, EffectCallSite, EffectDesc, EffectHandlerDesc, EffectMethodDesc, FrameSlotDesc,
     HotJsonOp, HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, IntMethodOp, JbcFunc,
-    JbcModule, Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
+    JbcModule, Opcode, RegTy, StrOpKind, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{align_up_u32, LayoutBuilder, LayoutId, LayoutKind};
 use crate::mir_iter::owned_iter_next_fn_key;
@@ -5371,6 +5371,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             Ty::RingBuf(elem, cap) => {
                 self.lower_ringbuf_method(&elem, cap, receiver, method, args, expr_ty, dst_slot, line)
             }
+            Ty::Str => self.lower_str_method(receiver, method, args, expr_ty, dst_slot, line),
             Ty::HotStrBuf => self.lower_hot_strbuf_method(receiver, method, args, line),
             Ty::HotList(elem) => {
                 self.lower_hot_list_method(&elem, receiver, method, args, expr_ty, dst_slot, line)
@@ -5383,6 +5384,112 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.lower_hot_json_method(receiver, method, args, expr_ty, dst_slot, line)
             }
             other => Err(format!("unsupported method call {other}.{method}")),
+        }
+    }
+
+    /// 将 `Str` 12 个内置只读方法降级为 `.jbc` v0.5 `Opcode::StrOp (0xAF)`。
+    fn lower_str_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let rv = self.lower_expr_val(receiver)?;
+        if self.terminated {
+            return Ok(MirVal::Unit);
+        }
+        let sr = self.expect_reg(rv)?;
+        match method {
+            "len" => {
+                let dst = self.alloc_reg(RegTy::U64);
+                self.emit_rrr(Opcode::StrOp, StrOpKind::Len as u8, dst, sr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "is_empty" => {
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::StrOp, StrOpKind::IsEmpty as u8, dst, sr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "trim" => {
+                let dst = self.alloc_reg(RegTy::Str);
+                self.emit_rrr(Opcode::StrOp, StrOpKind::Trim as u8, dst, sr, 0, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "starts_with" | "ends_with" | "contains" => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ar = self.expect_reg(av)?;
+                let kind = match method {
+                    "starts_with" => StrOpKind::StartsWith,
+                    "ends_with" => StrOpKind::EndsWith,
+                    _ => StrOpKind::Contains,
+                };
+                let dst = self.alloc_reg(RegTy::Bool);
+                self.emit_rrr(Opcode::StrOp, kind as u8, dst, sr, ar, line);
+                Ok(MirVal::Reg(dst))
+            }
+            "strip_prefix" | "strip_suffix" | "index_of" | "byte_at" => {
+                let av = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ar = self.expect_reg(av)?;
+                let kind = match method {
+                    "strip_prefix" => StrOpKind::StripPrefix,
+                    "strip_suffix" => StrOpKind::StripSuffix,
+                    "index_of" => StrOpKind::IndexOf,
+                    _ => StrOpKind::ByteAt,
+                };
+                let ValKind::Agg(opt_lid) = self.mb.val_kind_of(expr_ty)? else {
+                    return Err(format!("Str.{method} expects Option aggregate layout"));
+                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, opt_lid, line);
+                self.emit_rrr(Opcode::StrOp, kind as u8, dp, sr, ar, line);
+                Ok(out_val)
+            }
+            "slice_bytes" => {
+                let sv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let ev = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let pair_base = self
+                    .emit_hot_arg_into_next_reg(sv, &Ty::u64(), line)?
+                    .ok_or("Str.slice_bytes start reg missing")?;
+                let _ = self.emit_hot_arg_into_next_reg(ev, &Ty::u64(), line)?;
+                let ValKind::Agg(opt_lid) = self.mb.val_kind_of(expr_ty)? else {
+                    return Err("Str.slice_bytes expects Option<Str> aggregate layout".to_string());
+                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, opt_lid, line);
+                self.emit_rrr(Opcode::StrOp, StrOpKind::SliceBytes as u8, dp, sr, pair_base, line);
+                Ok(out_val)
+            }
+            "replace" => {
+                let fv = self.lower_expr_val(&args[0])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let tv = self.lower_expr_val(&args[1])?;
+                if self.terminated {
+                    return Ok(MirVal::Unit);
+                }
+                let pair_base = self
+                    .emit_hot_arg_into_next_reg(fv, &Ty::Str, line)?
+                    .ok_or("Str.replace from reg missing")?;
+                let _ = self.emit_hot_arg_into_next_reg(tv, &Ty::Str, line)?;
+                let dst = self.alloc_reg(RegTy::Str);
+                self.emit_rrr(Opcode::StrOp, StrOpKind::Replace as u8, dst, sr, pair_base, line);
+                Ok(MirVal::Reg(dst))
+            }
+            _ => Err(format!("unsupported Str method '{method}'")),
         }
     }
 
@@ -9030,6 +9137,24 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 reads.push(a);
                 reads.push(b);
             }
+            Opcode::StrOp => {
+                let (sub, dst, a, b) = dec_rrr(ins);
+                reads.push(a);
+                if let Some(kind) = StrOpKind::from_u8(sub) {
+                    if kind.writes_option_ptr() {
+                        reads.push(dst);
+                    } else {
+                        writes.push(dst);
+                    }
+                    if !matches!(kind, StrOpKind::Len | StrOpKind::IsEmpty | StrOpKind::Trim) {
+                        reads.push(b);
+                    }
+                    if kind.uses_b_pair() {
+                        reads.push(b + 1);
+                        window = Some((b, 2));
+                    }
+                }
+            }
             Opcode::HotNew => {
                 let (sub, dst, a, _) = dec_rrr(ins);
                 writes.push(dst);
@@ -9518,6 +9643,28 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             Opcode::StrConcat => {
                 let (aux, dst, a, b) = dec_rrr(ins);
                 enc_rrr(op, aux, mw(dst), mr(a), mr(b))
+            }
+            Opcode::StrOp => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                if let Some(kind) = StrOpKind::from_u8(aux) {
+                    let ndst = if kind.writes_option_ptr() {
+                        mr(dst)
+                    } else {
+                        mw(dst)
+                    };
+                    let nb = if matches!(kind, StrOpKind::Len | StrOpKind::IsEmpty | StrOpKind::Trim)
+                    {
+                        b
+                    } else if kind.uses_b_pair() {
+                        // 禁止拷贝传播拆散 `[b, b+1]` 连续寄存器窗口
+                        if rewrite_writes { mr(b) } else { b }
+                    } else {
+                        mr(b)
+                    };
+                    enc_rrr(op, aux, ndst, mr(a), nb)
+                } else {
+                    ins
+                }
             }
             Opcode::HotNew => {
                 let (aux, dst, a, b) = dec_rrr(ins);
@@ -10452,6 +10599,14 @@ fn try_retarget_single_dst(ins: u64, old_dst: u16, new_dst: u16, reg_types: &[Re
         | Opcode::RingBufElemConstPtr => {
             let (aux, dst, a, b) = dec_rrr(ins);
             if dst == old_dst {
+                Some(enc_rrr(op, aux, new_dst, a, b))
+            } else {
+                None
+            }
+        }
+        Opcode::StrOp => {
+            let (aux, dst, a, b) = dec_rrr(ins);
+            if StrOpKind::from_u8(aux).is_some_and(|k| !k.writes_option_ptr()) && dst == old_dst {
                 Some(enc_rrr(op, aux, new_dst, a, b))
             } else {
                 None

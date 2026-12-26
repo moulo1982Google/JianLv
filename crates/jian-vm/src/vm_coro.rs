@@ -1132,7 +1132,7 @@ impl VmCore {
                     }
                 }
                 _ => {
-                    if check_fuel && (0xB0..=0xBB).contains(&op) {
+                    if check_fuel && (0xAF..=0xBB).contains(&op) {
                         if let Err(e) = self.coro_charge_fuel(&inst.frames, &mut since_safepoint) {
                             break Err(e);
                         }

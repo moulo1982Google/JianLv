@@ -395,7 +395,7 @@ impl VmCore {
                 Ok(())
             }
             (LayoutKind::Str, HostVal::Str(s)) => {
-                let h = self.intern_dynamic_str(s);
+                let h = self.intern_dynamic_str_checked(s.clone())?;
                 buf[base..base + 8].copy_from_slice(&h.to_le_bytes());
                 Ok(())
             }

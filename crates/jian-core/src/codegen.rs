@@ -2338,6 +2338,21 @@ impl std::ops::Neg for {rname} {{
                                     | "eq_str"
                             )
                             | (
+                                Ty::Str,
+                                "len"
+                                    | "is_empty"
+                                    | "starts_with"
+                                    | "ends_with"
+                                    | "contains"
+                                    | "strip_prefix"
+                                    | "strip_suffix"
+                                    | "trim"
+                                    | "index_of"
+                                    | "byte_at"
+                                    | "slice_bytes"
+                                    | "replace"
+                            )
+                            | (
                                 Ty::RingBuf(_, _),
                                 "len" | "cap" | "is_empty" | "is_full" | "get" | "last"
                             )
@@ -2373,6 +2388,45 @@ impl std::ops::Neg for {rname} {{
                             a[0], a[1]
                         ),
                         (Ty::FixedStr(_), m) => format!("(&{recv_place}).{m}({})", a.join(", ")),
+                        (Ty::Str, "len") => format!("((&{recv_place}).len() as u64)"),
+                        (Ty::Str, "is_empty") => format!("(&{recv_place}).is_empty()"),
+                        (Ty::Str, "starts_with") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); __jian_recv.as_str().starts_with(({}).as_str()) }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "ends_with") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); __jian_recv.as_str().ends_with(({}).as_str()) }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "contains") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); __jian_recv.as_str().contains(({}).as_str()) }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "strip_prefix") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); __jian_recv.as_str().strip_prefix(({}).as_str()).map(str::to_string) }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "strip_suffix") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); __jian_recv.as_str().strip_suffix(({}).as_str()).map(str::to_string) }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "trim") => format!("(&{recv_place}).trim().to_string()"),
+                        (Ty::Str, "index_of") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); let __jian_n = ({}); if __jian_n.is_empty() {{ Some(0u64) }} else {{ __jian_recv.as_str().find(__jian_n.as_str()).map(|__i| __i as u64) }} }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "byte_at") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); <usize as std::convert::TryFrom<u64>>::try_from({}).ok().and_then(|__i| __jian_recv.as_bytes().get(__i).copied()) }}",
+                            a[0]
+                        ),
+                        (Ty::Str, "slice_bytes") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); let __jian_s: &str = __jian_recv.as_str(); match (<usize as std::convert::TryFrom<u64>>::try_from({}), <usize as std::convert::TryFrom<u64>>::try_from({})) {{ (Ok(__st), Ok(__en)) if __st <= __en && __en <= __jian_s.len() && __jian_s.is_char_boundary(__st) && __jian_s.is_char_boundary(__en) => Some(__jian_s[__st..__en].to_string()), _ => None }} }}",
+                            a[0], a[1]
+                        ),
+                        (Ty::Str, "replace") => format!(
+                            "{{ let __jian_recv = (&{recv_place}).clone(); let __jian_s: &str = __jian_recv.as_str(); let __jian_f = ({}); let __jian_t = ({}); if __jian_f.is_empty() {{ __jian_s.to_string() }} else {{ let __max: usize = 8 * 1024 * 1024; let mut __out = std::string::String::new(); let mut __cur: usize = 0; while let Some(__rel) = __jian_s[__cur..].find(__jian_f.as_str()) {{ let __pos = __cur + __rel; let __seg = &__jian_s[__cur..__pos]; assert!(__out.len().checked_add(__seg.len()).and_then(|__v| __v.checked_add(__jian_t.len())).is_some_and(|__n| __n <= __max), \"string replace output exceeds single-string limit\"); __out.push_str(__seg); __out.push_str(__jian_t.as_str()); __cur = __pos + __jian_f.len(); }} let __tail = &__jian_s[__cur..]; assert!(__out.len().checked_add(__tail.len()).is_some_and(|__n| __n <= __max), \"string replace output exceeds single-string limit\"); __out.push_str(__tail); __out }} }}",
+                            a[0], a[1]
+                        ),
                         (Ty::RingBuf(_, _), m) if is_mut => {
                             format!("{recv_place}.{m}({})", a.join(", "))
                         }

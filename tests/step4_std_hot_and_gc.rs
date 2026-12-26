@@ -1626,7 +1626,7 @@ fn main() -> I64 uses [] {
 "#;
     let ver_ops = compile_verified("disasm_v04.jian", all_ops_src);
     let txt = disasm_module(ver_ops.module());
-    assert!(txt.contains("JBC v0.4"), "disasm header missing JBC v0.4:\n{txt}");
+    assert!(txt.contains("JBC v0.5"), "disasm header missing JBC v0.5:\n{txt}");
     for op_name in [
         "HotNew",
         "HotClone",

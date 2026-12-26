@@ -19,7 +19,7 @@ use crate::i18n::MessageCatalog;
 use crate::jbc::{
     code_to_int_width, dec_br, dec_call, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, ArithOp,
     CmpCond, HotJsonOp, HotListOp, HotMapOp, HotNewKind, HotSetOp, HotStrBufOp, IntMethodOp,
-    JbcFunc, JbcModule, Opcode, RegTy, TrapKind,
+    JbcFunc, JbcModule, Opcode, RegTy, StrOpKind, TrapKind,
 };
 use crate::jbc_verify::VerifiedModule;
 use crate::jit_hook::{
@@ -86,7 +86,7 @@ impl Default for VmConfig {
             max_coro_call_depth: 64,
             max_coro_pool_bytes: 16 * 1024 * 1024,
             hot_heap_mode: HotHeapMode::CallArena,
-            max_hot_heap_bytes: 16 * 1024 * 1024,
+            max_hot_heap_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -1947,7 +1947,9 @@ impl VmCore {
             (RegTy::U16, HostVal::U16(v)) => Ok(*v as u64),
             (RegTy::U32, HostVal::U32(v)) => Ok(*v as u64),
             (RegTy::U64, HostVal::U64(v)) => Ok(*v),
-            (RegTy::Str, HostVal::Str(s)) => Ok(self.intern_dynamic_str(s)),
+            (RegTy::Str, HostVal::Str(s)) => self
+                .intern_dynamic_str_checked(s.clone())
+                .map_err(|t| format!("{t:?}")),
             (RegTy::HotHandle(lid), HostVal::HotHandle(h)) => {
                 self.hot_heap
                     .validate_handle(*h, Some(lid))
@@ -1987,19 +1989,7 @@ impl VmCore {
         }
     }
 
-    #[inline]
-    pub(crate) fn intern_dynamic_str(&mut self, s: &str) -> u64 {
-        if s.is_empty() {
-            return 0;
-        }
-        let h = self.strings.len() as u64;
-        self.dynamic_str_bytes = self.dynamic_str_bytes.saturating_add(s.len());
-        self.strings.push(s.to_string());
-        self.stats.dynamic_str_allocs = self.stats.dynamic_str_allocs.saturating_add(1);
-        h
-    }
-
-    /// 受配额保护的运行期动态字符串驻留（防 `StrConcat`/`Debug`/`Json` 循环 OOM）。
+    /// 受配额保护的运行期动态字符串驻留（防 `StrConcat`/`Debug`/`Json`/宿主封送循环 OOM）。
     pub(crate) fn intern_dynamic_str_checked(&mut self, s: String) -> Result<u64, VmTrap> {
         Self::intern_dynamic_str_checked_parts(
             &mut self.strings,
@@ -2019,7 +2009,7 @@ impl VmCore {
         s: String,
     ) -> Result<u64, VmTrap> {
         const MAX_DYNAMIC_STRINGS: usize = 1_000_000;
-        const MAX_DYNAMIC_STR_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_DYNAMIC_STR_BYTES: usize = 256 * 1024 * 1024;
         if s.is_empty() {
             return Ok(0);
         }
@@ -2045,17 +2035,231 @@ impl VmCore {
         Ok(h)
     }
 
-    /// 顶层静默期（`call_depth == 0 && in_flight_coros == 0 && active_handler.is_none()`）`O(1)` 截断回收动态字符串池。
-    #[inline]
+    /// 顶层静默期动态字符串回收：无同上下文挂起协程时 `O(1)` 截断；存在常驻挂起协程且达到阈值时执行精确 Mark-Compact 压缩。
     pub(crate) fn reclaim_dynamic_strings_if_quiescent(&mut self) {
-        if self.call_depth == 0
-            && self.in_flight_coros == 0
-            && self.active_handler.is_none()
-            && self.strings.len() > self.const_string_count
+        const COMPACT_TRIGGER_BYTES: usize = 4 * 1024 * 1024;
+        const COMPACT_TRIGGER_COUNT: usize = 16_384;
+
+        if self.call_depth != 0
+            || self.active_handler.is_some()
+            || self.strings.len() <= self.const_string_count
         {
+            return;
+        }
+
+        let in_hotfix = self.in_hotfix_slot;
+        let has_matching_coro = self.coro_pool.iter().any(|slot| {
+            slot.instance.as_ref().is_some_and(|inst| {
+                matches!(
+                    (in_hotfix, inst.origin_slot),
+                    (false, CoroSlotOrigin::Base) | (true, CoroSlotOrigin::Hotfix { .. })
+                )
+            })
+        });
+
+        if !has_matching_coro {
             self.strings.truncate(self.const_string_count);
             self.dynamic_str_bytes = 0;
+            return;
         }
+
+        let dyn_count = self.strings.len() - self.const_string_count;
+        if self.dynamic_str_bytes < COMPACT_TRIGGER_BYTES && dyn_count < COMPACT_TRIGGER_COUNT {
+            return;
+        }
+
+        // Mark：精确扫描归属当前上下文的全部存活挂起协程中的 `Str` 根句柄
+        let base_idx = self.const_string_count;
+        let total_len = self.strings.len();
+        let mut live = vec![false; dyn_count];
+        {
+            let m = self.module.module();
+            for slot in &self.coro_pool {
+                let Some(ref inst) = slot.instance else {
+                    continue;
+                };
+                let matches_ctx = matches!(
+                    (in_hotfix, inst.origin_slot),
+                    (false, CoroSlotOrigin::Base) | (true, CoroSlotOrigin::Hotfix { .. })
+                );
+                if !matches_ctx {
+                    continue;
+                }
+                for fr in &inst.frames {
+                    let Some(func) = m.functions.get(fr.f_idx) else {
+                        continue;
+                    };
+                    for (r_idx, &rt) in func.reg_types.iter().enumerate() {
+                        if rt == RegTy::Str {
+                            if let Some(&h) = inst.reg_stack.get(fr.reg_base + r_idx) {
+                                let hu = h as usize;
+                                if hu >= base_idx && hu < total_len {
+                                    live[hu - base_idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    for fslot in &func.frame_slots {
+                        if m.layouts
+                            .get(fslot.layout_id as usize)
+                            .is_some_and(TypeLayout::contains_str)
+                        {
+                            if let Some(abs_off) = fr.frame_base.checked_add(fslot.offset as usize) {
+                                mark_str_roots_in_mem(
+                                    &m.layouts,
+                                    fslot.layout_id,
+                                    &inst.stack_mem,
+                                    abs_off,
+                                    0,
+                                    base_idx,
+                                    total_len,
+                                    &mut live,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some((off, _sz, lid)) = inst.root_sret {
+                    if m.layouts.get(lid as usize).is_some_and(TypeLayout::contains_str) {
+                        mark_str_roots_in_mem(
+                            &m.layouts,
+                            lid,
+                            &inst.stack_mem,
+                            off,
+                            0,
+                            base_idx,
+                            total_len,
+                            &mut live,
+                        );
+                    }
+                }
+                for node in &inst.handler_nodes {
+                    if let Some(eh) = m.effect_handlers.get(node.handler_id as usize) {
+                        for (k, &cty) in eh.capture_reg_tys.iter().enumerate() {
+                            if cty == RegTy::Str {
+                                if let Some(&h) = node.captures.get(k) {
+                                    let hu = h as usize;
+                                    if hu >= base_idx && hu < total_len {
+                                        live[hu - base_idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 构建新旧句柄重映射表，若全数存活则跳过紧缩
+        let mut remap = vec![0u64; dyn_count];
+        let mut write_idx = base_idx;
+        for i in 0..dyn_count {
+            if live[i] {
+                remap[i] = write_idx as u64;
+                write_idx += 1;
+            }
+        }
+        if write_idx == total_len {
+            return;
+        }
+
+        // Remap：原地更新所有归属匹配挂起协程的 `Str` 根引用
+        {
+            let m = self.module.module();
+            for slot in &mut self.coro_pool {
+                let Some(ref mut inst) = slot.instance else {
+                    continue;
+                };
+                let matches_ctx = matches!(
+                    (in_hotfix, inst.origin_slot),
+                    (false, CoroSlotOrigin::Base) | (true, CoroSlotOrigin::Hotfix { .. })
+                );
+                if !matches_ctx {
+                    continue;
+                }
+                for fr in &inst.frames {
+                    let Some(func) = m.functions.get(fr.f_idx) else {
+                        continue;
+                    };
+                    for (r_idx, &rt) in func.reg_types.iter().enumerate() {
+                        if rt == RegTy::Str {
+                            if let Some(cell) = inst.reg_stack.get_mut(fr.reg_base + r_idx) {
+                                let hu = *cell as usize;
+                                if hu >= base_idx && hu < total_len {
+                                    *cell = remap[hu - base_idx];
+                                }
+                            }
+                        }
+                    }
+                    for fslot in &func.frame_slots {
+                        if m.layouts
+                            .get(fslot.layout_id as usize)
+                            .is_some_and(TypeLayout::contains_str)
+                        {
+                            if let Some(abs_off) = fr.frame_base.checked_add(fslot.offset as usize) {
+                                remap_str_roots_in_mem(
+                                    &m.layouts,
+                                    fslot.layout_id,
+                                    &mut inst.stack_mem,
+                                    abs_off,
+                                    0,
+                                    base_idx,
+                                    total_len,
+                                    &remap,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some((off, _sz, lid)) = inst.root_sret {
+                    if m.layouts.get(lid as usize).is_some_and(TypeLayout::contains_str) {
+                        remap_str_roots_in_mem(
+                            &m.layouts,
+                            lid,
+                            &mut inst.stack_mem,
+                            off,
+                            0,
+                            base_idx,
+                            total_len,
+                            &remap,
+                        );
+                    }
+                }
+                for node in &mut inst.handler_nodes {
+                    if let Some(eh) = m.effect_handlers.get(node.handler_id as usize) {
+                        for (k, &cty) in eh.capture_reg_tys.iter().enumerate() {
+                            if cty == RegTy::Str {
+                                if let Some(cell) = node.captures.get_mut(k) {
+                                    let hu = *cell as usize;
+                                    if hu >= base_idx && hu < total_len {
+                                        *cell = remap[hu - base_idx];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact：原地前移存活字符串并重算精确字节占用
+        let mut new_bytes = 0usize;
+        let mut dst_i = base_idx;
+        for (src_off, &is_live) in live.iter().enumerate() {
+            if is_live {
+                let src_i = base_idx + src_off;
+                if dst_i != src_i {
+                    let moved = std::mem::take(&mut self.strings[src_i]);
+                    new_bytes = new_bytes.saturating_add(moved.len());
+                    self.strings[dst_i] = moved;
+                } else {
+                    new_bytes = new_bytes.saturating_add(self.strings[dst_i].len());
+                }
+                dst_i += 1;
+            }
+        }
+        self.strings.truncate(dst_i);
+        self.dynamic_str_bytes = new_bytes;
     }
 
     /// 返回只读常量字符串池长度（供常驻零泄漏测试核验）。
@@ -2358,7 +2562,8 @@ impl VmCore {
     #[inline(never)]
     fn wrap_trap_at(&self, f_idx: usize, trap: VmTrap, pc: usize) -> Box<VmTrapError> {
         let f = &self.module.module().functions[f_idx];
-        Box::new(VmTrapError::new(
+        let is_oof = matches!(trap, VmTrap::OutOfFuel);
+        let mut err = VmTrapError::new(
             trap,
             vec![TrapFrame {
                 fn_name: f.name.clone(),
@@ -2366,7 +2571,11 @@ impl VmCore {
                 line: f.lookup_line(pc),
                 pc,
             }],
-        ))
+        );
+        if is_oof {
+            err.fuel_limit = self.config.fuel_limit;
+        }
+        Box::new(err)
     }
 
     #[cold]
@@ -3524,7 +3733,7 @@ impl VmCore {
                     return Ok(RawRet::Void);
                 }
                 _ => {
-                    if CHECK_FUEL && (0xB0..=0xBB).contains(&op) {
+                    if CHECK_FUEL && (0xAF..=0xBB).contains(&op) {
                         self.charge_fuel_at(f_idx, &mut since_safepoint, pc)?;
                     }
                     self.exec_cold_op_at(f_idx, reg_base, frame_base, host, tier1, op, ins, pc)?;
@@ -4644,7 +4853,8 @@ pub(crate) struct FrameCtx<'a> {
 impl FrameCtx<'_> {
     fn wrap_trap(&self, trap: VmTrap, pc: usize) -> VmTrapError {
         let f = &self.vm.module.module().functions[self.f_idx];
-        VmTrapError::new(
+        let is_oof = matches!(trap, VmTrap::OutOfFuel);
+        let mut err = VmTrapError::new(
             trap,
             vec![TrapFrame {
                 fn_name: f.name.clone(),
@@ -4652,7 +4862,11 @@ impl FrameCtx<'_> {
                 line: f.lookup_line(pc),
                 pc,
             }],
-        )
+        );
+        if is_oof {
+            err.fuel_limit = self.vm.config.fuel_limit;
+        }
+        err
     }
 
     fn wrap_oob(&self, idx: u64, len: u64, pc: usize) -> VmTrapError {
@@ -4875,7 +5089,7 @@ impl FrameCtx<'_> {
                 }
                 0xA4 => return Ok(RawRet::Void),
                 _ => {
-                    if check_fuel && (0xB0..=0xBB).contains(&op) {
+                    if check_fuel && (0xAF..=0xBB).contains(&op) {
                         self.charge_fuel(&mut since_safepoint, pc)?;
                     }
                     self.exec_non_branch_op(op, ins, pc, num_regs)?;
@@ -6053,6 +6267,44 @@ impl FrameCtx<'_> {
                     self.set_reg_wide(dst, out, num_regs, pc)
                 } else {
                     Ok(())
+                }
+            }
+            Opcode::StrOp => {
+                let (sub, dst, a, b) = dec_rrr(ins);
+                let kind = StrOpKind::from_u8(sub)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let writes_opt = kind.writes_option_ptr();
+                let dst_v = if writes_opt {
+                    self.get_reg_wide(dst, num_regs, pc)?
+                } else {
+                    0
+                };
+                let opt_lid = if writes_opt {
+                    self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                        .ptr_layout()
+                        .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
+                } else {
+                    0
+                };
+                let a_v = self.get_reg_wide(a, num_regs, pc)?;
+                let b_v = if matches!(kind, StrOpKind::Len | StrOpKind::IsEmpty | StrOpKind::Trim) {
+                    0
+                } else {
+                    self.get_reg_wide(b, num_regs, pc)?
+                };
+                let b1_v = if kind.uses_b_pair() {
+                    self.get_reg_wide(b + 1, num_regs, pc)?
+                } else {
+                    0
+                };
+                let out = self
+                    .vm
+                    .jit_derive_or_str_op(Opcode::StrOp as u8, sub, opt_lid, [dst_v, a_v, b_v, b1_v])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                if writes_opt {
+                    Ok(())
+                } else {
+                    self.set_reg_wide(dst, out, num_regs, pc)
                 }
             }
 
@@ -7815,4 +8067,477 @@ const fn store_off_layout_kind(op: Opcode) -> LayoutKind {
 /// 供测试或辅助工具查看函数是否处于快速 256 寄存器路径。
 pub fn func_uses_fast_reg_path(f: &JbcFunc) -> bool {
     f.reg_types.len() <= 256
+}
+
+/// 递归标记聚合内存区中所有存活的动态 `Str` 句柄（供常驻协程静默期 Mark-Compact 压缩使用）。
+#[allow(clippy::too_many_arguments)]
+fn mark_str_roots_in_mem(
+    layouts: &[TypeLayout],
+    lid: LayoutId,
+    mem: &[u8],
+    base: usize,
+    depth: usize,
+    base_idx: usize,
+    total_len: usize,
+    live: &mut [bool],
+) {
+    if depth > 64 {
+        return;
+    }
+    let Some(lay) = layouts.get(lid as usize) else {
+        return;
+    };
+    if !lay.contains_str() {
+        return;
+    }
+    let sz = lay.size as usize;
+    let Some(end) = base.checked_add(sz) else {
+        return;
+    };
+    if end > mem.len() {
+        return;
+    }
+    match &lay.kind {
+        LayoutKind::Str => {
+            if sz >= 8 {
+                let h = read_u64_le(&mem[base..base + 8]) as usize;
+                if h >= base_idx && h < total_len {
+                    live[h - base_idx] = true;
+                }
+            }
+        }
+        LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+            for f in fields {
+                if let Some(foff) = base.checked_add(f.offset as usize) {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        f.layout_id,
+                        mem,
+                        foff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        LayoutKind::Array {
+            elem_layout,
+            cap,
+            stride,
+        } => {
+            let st = *stride as usize;
+            for i in 0..(*cap as usize) {
+                if let Some(eoff) = base.checked_add(i.saturating_mul(st)) {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        *elem_layout,
+                        mem,
+                        eoff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        LayoutKind::RingBuf {
+            elem_layout,
+            cap,
+            stride,
+            slots_off,
+        } => {
+            let cap_u = *cap as usize;
+            if cap_u == 0 || sz < 16 {
+                return;
+            }
+            let head = read_u64_le(&mem[base..base + 8]) as usize;
+            let len = read_u64_le(&mem[base + 8..base + 16]) as usize;
+            if head >= cap_u || len > cap_u {
+                return;
+            }
+            let st = *stride as usize;
+            let so = *slots_off as usize;
+            for k in 0..len {
+                let slot = (head + k) % cap_u;
+                if let Some(eoff) = base
+                    .checked_add(so)
+                    .and_then(|v| v.checked_add(slot.saturating_mul(st)))
+                {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        *elem_layout,
+                        mem,
+                        eoff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        LayoutKind::Option {
+            payload_off,
+            some_layout,
+        } => {
+            if mem[base] == 1 {
+                if let Some(poff) = base.checked_add(*payload_off as usize) {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        *some_layout,
+                        mem,
+                        poff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        LayoutKind::Result {
+            payload_off,
+            ok_layout,
+            err_layout,
+        } => {
+            let tag = mem[base];
+            if let Some(poff) = base.checked_add(*payload_off as usize) {
+                if tag == 0 {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        *ok_layout,
+                        mem,
+                        poff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                } else if tag == 1 {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        *err_layout,
+                        mem,
+                        poff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        LayoutKind::Enum {
+            tag_bytes,
+            payload_off,
+            variants,
+        }
+        | LayoutKind::StateMachine {
+            tag_bytes,
+            payload_off,
+            variants,
+            ..
+        }
+        | LayoutKind::StateMachineEvent {
+            tag_bytes,
+            payload_off,
+            variants,
+        } => {
+            let tag = match *tag_bytes {
+                0 => 0usize,
+                1 => mem[base] as usize,
+                2 if sz >= 2 => u16::from_le_bytes([mem[base], mem[base + 1]]) as usize,
+                _ => return,
+            };
+            let Some(var) = variants.get(tag) else {
+                return;
+            };
+            let Some(pbase) = base.checked_add(*payload_off as usize) else {
+                return;
+            };
+            for f in &var.fields {
+                if let Some(foff) = pbase.checked_add(f.offset as usize) {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        f.layout_id,
+                        mem,
+                        foff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        LayoutKind::StateMachineError { str_layout } if sz >= 16 && mem[base] <= 2 => {
+            if let Some(o1) = base.checked_add(8) {
+                mark_str_roots_in_mem(
+                    layouts,
+                    *str_layout,
+                    mem,
+                    o1,
+                    depth + 1,
+                    base_idx,
+                    total_len,
+                    live,
+                );
+            }
+            if sz >= 24 {
+                if let Some(o2) = base.checked_add(16) {
+                    mark_str_roots_in_mem(
+                        layouts,
+                        *str_layout,
+                        mem,
+                        o2,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        live,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 递归重映射聚合内存区中所有存活的动态 `Str` 句柄（与 `mark_str_roots_in_mem` 遍历路径 1:1 对称）。
+#[allow(clippy::too_many_arguments)]
+fn remap_str_roots_in_mem(
+    layouts: &[TypeLayout],
+    lid: LayoutId,
+    mem: &mut [u8],
+    base: usize,
+    depth: usize,
+    base_idx: usize,
+    total_len: usize,
+    remap: &[u64],
+) {
+    if depth > 64 {
+        return;
+    }
+    let Some(lay) = layouts.get(lid as usize) else {
+        return;
+    };
+    if !lay.contains_str() {
+        return;
+    }
+    let sz = lay.size as usize;
+    let Some(end) = base.checked_add(sz) else {
+        return;
+    };
+    if end > mem.len() {
+        return;
+    }
+    match &lay.kind {
+        LayoutKind::Str => {
+            if sz >= 8 {
+                let h = read_u64_le(&mem[base..base + 8]) as usize;
+                if h >= base_idx && h < total_len {
+                    let nh = remap[h - base_idx];
+                    mem[base..base + 8].copy_from_slice(&nh.to_le_bytes());
+                }
+            }
+        }
+        LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+            for f in fields {
+                if let Some(foff) = base.checked_add(f.offset as usize) {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        f.layout_id,
+                        mem,
+                        foff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        LayoutKind::Array {
+            elem_layout,
+            cap,
+            stride,
+        } => {
+            let st = *stride as usize;
+            for i in 0..(*cap as usize) {
+                if let Some(eoff) = base.checked_add(i.saturating_mul(st)) {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        *elem_layout,
+                        mem,
+                        eoff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        LayoutKind::RingBuf {
+            elem_layout,
+            cap,
+            stride,
+            slots_off,
+        } => {
+            let cap_u = *cap as usize;
+            if cap_u == 0 || sz < 16 {
+                return;
+            }
+            let head = read_u64_le(&mem[base..base + 8]) as usize;
+            let len = read_u64_le(&mem[base + 8..base + 16]) as usize;
+            if head >= cap_u || len > cap_u {
+                return;
+            }
+            let st = *stride as usize;
+            let so = *slots_off as usize;
+            for k in 0..len {
+                let slot = (head + k) % cap_u;
+                if let Some(eoff) = base
+                    .checked_add(so)
+                    .and_then(|v| v.checked_add(slot.saturating_mul(st)))
+                {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        *elem_layout,
+                        mem,
+                        eoff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        LayoutKind::Option {
+            payload_off,
+            some_layout,
+        } => {
+            if mem[base] == 1 {
+                if let Some(poff) = base.checked_add(*payload_off as usize) {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        *some_layout,
+                        mem,
+                        poff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        LayoutKind::Result {
+            payload_off,
+            ok_layout,
+            err_layout,
+        } => {
+            let tag = mem[base];
+            if let Some(poff) = base.checked_add(*payload_off as usize) {
+                if tag == 0 {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        *ok_layout,
+                        mem,
+                        poff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                } else if tag == 1 {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        *err_layout,
+                        mem,
+                        poff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        LayoutKind::Enum {
+            tag_bytes,
+            payload_off,
+            variants,
+        }
+        | LayoutKind::StateMachine {
+            tag_bytes,
+            payload_off,
+            variants,
+            ..
+        }
+        | LayoutKind::StateMachineEvent {
+            tag_bytes,
+            payload_off,
+            variants,
+        } => {
+            let tag = match *tag_bytes {
+                0 => 0usize,
+                1 => mem[base] as usize,
+                2 if sz >= 2 => u16::from_le_bytes([mem[base], mem[base + 1]]) as usize,
+                _ => return,
+            };
+            let Some(var) = variants.get(tag) else {
+                return;
+            };
+            let Some(pbase) = base.checked_add(*payload_off as usize) else {
+                return;
+            };
+            for f in &var.fields {
+                if let Some(foff) = pbase.checked_add(f.offset as usize) {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        f.layout_id,
+                        mem,
+                        foff,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        LayoutKind::StateMachineError { str_layout } if sz >= 16 && mem[base] <= 2 => {
+            if let Some(o1) = base.checked_add(8) {
+                remap_str_roots_in_mem(
+                    layouts,
+                    *str_layout,
+                    mem,
+                    o1,
+                    depth + 1,
+                    base_idx,
+                    total_len,
+                    remap,
+                );
+            }
+            if sz >= 24 {
+                if let Some(o2) = base.checked_add(16) {
+                    remap_str_roots_in_mem(
+                        layouts,
+                        *str_layout,
+                        mem,
+                        o2,
+                        depth + 1,
+                        base_idx,
+                        total_len,
+                        remap,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
 }

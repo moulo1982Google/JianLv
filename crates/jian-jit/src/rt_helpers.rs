@@ -180,8 +180,20 @@ unsafe fn record_ffi_panic(
 }
 
 /// 按当前 `ctx` 的叶子陷阱字段物化 `VmTrapError`（供顶层退出或首次传播帧调用）。
-fn materialize_ctx_leaf_trap(ctx: &JitVmCtx, vm: &VmCore) -> Box<VmTrapError> {
-    let trap = jit_code_to_vm_trap(ctx.trap_code);
+fn materialize_ctx_leaf_trap(
+    ctx: &JitVmCtx,
+    vm: &VmCore,
+    pending_host_msg: Option<String>,
+) -> Box<VmTrapError> {
+    let trap = if ctx.trap_code == TRAP_HOST_ERROR {
+        if let Some(msg) = pending_host_msg {
+            VmTrap::HostError(msg)
+        } else {
+            jit_code_to_vm_trap(ctx.trap_code)
+        }
+    } else {
+        jit_code_to_vm_trap(ctx.trap_code)
+    };
     let mut err = if ctx.trap_fn_id == u32::MAX {
         VmTrapError {
             trap,
@@ -680,7 +692,8 @@ extern "C" fn jit_rt_append_trap_frame(ctx: *mut JitVmCtx, caller_fn_id: u32, ca
             let bridge = &mut *((*ctx).bridge_ptr as *mut JitBridgeState);
             let vm = &*bridge.vm_ptr;
             if bridge.pending_trap.is_none() {
-                bridge.pending_trap = Some(materialize_ctx_leaf_trap(&*ctx, vm));
+                let host_msg = bridge.pending_host_error_msg.take();
+                bridge.pending_trap = Some(materialize_ctx_leaf_trap(&*ctx, vm, host_msg));
             }
             if let Some(err) = bridge.pending_trap.as_mut() {
                 vm.push_trap_frame_for_fn(err, caller_fn_id as usize, call_pc as usize);
@@ -718,14 +731,14 @@ extern "C" fn jit_rt_derive_or_str_op(
                         EXEC_OK
                     }
                     Err(VmTrap::HostError(msg)) => {
-                        let fn_id = (*ctx).trap_fn_id as usize;
-                        bridge.pending_trap = Some(Box::new(vm.build_trap_for_fn(
-                            fn_id,
-                            VmTrap::HostError(msg),
-                            pc as usize,
-                        )));
+                        bridge.pending_host_error_msg = Some(msg);
                         (*ctx).trap_pc = pc;
                         TRAP_HOST_ERROR
+                    }
+                    Err(VmTrap::OutOfFuel) => {
+                        (*ctx).trap_pc = pc;
+                        (*ctx).trap_aux1 = (*ctx).fuel_limit;
+                        TRAP_OUT_OF_FUEL
                     }
                     Err(t) => {
                         (*ctx).trap_pc = pc;
@@ -790,12 +803,7 @@ extern "C" fn jit_rt_hot_heap_op(
                             EXEC_OK
                         }
                         Err(VmTrap::HostError(msg)) => {
-                            let fn_id = (*ctx).trap_fn_id as usize;
-                            bridge.pending_trap = Some(Box::new(vm.build_trap_for_fn(
-                                fn_id,
-                                VmTrap::HostError(msg),
-                                pc as usize,
-                            )));
+                            bridge.pending_host_error_msg = Some(msg);
                             (*ctx).trap_pc = pc;
                             TRAP_HOST_ERROR
                         }
@@ -886,6 +894,7 @@ pub(crate) fn invoke_sync_entry(
         tier1_ptr,
         host_ptr,
         pending_trap: None,
+        pending_host_error_msg: None,
     };
 
     let (cold_ptr, cold_len, stack_ptr, stack_len, reg_ptr, reg_len, hc_ptr, hc_len) = {
@@ -950,7 +959,8 @@ pub(crate) fn invoke_sync_entry(
             return Err(err);
         }
         ctx.trap_code = code;
-        return Err(materialize_ctx_leaf_trap(&ctx, vm));
+        let host_msg = bridge.pending_host_error_msg.take();
+        return Err(materialize_ctx_leaf_trap(&ctx, vm, host_msg));
     }
 
     match ret_ty {
@@ -1030,6 +1040,7 @@ pub(crate) fn invoke_coro_entry(
         tier1_ptr,
         host_ptr,
         pending_trap: None,
+        pending_host_error_msg: None,
     };
 
     let (cold_ptr, cold_len, stack_ptr, stack_len, reg_ptr, reg_len, hc_ptr, hc_len) = {
@@ -1135,7 +1146,8 @@ pub(crate) fn invoke_coro_entry(
             return Err(err);
         }
         ctx.trap_code = code;
-        return Err(materialize_ctx_leaf_trap(&ctx, vm));
+        let host_msg = bridge.pending_host_error_msg.take();
+        return Err(materialize_ctx_leaf_trap(&ctx, vm, host_msg));
     }
 
     let ret = match ret_ty {
