@@ -83,7 +83,7 @@ flowchart LR
 | **Step 2** | `v0.3.0` | `Jian-MIR`、无装箱强类型 `.jbc` 校验器、`jian-vm` Tier-0、Cranelift 冒烟通路、无栈协程与单文件 `.exe`（退役 `rustc`） | 无装箱静态强类型寄存器 `.jbc`（含 `repr(C)` 布局表与接口哈希）+ 强制 **Bytecode Verifier**、纯 Rust `jian-vm`（Tier-0 + 0-GC 冷状态区 + 统一 `VMContext` + 热计数/安全点 + **单线程有界无栈协程池**）、**Cranelift 极简冒烟通路**、`std::host` 能力表、`with` 效应处理器与 WAL 录制回放、全局 `.jbc` 缓存与 `jian tree --duplicates`、**`jian run a.jian` 5ms 脚本直跑**、**`jian build --exe` 单文件打包** | 彻底退役外部 `rustc`（前端 `< 5ms`）；跑通 **Web Hello World (`examples/web_hello.jian`)** 与无端口 Mock 单测；实测产出独立 `hello.exe`；**Cranelift 冒烟基准实锤 `.jbc` 布局与原生性能预期**；**L3 畸形源码 & 恶意 `.jbc` Fuzzing 0 崩溃/0 越界** |
 | **Step 3** | `v0.4.0` | `jian-vm` 全量 Tier-1 Cranelift JIT / `--aot` 共用编译、SourceMap、内建 `@derive` / `const fn` / `trait`+`Iterator` 与百万轮对拍 | 全量 `cranelift-jit`（按函数懒 JIT + 后台热更 JIT）与 `cranelift-object`（`--aot` 预编译共用同一翻译器）、JIT **SourceMap** 源码回溯、贴着真实 `.jbc` 落地极简 `trait` + 惰性 `Iterator`（未消费告警）、编译器内建白名单 `@derive(Eq, Clone, Debug, Bytes, Json)`、VM 沙盒 `const fn` 与 `embed_bytes`/`embed_str`、零配置 `jian fmt` | **L2 Tier-0 vs Tier-1 100 万轮差分模糊测试 0 偏差**；`quant_core`/策略热循环达原生 `rustc --release` 的 `>= 70%`（`<= 1.5x`）；**L4 Miri + 计数分配器实锤冷路径 0 堆分配**；`jian fmt --check` 100% 幂等 |
 | **Step 4** | `v0.5.0` | 同源在线热更引擎（`hotfix` JIT 切换 + `std::hot` 隔离 GC + 桌面分级热更新） | `jian hotfix build`（`< 5ms` 出带 ABI 哈希与签名的增量 `.jbc`）、在途协程精确排空 (`in_flight == 0`) + 安全点原子换表 + RCU 回收旧 JIT 页 + `< 1ms` 回滚；`std::hot` 隔离堆（单次调用 `O(1)` Arena 归零 + `<= 100µs` 有界步进 GC + Fuel 限流）；桌面 `.exe` 增量 `.jbc` 热更新协议 | Web `request handler`（5,000 QPS）、桌面单文件 App 与 `ATR` 策略三场景热更耗时 `< 5ms`、不断连、0 丢冷态；**L5 混沌热更压测（30 组坏包注入 + 连续热更回滚）0 崩溃、RSS 稳定无泄漏** |
-| **Step 5** | `v0.6.0` | SMT 精化类型、静态契约证明与 `.jbc` 断言擦除 | `VIR`（SSA）+ 内置区间抽象解释 + `QF_LIA`/`QF_BV` 固定 `rlimit` SMT 求解器；调用点 `requires`/`ensures`/`old()`/`invariant` 与算术无溢出证明；**已证明检查直接从 `.jbc` 擦除**；JSON 反例输出；`jian test --proptest` | 单函数确定性验证 `<= 200ms`；全量重写 `quant-risk` 10+ 重事前硬风控，`.jbc` 中运行时契约/溢出陷阱数为 `0`；50 组边界漏洞集 100% 输出精确 JSON 反例 |
+| **Step 5** | `v0.6.0` | SMT 精化类型、静态契约证明与 `.jbc` 断言擦除 | `VIR`（SSA）+ 内置区间抽象解释 + `QF_LIA`/`QF_BV` 固定 `rlimit` SMT 求解器（**原生并行校验 + 函数级 BLAKE3 证明缓存**）；调用点 `requires`/`ensures`/`old()`/`invariant` 与算术无溢出证明；**已证明检查直接从 `.jbc` 擦除**；JSON 反例与**证明擦除率/孔洞统计（`--proof-stats` / `--deny-holes`）**；`jian test --proptest` | 单函数确定性验证 `<= 200ms`；全量重写 `quant-risk` 10+ 重事前硬风控与纯简律二进制编解码/校验样板，`.jbc` 中运行时契约/溢出/越界陷阱数为 `0` 且实测断言擦除后 JIT/AOT 加速收益；50 组边界漏洞集 100% 输出精确 JSON 反例 |
 | **Step 6** | `v0.7.0` | 高阶 Typestate 完备性证明、守恒律与组合状态机 | `when` 守卫互斥性与完备性 SMT 证明（从 `.jbc` 根除 `NoMatchingGuard`）、跨转移守恒 `invariant`、无死锁终态可达证明、`shared` 共享头字段、`on exit` 通用离场清理钩子、`emit` 纯值命令与组合监督机 | 完整证明 `rust_quant` OMS 生命周期（含 `CancelRejected` 回退、迟到成交、16 次强平收敛）与游戏 `CastBar`/Buff 状态机零幽灵回调、无死锁、零 `NoMatchingGuard` |
 | **Step 7** | `v0.8.0` | 函数级增量编译器、全功能 LSP + DAP 断点与 AI 自动修复闭环 | Query 驱动增量编译 + `.jbc` 接口头**零级联重编** + BLAKE3 SMT 证明缓存；容错解析器；升级 `jian lsp`（跨文件跳转/重命名/QuickFix `TextEdit`/SMT 反例悬浮）+ **DAP 断点调试**同步发版 VS Code `.vsix`；证明孔洞 `??` 与 `std`/`SKILL.md` 自动同步门禁 | 50 模块 / 15,000 行工程修改单函数体 P95 `< 50ms`、下游零重编；`RepairBench-200` AI 代理 `<= 3` 轮自动修复证毕率 `>= 95%`；VS Code 实测断点单步查看状态机字段 |
 | **Step 8** | `v0.9.0` | 嵌入式 `jian-vm` Rust SDK、`TiangZ` & `rust_quant` 双宿实测、多核分区、沙盒 `[[codegen]]` 与首个官方生态包 `jian-protobuf` | 发布可嵌入宿主 Rust 的 `jian-vm` Crate（`extern host` + `#[repr(C)]` 布局哈希校验、`@hot_path(no_alloc, no_panic)`）；**多 VM 分区模型**与跨分区纯值消息；**线上观测钩子**；停服冷状态 Schema 版本演进；跨 `hotfix_rev` 回放 `jian replay`；VM 沙盒 `[[codegen]]` / `jian gen`；独立官方生态仓 **`jian-protobuf` + `protoc-gen-jian`**（纯简律 Proto3 零拷贝编解码 + 标准 `protoc` 插件） | **`TiangZ` 无 `deno_core` 业务层原型跑通（`EntryScene` + `jian-protobuf` 协议 + `DBProxy` 异步登录/存盘 + 帧间排空热更 + `KeyedLock`）**；`rust_quant` 嵌入风控/OMS/策略回归 100% 通过、冷路径 0 堆分配；跨 3 次热更 WAL 100% 位级复现 |
@@ -148,10 +148,10 @@ flowchart LR
 
 ### 2.5 Step 5 (`v0.6.0`)：SMT 精化类型、静态契约证明与 `.jbc` 断言擦除
 
-- **验证中端 `VIR` 与双层可判定求解器**：SSA 收集分支条件、精化谓词、`requires`/`ensures`/`old()`/`invariant` 与有界循环不变量；90% 约束走纯 Rust 区间抽象解释亚毫秒求解，复杂线性/定点位宽约束交由 `QF_LIA`/`QF_BV` SMT 求解器并锁死**确定性 `rlimit` 步数预算**（禁无界量词、禁浮点理论，杜绝薛定谔超时）。
-- **已证断言零开销擦除**：`UNSAT` 证毕路径在降级至 `.jbc` 时直接擦除运行时溢出与契约陷阱，进一步加速 JIT；`SAT` 证伪时从模型提取精确键值 `counterexample` 写入 JSON 诊断。
+- **验证中端 `VIR`、双层可判定求解器与并行证明缓存**：SSA 收集分支条件、精化谓词、`requires`/`ensures`/`old()`/`invariant` 与有界循环不变量；90% 约束走纯 Rust 区间抽象解释亚毫秒求解，复杂线性/定点位宽约束交由 `QF_LIA`/`QF_BV` SMT 求解器并锁死**确定性 `rlimit` 步数预算**（禁无界量词、禁浮点理论，杜绝薛定谔超时）；自 Step 5 起即原生内置**按函数并行校验与内容寻址证明缓存**（`.jian-cache/proofs.db`，键覆盖规范化 `VIR`、被调契约签名、求解器版本与 `rlimit`），避免大工程反复重证。
+- **已证断言零开销擦除与机器可读证明审计指标**：`UNSAT` 证毕路径在降级至 `.jbc` 时直接擦除运行时溢出、越界与契约陷阱，进一步释放 Tier-1 JIT/AOT 性能；`SAT` 证伪时从模型提取精确键值 `counterexample` 写入 JSON 诊断；同时输出机器可读的**证明覆盖审计统计**（`jian verify --proof-stats`：总检查数 / 已静态擦除数 / 剩余运行时守卫数 / 未证孔洞数，生产发版提供 `--deny-holes` 零容忍闸门）。
 - **契约属性测试**：`jian test --proptest` 借 Tier-1 JIT 自动生成 10,000 组边界向量检验 `ensures`。
-- **硬门槛**：`rust_quant::quant_risk` 10+ 重事前硬风控 100% 静态证毕且 `.jbc` 运行时陷阱数为 `0`；50 组边界漏洞集 100% 输出精确反例。
+- **硬门槛**：`rust_quant::quant_risk` 10+ 重事前硬风控与一份纯简律二进制编解码/协议帧解析基准（`Slice<U8>` 密集越界与整数热循环）100% 静态证毕、`.jbc` 运行时陷阱数为 `0`，并产出断言擦除前后的 Tier-1 JIT / AOT 对比基准；50 组边界漏洞集 100% 输出精确反例。
 
 ---
 
@@ -165,11 +165,11 @@ flowchart LR
 
 ### 2.7 Step 7 (`v0.8.0`)：函数级增量编译器、完整 LSP + DAP 断点与 AI 自修复闭环
 
-- **函数级增量查询与零级联重编**：构建 Salsa 风格按需查询图 + `.jian-cache/proofs.db`（BLAKE3 SMT 证明缓存）；结合 `.jbc` 头部接口签名表，修改函数体不重检调用方、改包内部实现不重编下游包。
+- **函数级增量查询与零级联重编**：构建 Salsa 风格按需查询图，复用 Step 5 的 `.jian-cache/proofs.db` 函数级证明缓存并结合 `.jbc` 头部接口签名表，实现修改函数体不重检调用方、改包内部实现不重编下游包。
 - **编辑器与 AI 闭环全面升级**：
   - 容错解析器改造；
   - 升级既有 `jian lsp` 与 `editors/vscode` `.vsix`：补齐跨文件跳转、重命名、基于精确 `TextEdit` 的一键 QuickFix、SMT 反例悬浮窗，并将 `v0.1.0` 的 `F5` 纯运行启动器平滑升级为**完整 DAP（Debug Adapter Protocol）源码级调试器**（支持源码断点/条件断点、单步步过/步入/跳出、基于 JIT SourceMap 的调用栈回溯、局部变量与冷层 `state machine` 状态字段实时透视、以及挂起中无栈协程帧清单查看）；
-  - AI JSON 修复协议 v2：支持 `suggested_edits`、`counterexample` 与证明孔洞 `??`，并接入 CI 门禁自动校验 `locales/*.messages`、`std` 索引卡与 `SKILL.md` 零漂移。
+  - AI JSON 修复协议 v2：支持 `suggested_edits`、`counterexample` 与显式开发期证明孔洞 `??`（配合 Step 5 `--deny-holes` 确保生产零孔洞），持续演进仓根 `SKILL.md` 双向实战摩擦反馈协议并接入 CI 门禁自动校验 `locales/*.messages`、`std` 索引卡与 `SKILL.md` 零漂移。
 - **硬门槛**：50 模块 / 15,000 行工程单函数改体增量验证 P95 `< 50ms`；`RepairBench-200` 上 AI 代理 `<= 3` 轮修复证毕率 `>= 95%`。
 
 ---
@@ -232,5 +232,5 @@ flowchart TD
 2. **绝不在冷状态区 (`state module`) 引入 GC 或运行期结构体热迁移**：冷状态永远 0 GC、平坦布局锁定；结构大改走灰度重启 + Schema 版本演进，纯逻辑变更走 `< 5ms` 热更。
 3. **绝不同时维护多套分裂的后端产物**：不走源码转译 Rust + 独立 AOT + 独立脚本 VM 的老路，也不绑定沉重 C++ LLVM；统一为单一 `.jbc` + 单一纯 Rust `jian-vm`（解释器 + Cranelift JIT）。
 4. **绝不往核心语言里塞领域语法糖、C/Rust 宏、黑盒构建脚本与同义多写法**：明确拒绝 `@state_timer`、`@http_route`、运算符重载、隐式类型转换、类继承、`import *` 通配符、C 文本宏、Rust `macro_rules!`/图灵完备过程宏与三方依赖静默 `build.rs`/`postinstall`。
-5. **绝不滑向不可判定的交互式学术定理证明器**：形式化证明严格收敛于固定 `rlimit` 的毫秒级可自动判定子集。
+5. **绝不滑向不可判定的交互式学术定理证明器或绑死单一指令集的机器码证明体系**：形式化证明严格收敛于固定 `rlimit` 的毫秒级可自动判定 SMT 子集（配合 `.jbc` 6 阶段 Verifier、百万轮 Tier-0/Tier-1/AOT 差分对拍与 Step 9 核心验证器自证），明确拒绝要求 AI 手写交互式立方/依赖类型证明或将语言绑定至单一 x86-64 Linux 处理器形式模型，守住跨平台、低心智成本、毫秒热更与真实业务可生产底线。
 6. **绝不在 `v1.0.0` 前自研跨平台桌面 GUI 框架**：轻量化替代 Electron 的桌面壳归为 **1.0+ 远期外围宿主生态 `jian-desktop`**（复用 Rust 成熟 `tao` + `wry` 系统原生 WebView，仅向上暴露薄层 `effect WebView / Window` 与 `.jbc` 增量热更新），零行代码进语言核心、零天拖慢 `v1.0.0` 主线。
