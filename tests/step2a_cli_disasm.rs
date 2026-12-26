@@ -119,8 +119,9 @@ fn t5_03_and_t5_04_compile_jbc_verify_run_and_disasm() {
     let jbc_path = dir.join("quant.jbc");
     let src_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/quant_pipeline.jian");
 
-    // 1. compile --emit jbc -o out.jbc
+    // 1. compile --emit jbc -o out.jbc（隔离缓存目录，避免读取宿主历史版本的旧缓存）
     let comp = Command::new(jian_bin())
+        .env("JIAN_CACHE_DIR", dir.join("cache"))
         .args(["compile", "--emit", "jbc", "-o"])
         .arg(&jbc_path)
         .arg(&src_path)
@@ -160,7 +161,7 @@ fn t5_03_and_t5_04_compile_jbc_verify_run_and_disasm() {
         .unwrap();
     assert!(dis.status.success());
     let txt = String::from_utf8_lossy(&dis.stdout);
-    assert!(txt.contains("JBC v0.3"));
+    assert!(txt.contains("JBC v0.4"));
     assert!(txt.contains("cold_schema_hash:"));
     assert!(txt.contains("export_abi_hash:"));
     assert!(txt.contains("Layouts"));
