@@ -63,7 +63,7 @@ fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
     }
     let bytes = trimmed.as_bytes();
     let mut out = [0u8; 32];
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = (chunk[0] as char)
             .to_digit(16)
             .ok_or_else(|| format!("invalid hex character at offset {}", idx * 2))?;
