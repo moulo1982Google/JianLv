@@ -1921,3 +1921,134 @@ pub fn main() -> I64 uses [] { return all_narrow_ops(); }
     assert_eq!(oob.trap, VmTrap::IndexOutOfBounds);
     assert_eq!(oob.index_oob, Some((9, 2)));
 }
+
+/// 8. `checker_trait.rs` 迭代器全组合子/消费者错误诊断与 `@derive(Bytes, Json)` 嵌套枚举/冷状态递归检验。
+#[test]
+fn pass2_08_iter_and_derive_recursive_diagnostics() {
+    // 8.1 迭代器参数个数、零步长、回调返回非 Bool、非迭代器 chain、元素类型错配、非数值 sum 与链深超限
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().take().count(); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().step_by(0_u64).count(); return 0; }",
+        "E_ITER_ZERO_STEP",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().filter().count(); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "fn bad_pred(x: I64) -> I64 uses [] { return x; }\npub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().filter(bad_pred).count(); return 0; }",
+        "E_TYPE_MISMATCH",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().map().count(); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().chain().count(); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().chain(123).count(); return 0; }",
+        "E_TYPE_MISMATCH",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().chain((0_u64..3_u64).iter()).count(); return 0; }",
+        "E_TYPE_MISMATCH",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _c: U64 = (0_i64..5_i64).iter().count(1_u64); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _s: I64 = (0_i64..5_i64).iter().sum(1_u64); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let _n: Option<I64> = (0_i64..5_i64).iter().next(1_u64); return 0; }",
+        "E_ARG_COUNT",
+    );
+    assert_has_diag(
+        "pub fn main() -> I64 uses [] { let a: Array<Bool, 2> = [true, false]; let _s: Bool = a.iter().sum(); return 0; }",
+        "E_TYPE_MISMATCH",
+    );
+    // 链深超限触发 take / filter / map / chain 四处 E_ITER_CHAIN_TOO_DEEP
+    let deep16 = ".take(5_u64)".repeat(16);
+    assert_has_diag(
+        &format!("pub fn main() -> I64 uses [] {{ let _c: U64 = (0_i64..5_i64).iter(){deep16}.take(5_u64).count(); return 0; }}"),
+        "E_ITER_CHAIN_TOO_DEEP",
+    );
+    assert_has_diag(
+        &format!("fn p(x: I64) -> Bool uses [] {{ return x > 0; }}\npub fn main() -> I64 uses [] {{ let _c: U64 = (0_i64..5_i64).iter(){deep16}.filter(p).count(); return 0; }}"),
+        "E_ITER_CHAIN_TOO_DEEP",
+    );
+    assert_has_diag(
+        &format!("fn f(x: I64) -> I64 uses [] {{ return x; }}\npub fn main() -> I64 uses [] {{ let _c: U64 = (0_i64..5_i64).iter(){deep16}.map(f).count(); return 0; }}"),
+        "E_ITER_CHAIN_TOO_DEEP",
+    );
+    assert_has_diag(
+        &format!("pub fn main() -> I64 uses [] {{ let _c: U64 = (0_i64..5_i64).iter(){deep16}.chain((0_i64..1_i64).iter()).count(); return 0; }}"),
+        "E_ITER_CHAIN_TOO_DEEP",
+    );
+
+    // 8.2 `@derive(Bytes, Json)` 嵌套空枚举、元组/结构体变体与 StateBlock 递归检查
+    assert_has_diag(
+        r#"
+enum EmptyInner {}
+@derive(Bytes, Json)
+struct WrapEmpty { pub e: EmptyInner, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_BYTES_UNSUPPORTED_FIELD",
+    );
+    assert_has_diag(
+        r#"
+enum EmptyInner {}
+@derive(Json)
+struct WrapEmptyJ { pub e: EmptyInner, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_UNSUPPORTED_TARGET",
+    );
+    assert_has_diag(
+        r#"
+enum BadEnum {
+    Tup(Str),
+    St { msg: Str },
+}
+@derive(Bytes)
+struct WrapEnum { pub e: BadEnum, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_BYTES_UNSUPPORTED_FIELD",
+    );
+    assert_has_diag(
+        r#"
+@derive(Bytes, Json)
+state ColdGood {
+    pub x: I64,
+    pub res: Result<U16, U8>,
+}
+enum BadJsonEnum {
+    St { items: Array<I64<1..=5>, 2> },
+}
+@derive(Json)
+struct WrapBadJsonEnum { pub e: BadJsonEnum, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_UNSUPPORTED_TARGET",
+    );
+    assert_has_diag(
+        r#"
+state ColdBadRef {
+    pub items: Array<I64<1..=5>, 2>,
+}
+@derive(Bytes, Json)
+struct WrapState { pub s: ColdBadRef, }
+pub fn main() -> I64 uses [] { return 0; }
+"#,
+        "E_DERIVE_BYTES_UNSUPPORTED_FIELD",
+    );
+}
