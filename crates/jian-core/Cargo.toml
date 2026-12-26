@@ -1,6 +1,6 @@
 [package]
 name = "jian-core"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Jian (简律) zero-external-dependency compiler frontend, type/effect/move checker, package resolver, and MIR/.jbc emitter"
 

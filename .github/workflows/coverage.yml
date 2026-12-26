@@ -58,8 +58,8 @@ jobs:
                           files[cur][1] += 1
 
           core_re = re.compile(
-              r"^(crates/jian-core/src/(lexer|parser|types|checker|checker_pat|checker_move|checker_scope|checker_trait|const_eval|embed|fmt|project_check|manifest|pkg|std_host|mir|mir_iter|cache|exe_builder|codegen)\.rs"
-              r"|crates/jian-vm/src/(layout|derive_codec|jbc|jbc_verify|jit_hook|vm|vm_coro|vm_jit_bridge|vm_marshal|wal|exe_pack|sha256)\.rs"
+              r"^(crates/jian-core/src/(lexer|parser|types|checker|checker_pat|checker_move|checker_scope|checker_trait|const_eval|embed|fmt|layout_build|project_check|manifest|pkg|std_host|std_hot|mir|mir_iter|cache|exe_builder|codegen)\.rs"
+              r"|crates/jian-vm/src/(layout|derive_codec|ed25519|hotfix_pack|desktop_update|hot_heap|jbc|jbc_verify|jit_hook|vm|vm_coro|vm_hotfix|vm_jit_bridge|vm_marshal|wal|exe_pack|sha256)\.rs"
               r"|crates/jian-jit/src/.*\.rs)$"
           )
 

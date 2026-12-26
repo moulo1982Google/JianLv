@@ -2,7 +2,7 @@
   "name": "jian-lang",
   "displayName": "Jian (简律) Language Support",
   "description": "简律 (Jian / JianLv) 语言官方 VS Code 插件：语法高亮、实时中英文 LSP 诊断、悬停提示、大纲、跳转定义、补全与一键运行。",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "moulo1982Google",
   "license": "MIT",
   "repository": {
