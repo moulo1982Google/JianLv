@@ -27,15 +27,60 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: 生成覆盖率报告并输出摘要（合并默认与 jit 双特性）
+      - name: 生成覆盖率报告并输出摘要（合并默认与 jit 双特性，覆盖全部四 Crate）
         run: |
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --workspace --all-targets
-          cargo llvm-cov --no-report --workspace --all-targets --features jit
-          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov --no-clean --workspace --all-targets --features jit --lcov --output-path lcov.info
           echo "### 简律 (Jian) Rust 测试覆盖率摘要" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, re
+          from pathlib import Path
+
+          cwd = os.getcwd().replace("\\", "/")
+          files = {}
+          cur = None
+          with open("lcov.info", "r", encoding="utf-8") as fh:
+              for line in fh:
+                  line = line.strip()
+                  if line.startswith("SF:"):
+                      p = line[3:].replace("\\", "/")
+                      if p.startswith(cwd + "/"):
+                          p = p[len(cwd) + 1:]
+                      cur = p
+                      files.setdefault(cur, [0, 0])
+                  elif line.startswith("DA:") and cur is not None:
+                      _, rest = line.split(":", 1)
+                      _, cnt = rest.split(",", 1)
+                      files[cur][0] += 1
+                      if int(cnt) > 0:
+                          files[cur][1] += 1
+
+          core_re = re.compile(
+              r"^(crates/jian-core/src/(lexer|parser|types|checker|checker_pat|checker_move|checker_scope|checker_trait|const_eval|embed|fmt|project_check|manifest|pkg|std_host|mir|mir_iter|cache|exe_builder|codegen)\.rs"
+              r"|crates/jian-vm/src/(layout|derive_codec|jbc|jbc_verify|jit_hook|vm|vm_coro|vm_jit_bridge|vm_marshal|wal|exe_pack|sha256)\.rs"
+              r"|crates/jian-jit/src/.*\.rs)$"
+          )
+
+          print(f"{'Filename':<50} {'Lines':>8} {'Hit':>8} {'Missed':>8} {'Cover':>8}")
+          print("-" * 86)
+          tot_l = tot_h = core_l = core_h = 0
+          for f in sorted(files):
+              l, h = files[f]
+              tot_l += l
+              tot_h += h
+              if core_re.match(f):
+                  core_l += l
+                  core_h += h
+              pct = (h * 100.0 / l) if l else 100.0
+              print(f"{f:<50} {l:>8} {h:>8} {l-h:>8} {pct:>7.2f}%")
+          print("-" * 86)
+          tot_pct = (tot_h * 100.0 / tot_l) if tot_l else 0.0
+          core_pct = (core_h * 100.0 / core_l) if core_l else 0.0
+          print(f"{'TOTAL (ALL WORKSPACE CRATES)':<50} {tot_l:>8} {tot_h:>8} {tot_l-tot_h:>8} {tot_pct:>7.2f}%")
+          print(f"{'CORE MODULES (AGENTS.md §6 GATE >= 85%)':<50} {core_l:>8} {core_h:>8} {core_l-core_h:>8} {core_pct:>7.2f}%")
+          PY
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传覆盖率至 Codecov（如仓库已配置 CODECOV_TOKEN）

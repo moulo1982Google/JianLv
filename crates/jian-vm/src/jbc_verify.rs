@@ -2751,10 +2751,9 @@ impl<'a> Verifier<'a> {
                     if (arg_base as usize) + pslots > num_regs {
                         self.err_inst("E_JBC_CALL_MISMATCH", &fname, pc, "Call arg window out of bounds");
                     } else {
-                        for k in 0..pslots {
+                        for (k, &pt) in callee.reg_types.iter().enumerate().take(pslots) {
                             let caller_r = arg_base + k as u16;
                             let ct = f.reg_types[caller_r as usize];
-                            let pt = callee.reg_types[k];
                             if ct != pt {
                                 self.err_inst(
                                     "E_JBC_CALL_MISMATCH",
@@ -3203,8 +3202,7 @@ impl<'a> Verifier<'a> {
             let (start, end) = bb_ranges[bi];
             let mut broke_balance = false;
 
-            for pc in start..end {
-                let ins = f.code[pc];
+            for (pc, &ins) in f.code.iter().enumerate().take(end).skip(start) {
                 let Some(op) = Opcode::from_u8(dec_op_raw(ins)) else {
                     continue;
                 };
