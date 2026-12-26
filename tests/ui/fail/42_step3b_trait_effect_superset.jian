@@ -1,0 +1,14 @@
+trait PureCalc {
+    fn calc(self) -> I64 uses [];
+}
+
+struct Item {
+    v: I64,
+}
+
+impl PureCalc for Item {
+    fn calc(self) -> I64 uses [Console] {
+        let _r: I64 = Console.println("bad");
+        return self.v;
+    }
+}

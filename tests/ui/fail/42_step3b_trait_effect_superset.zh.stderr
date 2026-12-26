@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/42_step3b_trait_effect_superset.jian:10:5: 错误 [E_TRAIT_EFFECT_SUPERSET]: `impl PureCalc for Item` 方法 'calc' 的效应集合 [Console] 超出特征上限 []

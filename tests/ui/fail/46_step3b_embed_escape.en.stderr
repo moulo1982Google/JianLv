@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/46_step3b_embed_escape.jian:2:19: error [E_EMBED_PATH_ESCAPE]: `embed_str("../escape.txt")` path rejected by sandbox: parent traversal '..' is forbidden

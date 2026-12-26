@@ -1,0 +1,4 @@
+@derive(Bytes)
+struct SelfLoop {
+    raw: Array<U8, SelfLoop::BYTES_LEN>,
+}

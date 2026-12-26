@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/42_step3b_trait_effect_superset.jian:10:5: error [E_TRAIT_EFFECT_SUPERSET]: method 'calc' in `impl PureCalc for Item` declares effects [Console] exceeding trait upper bound []

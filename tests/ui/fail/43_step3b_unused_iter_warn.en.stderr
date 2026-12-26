@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/43_step3b_unused_iter_warn.jian:2:5: warning [W_UNUSED_ITERATOR]: unused lazy iterator of type 'Iter<Item = I64>' does nothing unless consumed
+  hint: consume the iterator with `for x in iter`, `.count()`, `.sum()`, `.fold(...)`, or `.next()`

@@ -1,0 +1,38 @@
+const CAP: U64 = 4_u64;
+
+const fn double_i64(x: I64) -> I64 uses [] {
+    return x * 2;
+}
+
+trait Scorable {
+    type Out;
+    fn score(self) -> Self::Out uses [];
+}
+
+@derive(Eq, Clone, Debug, Bytes, Json)
+struct Card {
+    id: U64,
+    tag: FixedStr<CAP>,
+}
+
+impl Scorable for Card {
+    type Out = I64;
+    fn score(self) -> I64 uses [] {
+        return double_i64(21);
+    }
+}
+
+fn eval_score<T: Scorable<Out = I64>>(x: T) -> I64 uses [] {
+    return x.score();
+}
+
+fn main() -> I64 uses [] {
+    let c: Card = Card {
+        id: 1_u64,
+        tag: FixedStr<CAP>::from_str("OK").unwrap_or(FixedStr<CAP>::empty()),
+    };
+    let wire: Array<U8, Card::BYTES_LEN> = c.to_bytes();
+    let total: I64 = (1..=4).iter().map(double_i64).sum();
+    let _msg: Str = format("len={} sum={}", wire.len(), total);
+    return eval_score::<Card>(c) + total;
+}

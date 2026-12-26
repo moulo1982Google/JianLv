@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/46_step3b_embed_escape.jian:2:19: 错误 [E_EMBED_PATH_ESCAPE]: `embed_str("../escape.txt")` 路径越界或非法：parent traversal '..' is forbidden

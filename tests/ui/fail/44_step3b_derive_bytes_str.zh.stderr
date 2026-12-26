@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/44_step3b_derive_bytes_str.jian:1:9: 错误 [E_DERIVE_BYTES_UNSUPPORTED_FIELD]: 类型 'BadWire' 无法派生 `@derive(Bytes)`：字段 'msg' 类型 'Str' 不满足定长二进制约束（variable-length `Str` is forbidden in fixed-length @derive(Bytes); use `FixedStr<N>`）

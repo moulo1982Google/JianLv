@@ -1,0 +1,4 @@
+fn main() -> I64 uses [] {
+    let _s: Str = embed_str("../escape.txt");
+    return 0;
+}

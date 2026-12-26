@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/45_step3b_const_cycle.jian:2:1: 错误 [E_CONST_CYCLE]: 检测到编译期常量或类型容量循环依赖：SelfLoop::BYTES_LEN -> SelfLoop -> SelfLoop::BYTES_LEN

@@ -1,0 +1,4 @@
+fn main() -> I64 uses [] {
+    (0..5).iter();
+    return 0;
+}

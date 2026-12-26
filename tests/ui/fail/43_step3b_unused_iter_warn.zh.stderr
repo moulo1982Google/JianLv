@@ -1,0 +1,2 @@
+<UI_ROOT>/fail/43_step3b_unused_iter_warn.jian:2:5: 警告 [W_UNUSED_ITERATOR]: 构造的惰性迭代器 'Iter<Item = I64>' 未被消费（迭代不会执行）
+  修复建议：请使用 `for x in iter`、`.count()`、`.sum()`、`.fold(...)`、`.next()` 等终端消费者驱动迭代

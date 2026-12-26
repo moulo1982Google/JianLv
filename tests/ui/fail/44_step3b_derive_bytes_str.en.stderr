@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/44_step3b_derive_bytes_str.jian:1:9: error [E_DERIVE_BYTES_UNSUPPORTED_FIELD]: type 'BadWire' cannot derive `@derive(Bytes)`: field 'msg' of type 'Str' violates fixed binary wire rules (variable-length `Str` is forbidden in fixed-length @derive(Bytes); use `FixedStr<N>`)

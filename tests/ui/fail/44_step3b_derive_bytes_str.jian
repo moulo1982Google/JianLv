@@ -1,0 +1,4 @@
+@derive(Bytes)
+struct BadWire {
+    msg: Str,
+}

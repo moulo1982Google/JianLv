@@ -1,0 +1,1 @@
+<UI_ROOT>/fail/45_step3b_const_cycle.jian:2:1: error [E_CONST_CYCLE]: cyclic compile-time constant or capacity dependency detected: SelfLoop::BYTES_LEN -> SelfLoop -> SelfLoop::BYTES_LEN
