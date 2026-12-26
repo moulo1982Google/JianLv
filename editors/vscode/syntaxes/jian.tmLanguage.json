@@ -20,6 +20,11 @@
         {
           "name": "comment.line.double-slash.jian",
           "match": "//.*$"
+        },
+        {
+          "name": "comment.block.jian",
+          "begin": "/\\*",
+          "end": "\\*/"
         }
       ]
     },
@@ -41,15 +46,21 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(?:(async)\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(?:(async|const)\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
-            "1": { "name": "storage.modifier.async.jian" },
+            "1": { "name": "storage.modifier.jian" },
             "2": { "name": "keyword.declaration.function.jian" },
             "3": { "name": "entity.name.function.jian" }
           }
         },
         {
-          "match": "\\b(effect)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "(@derive)\\b",
+          "captures": {
+            "1": { "name": "entity.other.attribute-name.jian" }
+          }
+        },
+        {
+          "match": "\\b(trait|effect)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.declaration.interface.jian" },
             "2": { "name": "entity.name.type.interface.jian" }
@@ -96,15 +107,15 @@
         },
         {
           "name": "storage.modifier.jian",
-          "match": "\\b(pub|mut|async|initial|terminal)\\b"
+          "match": "\\b(pub|mut|async|const|initial|terminal)\\b"
         },
         {
           "name": "keyword.declaration.jian",
-          "match": "\\b(let|fn|effect|state|machine|event|struct|enum|unit|suffix)\\b"
+          "match": "\\b(let|fn|trait|impl|type|effect|state|machine|event|struct|enum|unit|suffix)\\b"
         },
         {
           "name": "variable.language.jian",
-          "match": "\\b(result|state|event|pkg)\\b"
+          "match": "\\b(self|Self|result|state|event|pkg)\\b"
         }
       ]
     },
@@ -112,11 +123,11 @@
       "patterns": [
         {
           "name": "support.type.primitive.jian",
-          "match": "\\b(Unit|Never|Int|I8|I16|I32|I64|I128|U8|U16|U32|U64|Bool|Str|Price|Qty|Notional|Bps|Fixed|Option|Result|Array|Slice|FixedStr|RingBuf|StateView)\\b"
+          "match": "\\b(Unit|Never|Int|I8|I16|I32|I64|I128|U8|U16|U32|U64|Bool|Str|Price|Qty|Notional|Bps|Fixed|Option|Result|Array|Slice|FixedStr|RingBuf|StateView|Eq|Clone|Debug|Bytes|Json|Iterator)\\b"
         },
         {
           "name": "support.class.builtin.jian",
-          "match": "\\b(Console|Clock|Log|Timer|Process|Http|HttpReq)\\b"
+          "match": "\\b(Console|Clock|Log|Timer|Process|Http|HttpReq|format|embed_bytes|embed_str)\\b"
         }
       ]
     },

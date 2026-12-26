@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "jian"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jian-core",
  "jian-jit",
@@ -309,14 +309,14 @@ dependencies = [
 
 [[package]]
 name = "jian-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jian-vm",
 ]
 
 [[package]]
 name = "jian-jit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "jian-vm"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "libc"

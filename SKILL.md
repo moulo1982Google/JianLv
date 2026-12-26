@@ -1,15 +1,15 @@
 ---
 name: jian-lang
-description: 简律 (Jian) v0.3.0 + Step 3A 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host、全量 Tier-1 Cranelift JIT / --aot 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
+description: 简律 (Jian) v0.4.0 语言编写、多文件工程、冷热状态隔离、一等状态机、默认 Move 语义、有界无栈协程、词法 with 处理器、std::host、全量 Tier-1 Cranelift JIT / --aot、trait/impl/受限泛型、双层惰性 Iterator、@derive、const fn/embed_*/jian fmt 与四 Crate 编译器/VM 开发规范。任何 AI 代理编写 `.jian` 程序或演进 `jian` 编译器/虚拟机前必须读取，防止语法幻觉、遗漏隔离边界或破坏多语言配置表与文档同步。
 ---
 
-# Jian (简律) v0.3.0 + Step 3A · AI 编写与演进规范 (`SKILL.md`)
+# Jian (简律) v0.4.0 · AI 编写与演进规范 (`SKILL.md`)
 
 > 定位：Jian 是不在大语言模型预训练语料中的新生 AI-First 语言。写 `.jian` 源码、多包工程或改 `jian` 编译器前，**严格以本文件为唯一速查真源**，禁止凭 Rust / Go / TypeScript / Python 习惯脑补语法。
 
 ---
 
-## 一、`.jian` 源码硬语法速查（`v0.3.0` / Step 2B 唯一合法子集）
+## 一、`.jian` 源码硬语法速查（`v0.4.0` 唯一合法子集）
 
 ### 1. 内置类型体系与三档所有权（零裸浮点，禁止 `f64` / `f32` / `as` 截断）
 
@@ -24,11 +24,11 @@ description: 简律 (Jian) v0.3.0 + Step 3A 语言编写、多文件工程、冷
 | **冷状态与视图** | `state <Name> { ... }`、`StateView<S>` | `StateBlock` 仅允许零堆冷字段（穿透禁止 `Str`/`Slice`/`StateView`），默认 `MoveCloneable`（含状态机则 `MoveLinear`）；`StateView<S>` 非逃逸只读（禁返回值/字段/容器/`Option`/`Result`），函数接收或传递调用须显式声明 `reads [S]`（位于 `-> Ret` 后、`uses [...]` 前） |
 | **一等状态机** | `state machine <Name> { ... }` | `MoveLinear`（严格线性、**禁止 `.clone()`、禁止放入容器**）；仅可构造唯一 `initial state`（`Order::Init { ... }`）；`.step(Order::Event::Ev { ... }) -> Result<Order, Order::Error>` 消费所有权；`.is_terminal()` 只读借用；`Order::Error` 字段均为 `Str` |
 
-### 2. 七类顶层声明与三档可见性（禁止裸顶层语句）
+### 2. 十类顶层声明、注释与三档可见性（禁止裸顶层语句）
 
-- 默认**文件私有**；可加 `pub`（全公开）或 `pub(pkg)`（包内可见）；严禁 `pub import`、`pub state module` 或在枚举变体/状态机内部字段前写 `pub`。
-- 七类声明：`struct`、`state <Name>`、`enum`、`unit`、`effect`、`fn`、`state machine`。
-- 公开项签名（含 `fn` 参数/返回/`reads`/`uses`、`struct`/`state` 公开字段、`enum` 变体、`state machine` 字段、`effect` 方法）不得引用更窄可见性符号（`E_VISIBILITY_LEAK`）。
+- 支持单行 `// ...` 与非嵌套多行 `/* ... */` 块注释；默认**文件私有**；可加 `pub`（全公开）或 `pub(pkg)`（包内可见）；严禁 `pub import`、`pub impl`、`pub state module` 或在枚举变体/状态机内部字段前写 `pub`。
+- 十类声明：`struct`、`state <Name>`、`enum`、`unit`、`effect`、`trait`、`impl`、`const`、`fn`（含 `const fn` / `async fn` / 受限泛型 `fn f<T: Trait>`）、`state machine`。
+- 公开项签名（含 `fn` 参数/返回/`reads`/`uses`、`struct`/`state` 公开字段、`enum` 变体、`state machine` 字段、`effect` / `trait` 方法、`const` 类型）不得引用更窄可见性符号（`E_VISIBILITY_LEAK`）。
 
 ### 3. 目录即模块防火墙与冷热隔离
 
@@ -55,6 +55,27 @@ description: 简律 (Jian) v0.3.0 + Step 3A 语言编写、多文件工程、冷
   - 仅当显式 `import std::host [as h];`、`import std::host::Sym [as A];` 或 `import std::host::{ Http, HttpReq, Timer };` 时按需激活（与用户自定义同名 `effect` 零冲突）；
   - 提供 `Console`、`Clock`、`Log`、`Timer`（`schedule_ms` / `cancel` / `async next_expired`）、`Process`（`spawn`，`hotfix` 禁入）、`Http`（`listen` / `local_port` / `async next_req` / `respond` / `close`）与结构体 `HttpReq { req_id: U64, method: Str, path: Str, body: Str }`。
 
+### 5. `trait` / `impl`、受限泛型、惰性 `Iterator`、`@derive`、`const fn` 与 `embed_*`（Step 3B 新增）
+
+- **极简 `trait` / `impl` 与受限泛型单态化（零 `dyn`、零虚表）**：
+  - `trait Name { type Assoc; fn m(self|mut self, ...) -> Ret [reads [...]] uses [...]; }`；方法必须显式标 `uses [...]`（不得用 `async fn`、禁止默认方法体、禁止超特征继承与 `where` 子句）；
+  - `impl Trait for Target { type Assoc = ...; fn m(...) -> ... uses [...] { ... } }` 遵守孤儿规则（`trait` 或目标类型须至少一者属于当前包）与子集效应/读集定律（`impl` 的 `uses`/`reads` 须为 `trait` 声明上限的子集）；目标类型禁止顶层或容器内嵌精化区间（`E_IMPL_INVALID_TARGET`）；
+  - 函数级受限泛型 `fn f<T: Trait [ , U: Trait2<Assoc = Ty> ]>(...) -> ... uses [...]`（仅支持单特征约束，编译期静态单态化，深度 `<= 16`、总实例 `<= 256`；显式 Turbofish `f::<Ty>(...)` 禁止携带内嵌精化区间）。
+- **双层零堆惰性 `Iterator`**：
+  - 入口：区间 `(a..b).iter()` / `(a..=b).iter()`（有符号/无符号极值安全）以及容器 `arr.iter()` / `slice.iter()` / `rb.iter()`；
+  - 6 组合子：`.take(n)` / `.skip(n)` / `.step_by(n)`（`n == 0` 触发 `E_ITER_STEP_ZERO`）/ `.filter(pred_fn)` / `.map(map_fn)` / `.chain(other)`（链深上限 8）；
+  - 8 终端消费者：`.next()` / `.count()` / `.sum()` / `.any(p)` / `.all(p)` / `.find(p)` / `.fold(init, acc)` 与 `for x in iter`；
+  - **两层非逃逸**：借用管道（源于 `Array`/`Slice`/`RingBuf`）严禁逃逸返回值/字段/容器/泛型/`await` 点，且直接融合进单层循环实现 **L4 零堆分配**；拥有型迭代器（`Range` 或实现 `Iterator` 的自定义结构）为一等值，可传参、跨 `await`；未消费的惰性管道发出 `W_UNUSED_ITERATOR` 警告。
+- **编译器内置 `@derive`、`T::BYTES_LEN`、`StateView<S>` 转发与 `format(...)`**：
+  - 仅支持 5 个固定契约：`@derive(Eq, Clone, Debug, Bytes, Json)`（零自定义宏/过程宏）；`Eq`/`Clone`/`Bytes`/`Json` 为派生独占，仅 `Debug` 允许用户手写 `impl Debug` 自定义脱敏输出；
+  - `T::BYTES_LEN` 给出小端零填充定长线协议字节数（`Bytes` 支持 `to_bytes() -> Array<U8, T::BYTES_LEN>` / `from_bytes(Slice<U8>) -> Result<T, Str>`；`Json` 支持严格 RFC 8259 `to_json()` / `from_json(Str) -> Result<T, Str>`，最大嵌套深度 64；含顶层或容器直接内嵌精化标量的类型禁止 `from_bytes`/`from_json` 与 `<T: Bytes|Json>`）；
+  - `StateView<S>` 支持零拷贝只读转发 `S` 的 `@derive(Debug, Bytes, Json)` 与 `self` 特征方法；`hotfix` 模块禁止调用 `StateBlock::from_bytes` / `from_json`；
+  - `format("...{}...{{}}...", args...)` 编译期校验字面量模板、占位符数量与参数 `Debug` 能力（支持 `{{`/`}}` 转义）。
+- **统一拓扑 `const fn` / `const` 与编译期资产嵌入**：
+  - `const NAME: Ty = expr;` 与 `const fn f(...) -> Ret uses [] { ... }` 在 `jian-vm` Tier-0 隔离沙盒求值（1,000,000 fuel、深度 64、栈 256 KiB、零冷态/零协程/零外部效应），支持递归、定点数、结构体/枚举/数组与 `@derive`；禁止在 `const` 中调用非 `const` 函数或手写 `impl Debug`；
+  - 常量可用于数组/`FixedStr`/`RingBuf` 容量、精化区间边界与 `match` 常量/区间模式（`CONST`、`-CONST`、`LO..=HI`）；局部变量/形参/循环变量禁止遮蔽可见顶层 `const`（`E_CONST_SHADOWED`）；
+  - `embed_bytes("rel/path") -> Array<U8, N>` 与 `embed_str("rel/path") -> Str` 经 5 层 `canonicalize` 路径沙盒校验（禁绝对路径/`..`/符号链接逃逸，单文件 `<= 64 KiB`、单模块 `<= 256 KiB`、`embed_bytes` 禁 0 字节、`embed_str` 强校验 UTF-8），自动纳入 `Jian.lock` / 离线 `vendor` 与编译缓存哈希。
+
 ---
 
 ## 二、纯声明式包管理（`Jian.toml` / `Jian.lock`）
@@ -66,8 +87,8 @@ description: 简律 (Jian) v0.3.0 + Step 3A 语言编写、多文件工程、冷
 
 ## 三、尚未实现边界（禁止脑补）
 
-- ❌ `trait` / `impl` / 惰性 `Iterator` 链式组合（留待后续阶段）
-- ❌ 自定义泛型 `struct Foo<T>` / `fn f<T>` / `while` / `loop` / `+=` / `as` 强转 / 裸浮点 `3.14` / 裸 `Some(x)` / 裸 `return;` / 省略类型 `let x = 1;`
+- ❌ 自定义泛型数据结构 `struct Foo<T>` / `enum Bar<T>`、高阶闭包 `|x| x + 1`、`dyn Trait` 动态派发、`where` 子句、特征默认方法体、特征继承
+- ❌ `while` / `loop` / `+=` / `as` 强转 / 裸浮点 `3.14` / 裸 `Some(x)` / 裸 `return;` / 省略类型 `let x = 1;` / 用户自定义过程宏
 
 ---
 
@@ -77,7 +98,7 @@ description: 简律 (Jian) v0.3.0 + Step 3A 语言编写、多文件工程、冷
 # 1. 静态检查（支持单文件、工程目录或 Jian.toml）
 cargo run --quiet -- check --format json <file.jian|dir|Jian.toml> [--lang zh|en] [--offline] [--frozen]
 
-# 2. 编译为安全 Rust 源码、跨平台 .jbc v0.2 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
+# 2. 编译为安全 Rust 源码（仅限旧子集）、跨平台 .jbc v0.3 字节码，或（--features jit 下）AOT .jaot / 原生目标文件 .o/.obj
 cargo run --quiet -- compile [--emit rust|jbc|aot|obj] [--no-cache] <file.jian|dir|Jian.toml|file.jbc> -o <out.rs|out.jbc|out.jaot|out.o> [-p <pkg>]
 
 # 3. 零 rustc/链接器打包单文件可执行体（JIAN_EXE_V1 52B 尾标；加 --aot 需 --features jit，写入 JIAN_EAO_V1 60B 双尾标 + 双 SHA-256 校验）
@@ -86,11 +107,14 @@ cargo run --quiet -- build --exe [--aot] [--no-cache] <file.jian|dir|Jian.toml|f
 # 4. 直接运行（默认纯 Rust Tier-0 虚拟机 jian-vm + StdHost/HostLoop；支持 --fuel、--wal-record/--wal-replay 与 --backend vm|tiered|jit|rust）
 cargo run --quiet -- run [--backend vm|tiered|jit|rust] [--fuel N] [--wal-record <f.jwal>|--wal-replay <f.jwal>] [--no-cache] [--format text|json] <file.jian|dir|Jian.toml|file.jbc> [-p <pkg>] [--offline] [--frozen]
 
-# 5. 字节码独立强制校验与人类可读反汇编
+# 5. 零配置注释保真确定性格式化与 CI 校验
+cargo run --quiet -- fmt [--check] [--lang zh|en] [--format text|json] [file.jian|dir]
+
+# 6. 字节码独立强制校验与人类可读反汇编
 cargo run --quiet -- verify [--format json|text] [--lang zh|en] <file.jbc>
 cargo run --quiet -- disasm <file.jbc>
 
-# 6. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
+# 7. 锁文件、依赖树、效应审计、离线 vendor 与 LSP
 cargo run --quiet -- lock [dir|Jian.toml]
 cargo run --quiet -- tree [dir|Jian.toml] [--duplicates]
 cargo run --quiet -- audit [dir|Jian.toml]
@@ -103,7 +127,7 @@ cargo run --quiet -- lsp --lang zh
 ## 五、编译器与虚拟机演进铁律（改 `crates/*/src/*.rs` / `src/*.rs` 时必守）
 
 1. **零硬编码诊断文案**：所有诊断与修复提示必须成对登记至 `locales/zh.messages` 与 `locales/en.messages`（英文目录零 CJK 泄露）。
-2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 132 指令 Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
+2. **四 Crate Workspace 安全与依赖隔离**：`crates/jian-vm`（零依赖）、`crates/jian-core`（仅依赖 `jian-vm`）与根 `jian` CLI 强制 `#![forbid(unsafe_code)]` 且零外部第三方依赖；仅 `crates/jian-jit`（可选 `jit` 特性，承载全量 138 指令 `.jbc` v0.3 Cranelift `0.138` Tier-1 JIT、`--aot` / `object` 纯安全审计、W^X 加载器与 `JitSourceMap`）允许最小 `unsafe` 边界，须强制 `#![deny(unsafe_op_in_unsafe_fn)]` 并逐块及 `unsafe impl` 附 `// SAFETY:` 注释。
 3. **双阶段独立审卷门禁**：严格遵守 `AGENTS.md` §5（设计与测试规格 + 代码与测试均须过 `Gemini Carbon (High)` 独立对抗评审）。
 4. **提交前硬门禁**：
    ```powershell
