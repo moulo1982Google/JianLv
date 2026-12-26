@@ -845,10 +845,23 @@ impl<'a> LayoutBuilder<'a> {
                 }
                 Item::Const(c) => {
                     if c.vis == Visibility::Pub {
+                        let (cty, vbytes) = self
+                            .info
+                            .const_defs
+                            .get(&c.name)
+                            .map(|cd| {
+                                let vb = cd.evaluated.as_ref().map(|v| {
+                                    let mut b = Vec::new();
+                                    crate::types::encode_host_val_canonical(v, &mut b);
+                                    b
+                                });
+                                (cd.ty.clone(), vb)
+                            })
+                            .unwrap_or((Ty::Unit, None));
                         extra.pub_consts.push(ExportedConstAbi {
                             canonical_name: c.name.clone(),
-                            ty: Ty::Unit,
-                            value_bytes: None,
+                            ty: cty,
+                            value_bytes: vbytes,
                         });
                     }
                 }
@@ -1078,10 +1091,23 @@ impl<'a> LayoutBuilder<'a> {
                         }
                     }
                     Item::Const(c) if in_hotfix_pack_scope && c.vis == Visibility::Pub => {
+                        let (cty, vbytes) = self
+                            .info
+                            .const_defs
+                            .get(&key)
+                            .map(|cd| {
+                                let vb = cd.evaluated.as_ref().map(|v| {
+                                    let mut b = Vec::new();
+                                    crate::types::encode_host_val_canonical(v, &mut b);
+                                    b
+                                });
+                                (self.canonicalize_ty(&cd.ty), vb)
+                            })
+                            .unwrap_or((Ty::Unit, None));
                         extra.pub_consts.push(ExportedConstAbi {
                             canonical_name: cname,
-                            ty: Ty::Unit,
-                            value_bytes: None,
+                            ty: cty,
+                            value_bytes: vbytes,
                         });
                     }
                     _ => {}

@@ -15,7 +15,9 @@ use crate::checker_scope::{
 use crate::checker_trait::{
     max_ast_id_in_program, register_builtin_trait_meta, register_builtin_traits, PendingMonoTask,
 };
+use crate::const_eval::{host_val_to_i128, DagModInput};
 use crate::diag::{Diagnostic, Span};
+use crate::embed;
 use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumDef, EnumVariantDef, EnumVariantDefKind,
     FixedLitError, FoldedConst, GenericFnParamDef, IntWidth, IterMethodOp, IterPipeKind,
@@ -23,7 +25,9 @@ use crate::types::{
     StructDef, Ty, TypeInfo, UnitDef, MAX_CONTAINER_CAP, MAX_ENUM_VARIANTS, MAX_FIELDS_PER_RECORD,
     MAX_FIXED_SCALE, MAX_FIXED_STR_CAP, MAX_STACK_TYPE_BYTES,
 };
+use jian_vm::vm::HostVal;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 pub fn check_program(file: &str, prog: &Program) -> Vec<Diagnostic> {
     check_program_with_info(file, prog).0
@@ -53,6 +57,15 @@ pub fn new_builtin_type_info() -> TypeInfo {
 }
 
 pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, TypeInfo) {
+    let base_dir = embed::infer_single_file_base_dir(file);
+    check_program_with_info_and_base_dir(file, prog, base_dir.as_deref())
+}
+
+pub fn check_program_with_info_and_base_dir(
+    file: &str,
+    prog: &Program,
+    base_dir: Option<&Path>,
+) -> (Vec<Diagnostic>, TypeInfo) {
     let mut info = new_builtin_type_info();
     let mut scope = ModuleScope {
         is_multi_module: false,
@@ -98,8 +111,19 @@ pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, 
     }
 
     let mut c = Checker::new(file, info, scope);
+    c.base_dir = base_dir.map(Path::to_path_buf);
     c.diags.extend(import_diags);
     c.collect_module_type_names(prog);
+    let dag_scope = c.scope.clone();
+    let dag_base = c.base_dir.clone();
+    let dag_mods = [DagModInput {
+        mod_id: 0,
+        file: file.to_string(),
+        scope: dag_scope,
+        base_dir: dag_base,
+        program: prog,
+    }];
+    c.run_unified_const_dag(&dag_mods);
     c.collect_module_trait_sigs(prog);
     c.collect_module_sigs(0, prog);
     c.collect_module_derives(0, prog);
@@ -139,6 +163,7 @@ pub(crate) struct CheckCtx<'a> {
     pub(crate) in_pure_predicate: bool,
     pub(crate) in_contract: bool,
     pub(crate) in_sm_guard: bool,
+    pub(crate) in_const_ctx: bool,
     pub(crate) is_async_fn: bool,
     pub(crate) in_slice_for_loop: bool,
     pub(crate) has_temp_view_in_expr: bool,
@@ -189,6 +214,14 @@ pub(crate) struct Checker {
     pub(crate) current_mono_depth: usize,
     pub(crate) mono_queue: VecDeque<PendingMonoTask>,
     pub(crate) enqueued_mono_keys: HashSet<String>,
+    /// Step 3B Phase D：资产嵌入沙盒根目录、单模块累计字节数与统一拓扑 DAG 进度表。
+    pub(crate) base_dir: Option<PathBuf>,
+    pub(crate) mod_embed_bytes: HashMap<usize, usize>,
+    pub(crate) resolved_type_defs: HashSet<String>,
+    pub(crate) derived_type_defs: HashSet<String>,
+    pub(crate) checked_const_fns: HashSet<String>,
+    pub(crate) failed_const_nodes: HashSet<String>,
+    pub(crate) known_fn_keys: HashSet<String>,
 }
 
 pub(crate) fn is_reserved_type_name(name: &str) -> bool {
@@ -255,12 +288,31 @@ impl Checker {
             current_mono_depth: 0,
             mono_queue: VecDeque::new(),
             enqueued_mono_keys: HashSet::new(),
+            base_dir: None,
+            mod_embed_bytes: HashMap::new(),
+            resolved_type_defs: HashSet::new(),
+            derived_type_defs: HashSet::new(),
+            checked_const_fns: HashSet::new(),
+            failed_const_nodes: HashSet::new(),
+            known_fn_keys: HashSet::new(),
         }
     }
 
     pub(crate) fn switch_module(&mut self, file: &str, scope: ModuleScope) {
         self.file = file.to_string();
         self.scope = scope;
+        self.type_names.clear();
+    }
+
+    pub(crate) fn switch_module_with_base(
+        &mut self,
+        file: &str,
+        scope: ModuleScope,
+        base_dir: Option<PathBuf>,
+    ) {
+        self.file = file.to_string();
+        self.scope = scope;
+        self.base_dir = base_dir;
         self.type_names.clear();
     }
 
@@ -561,202 +613,213 @@ impl Checker {
         }
         self.collect_module_trait_names(prog);
         self.collect_module_raw_derives(prog);
+        let cur_mod_id = self.scope.mod_id;
+        self.collect_module_const_names(cur_mod_id, prog);
+    }
+
+    /// 解析单个类型声明（`Struct`/`StateBlock`/`Enum`/`StateMachine`）的字段或变体（供拓扑 DAG 与常规阶段共享）。
+    pub(crate) fn resolve_single_type_def(&mut self, item: &Item) {
+        match item {
+            Item::Struct(s) => {
+                let key = self.scope.canonicalize_local(&s.name);
+                if self.resolved_type_defs.contains(&key) || !self.info.structs.contains_key(&key) {
+                    return;
+                }
+                let mut seen = HashSet::new();
+                let mut fields = Vec::new();
+                let mut field_vis = Vec::new();
+                for f in &s.fields {
+                    if !seen.insert(f.name.clone()) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DUP_FIELD",
+                                "E_DUP_FIELD.msg",
+                                &self.file,
+                                f.span,
+                            )
+                            .with_arg("owner", &s.name)
+                            .with_arg("field", &f.name),
+                        );
+                        continue;
+                    }
+                    if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                        fields.push((f.name.clone(), ty));
+                        field_vis.push(f.vis);
+                    }
+                }
+                if let Some(sd) = self.info.structs.get_mut(&key) {
+                    sd.fields = fields;
+                    sd.field_vis = field_vis;
+                }
+            }
+            Item::StateBlock(sb) => {
+                let key = self.scope.canonicalize_local(&sb.name);
+                if self.resolved_type_defs.contains(&key)
+                    || !self.info.state_blocks.contains_key(&key)
+                {
+                    return;
+                }
+                let mut seen = HashSet::new();
+                let mut fields = Vec::new();
+                let mut field_vis = Vec::new();
+                for f in &sb.fields {
+                    if !seen.insert(f.name.clone()) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DUP_FIELD",
+                                "E_DUP_FIELD.msg",
+                                &self.file,
+                                f.span,
+                            )
+                            .with_arg("owner", &sb.name)
+                            .with_arg("field", &f.name),
+                        );
+                        continue;
+                    }
+                    if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                        fields.push((f.name.clone(), ty));
+                        field_vis.push(f.vis);
+                    }
+                }
+                if let Some(def) = self.info.state_blocks.get_mut(&key) {
+                    def.fields = fields;
+                    def.field_vis = field_vis;
+                }
+            }
+            Item::Enum(e) => {
+                let key = self.scope.canonicalize_local(&e.name);
+                if self.resolved_type_defs.contains(&key) || !self.info.enums.contains_key(&key) {
+                    return;
+                }
+                let mut seen_v = HashSet::new();
+                let mut variants = Vec::new();
+                for v in &e.variants {
+                    if !seen_v.insert(v.name.clone()) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DUP_VARIANT",
+                                "E_DUP_VARIANT.msg",
+                                &self.file,
+                                v.span,
+                            )
+                            .with_arg("enum_name", &e.name)
+                            .with_arg("variant", &v.name),
+                        );
+                        continue;
+                    }
+                    let kind = match &v.kind {
+                        EnumVariantKind::Unit => EnumVariantDefKind::Unit,
+                        EnumVariantKind::Tuple(tys) => {
+                            let mut resolved = Vec::new();
+                            for tr in tys {
+                                if let Some(t) =
+                                    self.resolve_type(tr, tr.span_opt().unwrap_or(v.span), false)
+                                {
+                                    resolved.push(t);
+                                }
+                            }
+                            EnumVariantDefKind::Tuple(resolved)
+                        }
+                        EnumVariantKind::Struct(fs) => {
+                            let mut seen_f = HashSet::new();
+                            let mut rfields = Vec::new();
+                            for f in fs {
+                                if !seen_f.insert(f.name.clone()) {
+                                    self.diags.push(
+                                        Diagnostic::error_key(
+                                            "E_DUP_FIELD",
+                                            "E_DUP_FIELD.msg",
+                                            &self.file,
+                                            f.span,
+                                        )
+                                        .with_arg("owner", format!("{}::{}", e.name, v.name))
+                                        .with_arg("field", &f.name),
+                                    );
+                                    continue;
+                                }
+                                if let Some(t) = self.resolve_type(&f.ty, f.span, false) {
+                                    rfields.push((f.name.clone(), t));
+                                }
+                            }
+                            EnumVariantDefKind::Struct(rfields)
+                        }
+                    };
+                    variants.push(EnumVariantDef {
+                        name: v.name.clone(),
+                        kind,
+                    });
+                }
+                if let Some(ed) = self.info.enums.get_mut(&key) {
+                    ed.variants = variants;
+                }
+            }
+            Item::StateMachine(sm) => {
+                let key = self.scope.canonicalize_local(&sm.name);
+                if self.resolved_type_defs.contains(&key)
+                    || !self.info.state_machines.contains_key(&key)
+                {
+                    return;
+                }
+                let mut st_defs = Vec::new();
+                let mut seen_states = HashSet::new();
+                for s in &sm.states {
+                    if !seen_states.insert(s.name.clone()) {
+                        continue;
+                    }
+                    let mut flds_vec = Vec::new();
+                    let mut flds_map = HashMap::new();
+                    let mut seen_f = HashSet::new();
+                    for f in &s.fields {
+                        if !seen_f.insert(f.name.clone()) {
+                            continue;
+                        }
+                        if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                            flds_map.insert(f.name.clone(), ty.clone());
+                            flds_vec.push((f.name.clone(), ty));
+                        }
+                    }
+                    self.info
+                        .sm_state_fields
+                        .insert((key.clone(), s.name.clone()), flds_map);
+                    st_defs.push((s.name.clone(), flds_vec, s.is_terminal));
+                }
+                let mut ev_defs = Vec::new();
+                let mut seen_evs = HashSet::new();
+                for ev in &sm.events {
+                    if !seen_evs.insert(ev.name.clone()) {
+                        continue;
+                    }
+                    let mut flds_vec = Vec::new();
+                    let mut flds_map = HashMap::new();
+                    let mut seen_f = HashSet::new();
+                    for f in &ev.fields {
+                        if !seen_f.insert(f.name.clone()) {
+                            continue;
+                        }
+                        if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
+                            flds_map.insert(f.name.clone(), ty.clone());
+                            flds_vec.push((f.name.clone(), ty));
+                        }
+                    }
+                    self.info
+                        .sm_event_fields
+                        .insert((key.clone(), ev.name.clone()), flds_map);
+                    ev_defs.push((ev.name.clone(), flds_vec));
+                }
+                if let Some(sm_def) = self.info.state_machines.get_mut(&key) {
+                    sm_def.states = st_defs;
+                    sm_def.events = ev_defs;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 阶段 1b：解析当前模块的 `struct`/`state`/`enum`/`state machine`/`effect`/`fn` 签名。
     pub(crate) fn collect_module_sigs(&mut self, mod_id: usize, prog: &Program) {
-        // 1. 填充 struct / state / enum / state machine 字段类型
+        // 1. 填充尚未经拓扑 DAG 解析的 struct / state / enum / state machine 字段类型
         for item in &prog.items {
-            match item {
-                Item::Struct(s) => {
-                    let key = self.scope.canonicalize_local(&s.name);
-                    if !self.info.structs.contains_key(&key) {
-                        continue;
-                    }
-                    let mut seen = HashSet::new();
-                    let mut fields = Vec::new();
-                    let mut field_vis = Vec::new();
-                    for f in &s.fields {
-                        if !seen.insert(f.name.clone()) {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_DUP_FIELD",
-                                    "E_DUP_FIELD.msg",
-                                    &self.file,
-                                    f.span,
-                                )
-                                .with_arg("owner", &s.name)
-                                .with_arg("field", &f.name),
-                            );
-                            continue;
-                        }
-                        if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
-                            fields.push((f.name.clone(), ty));
-                            field_vis.push(f.vis);
-                        }
-                    }
-                    if let Some(sd) = self.info.structs.get_mut(&key) {
-                        sd.fields = fields;
-                        sd.field_vis = field_vis;
-                    }
-                }
-                Item::StateBlock(sb) => {
-                    let key = self.scope.canonicalize_local(&sb.name);
-                    if !self.info.state_blocks.contains_key(&key) {
-                        continue;
-                    }
-                    let mut seen = HashSet::new();
-                    let mut fields = Vec::new();
-                    let mut field_vis = Vec::new();
-                    for f in &sb.fields {
-                        if !seen.insert(f.name.clone()) {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_DUP_FIELD",
-                                    "E_DUP_FIELD.msg",
-                                    &self.file,
-                                    f.span,
-                                )
-                                .with_arg("owner", &sb.name)
-                                .with_arg("field", &f.name),
-                            );
-                            continue;
-                        }
-                        if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
-                            fields.push((f.name.clone(), ty));
-                            field_vis.push(f.vis);
-                        }
-                    }
-                    if let Some(def) = self.info.state_blocks.get_mut(&key) {
-                        def.fields = fields;
-                        def.field_vis = field_vis;
-                    }
-                }
-                Item::Enum(e) => {
-                    let key = self.scope.canonicalize_local(&e.name);
-                    if !self.info.enums.contains_key(&key) {
-                        continue;
-                    }
-                    let mut seen_v = HashSet::new();
-                    let mut variants = Vec::new();
-                    for v in &e.variants {
-                        if !seen_v.insert(v.name.clone()) {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_DUP_VARIANT",
-                                    "E_DUP_VARIANT.msg",
-                                    &self.file,
-                                    v.span,
-                                )
-                                .with_arg("enum_name", &e.name)
-                                .with_arg("variant", &v.name),
-                            );
-                            continue;
-                        }
-                        let kind = match &v.kind {
-                            EnumVariantKind::Unit => EnumVariantDefKind::Unit,
-                            EnumVariantKind::Tuple(tys) => {
-                                let mut resolved = Vec::new();
-                                for tr in tys {
-                                    if let Some(t) =
-                                        self.resolve_type(tr, tr.span_opt().unwrap_or(v.span), false)
-                                    {
-                                        resolved.push(t);
-                                    }
-                                }
-                                EnumVariantDefKind::Tuple(resolved)
-                            }
-                            EnumVariantKind::Struct(fs) => {
-                                let mut seen_f = HashSet::new();
-                                let mut rfields = Vec::new();
-                                for f in fs {
-                                    if !seen_f.insert(f.name.clone()) {
-                                        self.diags.push(
-                                            Diagnostic::error_key(
-                                                "E_DUP_FIELD",
-                                                "E_DUP_FIELD.msg",
-                                                &self.file,
-                                                f.span,
-                                            )
-                                            .with_arg("owner", format!("{}::{}", e.name, v.name))
-                                            .with_arg("field", &f.name),
-                                        );
-                                        continue;
-                                    }
-                                    if let Some(t) = self.resolve_type(&f.ty, f.span, false) {
-                                        rfields.push((f.name.clone(), t));
-                                    }
-                                }
-                                EnumVariantDefKind::Struct(rfields)
-                            }
-                        };
-                        variants.push(EnumVariantDef {
-                            name: v.name.clone(),
-                            kind,
-                        });
-                    }
-                    if let Some(ed) = self.info.enums.get_mut(&key) {
-                        ed.variants = variants;
-                    }
-                }
-                Item::StateMachine(sm) => {
-                    let key = self.scope.canonicalize_local(&sm.name);
-                    if !self.info.state_machines.contains_key(&key) {
-                        continue;
-                    }
-                    let mut st_defs = Vec::new();
-                    let mut seen_states = HashSet::new();
-                    for s in &sm.states {
-                        if !seen_states.insert(s.name.clone()) {
-                            continue;
-                        }
-                        let mut flds_vec = Vec::new();
-                        let mut flds_map = HashMap::new();
-                        let mut seen_f = HashSet::new();
-                        for f in &s.fields {
-                            if !seen_f.insert(f.name.clone()) {
-                                continue;
-                            }
-                            if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
-                                flds_map.insert(f.name.clone(), ty.clone());
-                                flds_vec.push((f.name.clone(), ty));
-                            }
-                        }
-                        self.info
-                            .sm_state_fields
-                            .insert((key.clone(), s.name.clone()), flds_map);
-                        st_defs.push((s.name.clone(), flds_vec, s.is_terminal));
-                    }
-                    let mut ev_defs = Vec::new();
-                    let mut seen_evs = HashSet::new();
-                    for ev in &sm.events {
-                        if !seen_evs.insert(ev.name.clone()) {
-                            continue;
-                        }
-                        let mut flds_vec = Vec::new();
-                        let mut flds_map = HashMap::new();
-                        let mut seen_f = HashSet::new();
-                        for f in &ev.fields {
-                            if !seen_f.insert(f.name.clone()) {
-                                continue;
-                            }
-                            if let Some(ty) = self.resolve_type(&f.ty, f.span, false) {
-                                flds_map.insert(f.name.clone(), ty.clone());
-                                flds_vec.push((f.name.clone(), ty));
-                            }
-                        }
-                        self.info
-                            .sm_event_fields
-                            .insert((key.clone(), ev.name.clone()), flds_map);
-                        ev_defs.push((ev.name.clone(), flds_vec));
-                    }
-                    if let Some(sm_def) = self.info.state_machines.get_mut(&key) {
-                        sm_def.states = st_defs;
-                        sm_def.events = ev_defs;
-                    }
-                }
-                _ => {}
-            }
+            self.resolve_single_type_def(item);
         }
 
         // 2a. 填充全部 effect 方法签名（名称占位已在阶段 1a 预注册，确保 trait/fn 前向引用零顺序依赖）
@@ -817,11 +880,11 @@ impl Checker {
             }
         }
 
-        // 2b. 收集全部函数签名、`reads [...]` 与 `uses [...]`（含泛型函数、高危效应与重复校验）
+        // 2b. 收集全部函数签名、`reads [...]` 与 `uses [...]`（含泛型函数、高危效应与重复校验；已由拓扑 DAG 注册的 `const fn` 跳过防误报重复）
+        let mut seen_fn_names = HashSet::new();
         for (item_idx, item) in prog.items.iter().enumerate() {
             if let Item::Fn(f) = item {
-                let key = self.scope.canonicalize_local(&f.name);
-                if self.info.fn_sigs.contains_key(&key) {
+                if !seen_fn_names.insert(f.name.clone()) {
                     self.diags.push(
                         Diagnostic::error_key("E_DUP_FN", "E_DUP_FN.msg", &self.file, f.span)
                             .with_arg("name", &f.name)
@@ -829,156 +892,169 @@ impl Checker {
                     );
                     continue;
                 }
-                if !f.type_params.is_empty() {
-                    let _ = self.collect_generic_fn_sig(mod_id, item_idx, f, &key);
+                let key = self.scope.canonicalize_local(&f.name);
+                if f.is_const && f.type_params.is_empty() && self.info.fn_sigs.contains_key(&key) {
                     continue;
                 }
-                if f.is_async {
-                    self.info.fn_async.insert(key.clone());
-                    if self.scope.module_kind == ModuleKind::State {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_ASYNC_IN_STATE_MODULE",
-                                "E_ASYNC_IN_STATE_MODULE.msg",
-                                &self.file,
-                                f.span,
-                            )
-                            .with_arg("context", &f.name),
-                        );
-                    }
-                    if f.name == "sleep" {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_ASYNC_FORBIDDEN_SLEEP",
-                                "E_ASYNC_FORBIDDEN_SLEEP.msg",
-                                &self.file,
-                                f.span,
-                            )
-                            .with_arg("target", &f.name),
-                        );
-                    }
-                    for (rpath, rsp) in &f.reads {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_AWAIT_HOLDING_VIEW_OR_SLICE",
-                                "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
-                                &self.file,
-                                *rsp,
-                            )
-                            .with_arg("name", rpath.join("::")),
-                        );
-                    }
-                }
-                // 先解析 `reads [...]`
-                let mut reads_vec = Vec::new();
-                let mut reads_set = HashSet::new();
-                for (rpath, rsp) in &f.reads {
-                    if let Some(skey) = self.resolve_state_block_path(rpath, *rsp) {
-                        if !reads_set.insert(skey.clone()) {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_DUP_READS_STATE",
-                                    "E_DUP_READS_STATE.msg",
-                                    &self.file,
-                                    *rsp,
-                                )
-                                .with_arg("fn_name", &f.name)
-                                .with_arg("state", self.display_key(&skey)),
-                            );
-                        } else {
-                            reads_vec.push(skey);
-                        }
-                    }
-                }
-                self.info.fn_reads.insert(key.clone(), reads_vec);
-
-                let mut p_tys = Vec::new();
-                for p in &f.params {
-                    let ty = self
-                        .resolve_type(&p.ty, p.span, false)
-                        .unwrap_or(Ty::i64());
-                    self.check_local_view_type(&ty, p.span);
-                    self.check_hotfix_no_direct_state_value(&ty, p.span);
-                    if let Ty::StateView(ref skey) = ty {
-                        if !reads_set.contains(skey) {
-                            let dn = self.display_key(skey);
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_READS_VIOLATION",
-                                    "E_READS_VIOLATION.direct.msg",
-                                    &self.file,
-                                    p.span,
-                                )
-                                .with_arg("context", &f.name)
-                                .with_arg("state", &dn)
-                                .with_hint_key("E_READS_VIOLATION.hint"),
-                            );
-                        }
-                    }
-                    if f.is_async && self.type_contains_view(&ty) {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_AWAIT_HOLDING_VIEW_OR_SLICE",
-                                "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
-                                &self.file,
-                                p.span,
-                            )
-                            .with_arg("name", &p.name),
-                        );
-                    }
-                    p_tys.push(ty);
-                }
-                let ret_ty = self
-                    .resolve_type(&f.ret_ty, f.span, false)
-                    .unwrap_or(Ty::Unit);
-                self.check_no_view_escape(&ret_ty, f.span);
-                self.check_hotfix_no_direct_state_value(&ret_ty, f.span);
-
-                let mut effs = Vec::new();
-                let mut effs_seen = HashSet::new();
-                for (epath, esp) in &f.effects {
-                    let before_diags = self.diags.len();
-                    let Some(ekey) = self.resolve_effect_path(epath, *esp) else {
-                        // 若解析阶段未产出更精确可见性/导入错误，则报未知效应
-                        if self.diags.len() == before_diags {
-                            let raw = epath.join("::");
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_UNKNOWN_EFFECT",
-                                    "E_UNKNOWN_EFFECT.uses.msg",
-                                    &self.file,
-                                    *esp,
-                                )
-                                .with_arg("fn_name", &f.name)
-                                .with_arg("effect", &raw)
-                                .with_symbol(&raw)
-                                .with_hint_key("E_UNKNOWN_EFFECT.uses.hint"),
-                            );
-                        }
-                        continue;
-                    };
-                    self.check_hotfix_effect_allowed(&ekey, *esp);
-                    if !effs_seen.insert(ekey.clone()) {
-                        let raw = epath.join("::");
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_DUP_USES_EFFECT",
-                                "E_DUP_USES_EFFECT.msg",
-                                &self.file,
-                                *esp,
-                            )
-                            .with_arg("fn_name", &f.name)
-                            .with_arg("effect", &raw)
-                            .with_symbol(&raw)
-                            .with_hint_key("E_DUP_USES_EFFECT.hint"),
-                        );
-                    } else {
-                        effs.push(ekey);
-                    }
-                }
-                self.info.fn_sigs.insert(key, (p_tys, ret_ty, effs));
+                self.collect_single_fn_sig(mod_id, item_idx, f);
             }
         }
+    }
+
+    /// 收集单个函数的签名、`reads [...]` 与 `uses [...]`（供统一拓扑 DAG 与常规阶段共享）。
+    pub(crate) fn collect_single_fn_sig(&mut self, mod_id: usize, item_idx: usize, f: &FnDecl) {
+        let key = self.scope.canonicalize_local(&f.name);
+        if self.info.fn_sigs.contains_key(&key) {
+            return;
+        }
+        if !f.type_params.is_empty() {
+            let _ = self.collect_generic_fn_sig(mod_id, item_idx, f, &key);
+            return;
+        }
+        if f.is_async {
+            self.info.fn_async.insert(key.clone());
+            if self.scope.module_kind == ModuleKind::State {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_IN_STATE_MODULE",
+                        "E_ASYNC_IN_STATE_MODULE.msg",
+                        &self.file,
+                        f.span,
+                    )
+                    .with_arg("context", &f.name),
+                );
+            }
+            if f.name == "sleep" {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_ASYNC_FORBIDDEN_SLEEP",
+                        "E_ASYNC_FORBIDDEN_SLEEP.msg",
+                        &self.file,
+                        f.span,
+                    )
+                    .with_arg("target", &f.name),
+                );
+            }
+            for (rpath, rsp) in &f.reads {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                        "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                        &self.file,
+                        *rsp,
+                    )
+                    .with_arg("name", rpath.join("::")),
+                );
+            }
+        }
+        // 先解析 `reads [...]`
+        let mut reads_vec = Vec::new();
+        let mut reads_set = HashSet::new();
+        for (rpath, rsp) in &f.reads {
+            if let Some(skey) = self.resolve_state_block_path(rpath, *rsp) {
+                if !reads_set.insert(skey.clone()) {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_DUP_READS_STATE",
+                            "E_DUP_READS_STATE.msg",
+                            &self.file,
+                            *rsp,
+                        )
+                        .with_arg("fn_name", &f.name)
+                        .with_arg("state", self.display_key(&skey)),
+                    );
+                } else {
+                    reads_vec.push(skey);
+                }
+            }
+        }
+        self.info.fn_reads.insert(key.clone(), reads_vec);
+
+        let mut p_tys = Vec::new();
+        for p in &f.params {
+            let ty = self
+                .resolve_type(&p.ty, p.span, false)
+                .unwrap_or(Ty::i64());
+            self.check_local_view_type(&ty, p.span);
+            self.check_hotfix_no_direct_state_value(&ty, p.span);
+            if let Ty::StateView(ref skey) = ty {
+                if !reads_set.contains(skey) {
+                    let dn = self.display_key(skey);
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_READS_VIOLATION",
+                            "E_READS_VIOLATION.direct.msg",
+                            &self.file,
+                            p.span,
+                        )
+                        .with_arg("context", &f.name)
+                        .with_arg("state", &dn)
+                        .with_hint_key("E_READS_VIOLATION.hint"),
+                    );
+                }
+            }
+            if f.is_async && self.type_contains_view(&ty) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_AWAIT_HOLDING_VIEW_OR_SLICE",
+                        "E_AWAIT_HOLDING_VIEW_OR_SLICE.msg",
+                        &self.file,
+                        p.span,
+                    )
+                    .with_arg("name", &p.name),
+                );
+            }
+            p_tys.push(ty);
+        }
+        let ret_ty = self
+            .resolve_type(&f.ret_ty, f.span, false)
+            .unwrap_or(Ty::Unit);
+        self.check_no_view_escape(&ret_ty, f.span);
+        self.check_hotfix_no_direct_state_value(&ret_ty, f.span);
+
+        let mut effs = Vec::new();
+        let mut effs_seen = HashSet::new();
+        for (epath, esp) in &f.effects {
+            let before_diags = self.diags.len();
+            let Some(ekey) = self.resolve_effect_path(epath, *esp) else {
+                // 若解析阶段未产出更精确可见性/导入错误，则报未知效应
+                if self.diags.len() == before_diags {
+                    let raw = epath.join("::");
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_UNKNOWN_EFFECT",
+                            "E_UNKNOWN_EFFECT.uses.msg",
+                            &self.file,
+                            *esp,
+                        )
+                        .with_arg("fn_name", &f.name)
+                        .with_arg("effect", &raw)
+                        .with_symbol(&raw)
+                        .with_hint_key("E_UNKNOWN_EFFECT.uses.hint"),
+                    );
+                }
+                continue;
+            };
+            self.check_hotfix_effect_allowed(&ekey, *esp);
+            if !effs_seen.insert(ekey.clone()) {
+                let raw = epath.join("::");
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_DUP_USES_EFFECT",
+                        "E_DUP_USES_EFFECT.msg",
+                        &self.file,
+                        *esp,
+                    )
+                    .with_arg("fn_name", &f.name)
+                    .with_arg("effect", &raw)
+                    .with_symbol(&raw)
+                    .with_hint_key("E_DUP_USES_EFFECT.hint"),
+                );
+            } else {
+                effs.push(ekey);
+            }
+        }
+        self.info.fn_sigs.insert(key, (p_tys, ret_ty, effs));
     }
 
     /// 阶段 1c：待所有类型签名填满后，统一校验非逃逸视图禁止入字段、冷态零堆穿透、复合 `MoveLinear` 禁进容器、递归环与 256KB 栈上限。
@@ -1241,7 +1317,13 @@ impl Checker {
     pub(crate) fn check_module_bodies(&mut self, prog: &Program) {
         for item in &prog.items {
             match item {
-                Item::Fn(f) => self.check_fn(f),
+                Item::Fn(f) => {
+                    let key = self.scope.canonicalize_local(&f.name);
+                    if self.checked_const_fns.contains(&key) {
+                        continue;
+                    }
+                    self.check_fn(f);
+                }
                 Item::StateMachine(sm) => self.check_state_machine(sm),
                 _ => {}
             }
@@ -1629,7 +1711,75 @@ impl Checker {
                 }
                 Some(val)
             }
-            ScalarBoundKind::Dec { .. } | ScalarBoundKind::ConstPath(_) => {
+            ScalarBoundKind::ConstPath(segs) => {
+                let before = self.diags.len();
+                if let Some((const_key, SymKind::Const)) = self.resolve_symbol_head(segs, bound.span)
+                {
+                    if self.failed_const_nodes.contains(&const_key) {
+                        return None;
+                    }
+                    if let Some(raw_val) = self.extract_const_int_i128(&const_key, width) {
+                        let val = if bound.neg {
+                            let Some(neg_v) = raw_val.checked_neg() else {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_INT_LITERAL_RANGE",
+                                        "E_INT_LITERAL_RANGE.msg",
+                                        &self.file,
+                                        bound.span,
+                                    )
+                                    .with_arg("val", bound.to_string())
+                                    .with_arg("ty", width.jian_name()),
+                                );
+                                return None;
+                            };
+                            neg_v
+                        } else {
+                            raw_val
+                        };
+                        let (lo, hi) = width.bounds_i128();
+                        if val < lo || val > hi {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_INT_LITERAL_RANGE",
+                                    "E_INT_LITERAL_RANGE.msg",
+                                    &self.file,
+                                    bound.span,
+                                )
+                                .with_arg("val", val.to_string())
+                                .with_arg("ty", width.jian_name()),
+                            );
+                            return None;
+                        }
+                        self.info.resolved_pattern_consts.insert(
+                            (self.file.clone(), bound.span.line, bound.span.col, bound.span.end_col),
+                            (
+                                Ty::Int {
+                                    width,
+                                    range: None,
+                                },
+                                HostVal::I128(val),
+                            ),
+                        );
+                        return Some(val);
+                    }
+                } else if self.diags.len() > before {
+                    return None;
+                }
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_TYPE_MISMATCH",
+                        "E_TYPE_MISMATCH.assign.msg",
+                        &self.file,
+                        bound.span,
+                    )
+                    .with_arg("context", "range bound")
+                    .with_arg("expected", width.jian_name())
+                    .with_arg("found", bound.to_string()),
+                );
+                None
+            }
+            ScalarBoundKind::Dec { .. } => {
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_TYPE_MISMATCH",
@@ -1704,7 +1854,48 @@ impl Checker {
                     }
                 }
             },
-            ScalarBoundKind::ConstPath(_) => {
+            ScalarBoundKind::ConstPath(segs) => {
+                let before = self.diags.len();
+                if let Some((const_key, SymKind::Const)) = self.resolve_symbol_head(segs, bound.span)
+                {
+                    if self.failed_const_nodes.contains(&const_key) {
+                        return None;
+                    }
+                    if let Some(raw_val) = self.extract_const_fixed_i64(&const_key, &unit.name) {
+                        let val = if bound.neg {
+                            let Some(neg_v) = raw_val.checked_neg() else {
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_FIXED_OVERFLOW",
+                                        "E_FIXED_OVERFLOW.msg",
+                                        &self.file,
+                                        bound.span,
+                                    )
+                                    .with_arg("val", bound.to_string())
+                                    .with_arg("unit", &unit.name),
+                                );
+                                return None;
+                            };
+                            neg_v
+                        } else {
+                            raw_val
+                        };
+                        self.info.resolved_pattern_consts.insert(
+                            (self.file.clone(), bound.span.line, bound.span.col, bound.span.end_col),
+                            (
+                                Ty::Fixed {
+                                    name: unit.name.clone(),
+                                    scale: unit.scale,
+                                    range: None,
+                                },
+                                HostVal::I64(val),
+                            ),
+                        );
+                        return Some(val);
+                    }
+                } else if self.diags.len() > before {
+                    return None;
+                }
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_TYPE_MISMATCH",
@@ -2125,6 +2316,10 @@ impl Checker {
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
+        self.check_fn_with_const_mode(f, f.is_const);
+    }
+
+    pub(crate) fn check_fn_with_const_mode(&mut self, f: &FnDecl, in_const_ctx: bool) {
         let fn_key = self.scope.canonicalize_local(&f.name);
         let (param_tys, ret_ty, eff_list) = self
             .info
@@ -2144,7 +2339,15 @@ impl Checker {
                     .collect();
             }
         }
-        self.check_fn_with_explicit_sig(f, &fn_key, &param_tys, &ret_ty, &reads_list, &eff_list);
+        self.check_fn_with_explicit_sig_const(
+            f,
+            &fn_key,
+            &param_tys,
+            &ret_ty,
+            &reads_list,
+            &eff_list,
+            in_const_ctx,
+        );
         if is_generic {
             self.current_type_params.clear();
         }
@@ -2153,11 +2356,27 @@ impl Checker {
     pub(crate) fn check_fn_with_explicit_sig(
         &mut self,
         f: &FnDecl,
+        fn_key: &str,
+        param_tys: &[Ty],
+        ret_ty: &Ty,
+        reads_list: &[String],
+        eff_list: &[String],
+    ) {
+        self.check_fn_with_explicit_sig_const(
+            f, fn_key, param_tys, ret_ty, reads_list, eff_list, f.is_const,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_fn_with_explicit_sig_const(
+        &mut self,
+        f: &FnDecl,
         _fn_key: &str,
         param_tys: &[Ty],
         ret_ty: &Ty,
         reads_list: &[String],
         eff_list: &[String],
+        in_const_ctx: bool,
     ) {
         self.rebound_slice_roots.clear();
         self.move_states.clear();
@@ -2200,6 +2419,7 @@ impl Checker {
         let mut env: HashMap<String, VarEntry> = HashMap::new();
         let mut init_active_slices: HashMap<usize, (String, ViewKind, SliceRoots)> = HashMap::new();
         for (p, ty) in f.params.iter().zip(param_tys.iter().cloned()) {
+            self.check_not_shadowing_const(&p.name, p.span);
             let vid = self.alloc_var_id();
             let roots = if let Some(vk) = self.type_view_kind(&ty) {
                 let r = vec![(vid, p.name.clone(), 0)];
@@ -2255,6 +2475,7 @@ impl Checker {
             in_pure_predicate: true,
             in_contract: true,
             in_sm_guard: false,
+            in_const_ctx,
             is_async_fn: false,
             in_slice_for_loop: false,
             has_temp_view_in_expr: false,
@@ -2340,6 +2561,7 @@ impl Checker {
             in_pure_predicate: false,
             in_contract: false,
             in_sm_guard: false,
+            in_const_ctx,
             is_async_fn: f.is_async,
             in_slice_for_loop: false,
             has_temp_view_in_expr: false,
@@ -2456,6 +2678,7 @@ impl Checker {
                         val_ty_opt = Some(vty);
                     }
                     if let Some(vname) = name {
+                        self.check_not_shadowing_const(vname, *span);
                         if let Some(rty) = resolved_ty {
                             let vid = self.alloc_var_id();
                             self.move_states.insert(vid, MoveState::Live);
@@ -2662,6 +2885,7 @@ impl Checker {
                     loop_ctx.future_reads.extend(loop_body_reads);
                     let mut loop_env = env.clone();
                     if let Some(vname) = var {
+                        self.check_not_shadowing_const(vname, *span);
                         let vid = self.alloc_var_id();
                         self.move_states.insert(vid, MoveState::Live);
                         loop_env.insert(
@@ -2806,6 +3030,7 @@ impl Checker {
 
                     let mut loop_env = env.clone();
                     if let Some(vname) = var {
+                        self.check_not_shadowing_const(vname, *span);
                         let vid = self.alloc_var_id();
                         self.move_states.insert(vid, MoveState::Live);
                         loop_env.insert(
@@ -4199,17 +4424,23 @@ impl Checker {
                     Some((entry.ty, roots))
                 }
                 None => {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_UNKNOWN_IDENT",
-                            "E_UNKNOWN_IDENT.msg",
-                            &self.file,
-                            expr.span,
-                        )
-                        .with_arg("name", name)
-                        .with_symbol(name),
-                    );
-                    None
+                    if let Some(ty) =
+                        self.try_resolve_const_value_ref(expr.id, std::slice::from_ref(name), expr.span)
+                    {
+                        Some((ty, vec![]))
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_UNKNOWN_IDENT",
+                                "E_UNKNOWN_IDENT.msg",
+                                &self.file,
+                                expr.span,
+                            )
+                            .with_arg("name", name)
+                            .with_symbol(name),
+                        );
+                        None
+                    }
                 }
             },
             ExprKind::StateField { field } => {
@@ -4762,7 +4993,17 @@ impl Checker {
             }
             ExprKind::Block(blk) => self.check_value_block(blk, env, ctx, expected),
             ExprKind::Await { call } => {
-                if ctx.state_fields.is_some() {
+                if ctx.in_const_ctx {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_CONST_FN_ASYNC_FORBIDDEN",
+                            "E_CONST_FN_ASYNC_FORBIDDEN.msg",
+                            &self.file,
+                            expr.span,
+                        )
+                        .with_arg("name", &ctx.fn_name),
+                    );
+                } else if ctx.state_fields.is_some() {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_ASYNC_IN_STATE_MODULE",
@@ -4858,10 +5099,29 @@ impl Checker {
                 }
             },
             ExprKind::Format { args } => self.check_format_expr(expr.id, args, expr.span, env, ctx),
-            ExprKind::EmbedBytes { .. } | ExprKind::EmbedStr { .. } => None,
+            ExprKind::EmbedBytes { args } => {
+                self.check_embed_expr(expr.id, args, false, expr.span)
+            }
+            ExprKind::EmbedStr { args } => self.check_embed_expr(expr.id, args, true, expr.span),
         };
 
         if let Some((ref ty, _)) = res {
+            if ctx.in_const_ctx
+                && !matches!(expr.kind, ExprKind::Ident(_))
+                && (ty.contains_state_or_sm(self.tables())
+                    || matches!(ty.strip_refinement(), Ty::StateView(_)))
+            {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_CONST_FN_FORBIDDEN_CONSTRUCT",
+                        "E_CONST_FN_FORBIDDEN_CONSTRUCT.msg",
+                        &self.file,
+                        expr.span,
+                    )
+                    .with_arg("context", &ctx.fn_name)
+                    .with_arg("detail", format!("cold state / state machine value '{}'", self.fmt_ty(ty))),
+                );
+            }
             if ctx.is_async_fn
                 && !matches!(expr.kind, ExprKind::Ident(_))
                 && ty.contains_state_or_sm(self.tables())
@@ -4893,6 +5153,20 @@ impl Checker {
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
     ) -> ExprCheckRes {
+        // 00. 常量上下文仅允许调用 `const fn`（须先于 `fn_sigs` 查找，确保 DAG 阶段能精准识别尚未收集签名的普通函数）
+        if ctx.in_const_ctx && !self.info.const_fns.contains(fn_key) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_CONST_CALL_NON_CONST",
+                    "E_CONST_CALL_NON_CONST.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("callee", display_callee),
+            );
+            return None;
+        }
         let Some((param_tys, ret_ty, effs)) = self.info.fn_sigs.get(fn_key).cloned() else {
             self.diags.push(
                 Diagnostic::error_key("E_UNKNOWN_FN", "E_UNKNOWN_FN.msg", &self.file, span)
@@ -5318,6 +5592,18 @@ impl Checker {
     ) -> ExprCheckRes {
         // 1. 识别 `Effect.method(...)` 或 `alias::Effect.method(...)` 副作用调用
         if let Some(eff_key) = self.try_resolve_effect_receiver(receiver, env) {
+            if ctx.in_const_ctx {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_CONST_FN_FORBIDDEN_CONSTRUCT",
+                        "E_CONST_FN_FORBIDDEN_CONSTRUCT.msg",
+                        &self.file,
+                        span,
+                    )
+                    .with_arg("context", &ctx.fn_name)
+                    .with_arg("detail", format!("effect call '{}.{method}'", self.display_key(&eff_key))),
+                );
+            }
             self.info.effect_calls.insert(expr_id);
             self.info
                 .resolved_effect_calls
@@ -6144,6 +6430,15 @@ impl Checker {
         if let Some(res) = self.try_check_bytes_len_path_value(expr_id, path, type_args, span) {
             return res;
         }
+        if type_args.is_empty() {
+            let before = self.diags.len();
+            if let Some(ty) = self.try_resolve_const_value_ref(expr_id, path, span) {
+                return Some((ty, vec![]));
+            }
+            if self.diags.len() > before {
+                return None;
+            }
+        }
         if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
             let inner = if !type_args.is_empty() {
                 match type_args {
@@ -6552,25 +6847,10 @@ impl Checker {
         // 5. FixedStr<N>::empty() / from_str(Str) / from_ascii(Slice<U8>)
         if path.len() == 2 && path[0] == "FixedStr" {
             let cap_opt = if !type_args.is_empty() {
-                match type_args {
-                    [PathArg::ConstCap(ConstCap::Lit(n, csp))] => {
-                        if *n == 0 || *n > MAX_FIXED_STR_CAP as u128 {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_INVALID_CAPACITY",
-                                    "E_INVALID_CAPACITY.msg",
-                                    &self.file,
-                                    *csp,
-                                )
-                                .with_arg("kind", "FixedStr")
-                                .with_arg("cap", n.to_string())
-                                .with_arg("max", MAX_FIXED_STR_CAP.to_string()),
-                            );
-                            return None;
-                        }
-                        Some(*n as usize)
-                    }
-                    _ => {
+                if let [arg0] = type_args {
+                    if let Some(cap_node) = self.path_arg_as_const_cap(arg0) {
+                        Some(self.resolve_const_cap(&cap_node, "FixedStr", MAX_FIXED_STR_CAP)?)
+                    } else {
                         self.emit_invalid_path_type_args(
                             "FixedStr",
                             "FixedStr<N>",
@@ -6579,6 +6859,14 @@ impl Checker {
                         );
                         return None;
                     }
+                } else {
+                    self.emit_invalid_path_type_args(
+                        "FixedStr",
+                        "FixedStr<N>",
+                        type_args.len(),
+                        span,
+                    );
+                    return None;
                 }
             } else if let Some(Ty::FixedStr(n)) = expected {
                 Some(*n)
@@ -6659,26 +6947,13 @@ impl Checker {
         // 6. RingBuf<T, N>::new()
         if path.len() == 2 && path[0] == "RingBuf" && member == "new" {
             let (elem_ty, cap) = if !type_args.is_empty() {
-                match type_args {
-                    [PathArg::Type(tr), PathArg::ConstCap(ConstCap::Lit(n, csp))] => {
-                        if *n == 0 || *n > MAX_CONTAINER_CAP as u128 {
-                            self.diags.push(
-                                Diagnostic::error_key(
-                                    "E_INVALID_CAPACITY",
-                                    "E_INVALID_CAPACITY.msg",
-                                    &self.file,
-                                    *csp,
-                                )
-                                .with_arg("kind", "RingBuf")
-                                .with_arg("cap", n.to_string())
-                                .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                            );
-                            return None;
-                        }
-                        let et = self.resolve_type(tr, *csp, true)?;
-                        (et, *n as usize)
-                    }
-                    _ => {
+                if let [PathArg::Type(tr), cap_arg] = type_args {
+                    if let Some(cap_node) = self.path_arg_as_const_cap(cap_arg) {
+                        let cap_val =
+                            self.resolve_const_cap(&cap_node, "RingBuf", MAX_CONTAINER_CAP)?;
+                        let et = self.resolve_type(tr, tr.span_opt().unwrap_or(span), true)?;
+                        (et, cap_val)
+                    } else {
                         self.emit_invalid_path_type_args(
                             "RingBuf",
                             "RingBuf<T, N>",
@@ -6687,6 +6962,14 @@ impl Checker {
                         );
                         return None;
                     }
+                } else {
+                    self.emit_invalid_path_type_args(
+                        "RingBuf",
+                        "RingBuf<T, N>",
+                        type_args.len(),
+                        span,
+                    );
+                    return None;
                 }
             } else if let Some(Ty::RingBuf(et, n)) = expected {
                 ((**et).clone(), *n)
@@ -7802,7 +8085,18 @@ impl Checker {
         ctx: &CheckCtx<'_>,
         expected: Option<&Ty>,
     ) -> ExprCheckRes {
-        if ctx.in_pure_predicate {
+        if ctx.in_const_ctx {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_CONST_FN_FORBIDDEN_CONSTRUCT",
+                    "E_CONST_FN_FORBIDDEN_CONSTRUCT.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("detail", "with expression"),
+            );
+        } else if ctx.in_pure_predicate {
             self.diags.push(
                 Diagnostic::error_key(
                     "E_EFFECT_VIOLATION",
@@ -8039,6 +8333,7 @@ impl Checker {
                 in_pure_predicate: false,
                 in_contract: false,
                 in_sm_guard: false,
+                in_const_ctx: false,
                 is_async_fn: m.is_async,
                 in_slice_for_loop: false,
                 has_temp_view_in_expr: false,
@@ -8142,6 +8437,14 @@ impl Checker {
         match &pat.kind {
             PatternKind::Wildcard => NormPat::Wild,
             PatternKind::Binding(name) => {
+                // 若名称命中当前作用域内可见的顶层常量：标量常量按常量模式处理，非标量报遮蔽错误
+                if let Some((const_key, SymKind::Const)) =
+                    self.resolve_symbol_head(std::slice::from_ref(name), pat.span)
+                {
+                    return self.check_const_pattern(
+                        &const_key, name, base_ty, pat.span, true,
+                    );
+                }
                 if binds.insert(name.clone(), base_ty.clone()).is_some() {
                     self.diags.push(
                         Diagnostic::error_key(
@@ -8206,6 +8509,22 @@ impl Checker {
                         return NormPat::Wild;
                     }
                     return NormPat::Ctor("Option::None".to_string(), vec![]);
+                }
+                {
+                    let before_c = self.diags.len();
+                    if let Some((const_key, SymKind::Const)) = self.resolve_symbol_head(path, pat.span)
+                    {
+                        return self.check_const_pattern(
+                            &const_key,
+                            &path.join("::"),
+                            base_ty,
+                            pat.span,
+                            false,
+                        );
+                    }
+                    if self.diags.len() > before_c {
+                        return NormPat::Wild;
+                    }
                 }
                 if (path.len() == 2 || path.len() == 3) && matches!(base_ty, Ty::Enum(_)) {
                     let Ty::Enum(ename) = base_ty else {
@@ -8962,6 +9281,7 @@ impl Checker {
                         in_pure_predicate: true,
                         in_contract: false,
                         in_sm_guard: true,
+                        in_const_ctx: false,
                         is_async_fn: false,
                         in_slice_for_loop: false,
                         has_temp_view_in_expr: false,
@@ -9169,6 +9489,252 @@ impl Checker {
                         .with_symbol(&s.name),
                     );
                 }
+            }
+        }
+    }
+
+    /// 将路径泛型参数（整数容量字面量、已登记 `const` 路径或 `T::BYTES_LEN`）统一归一化为 `ConstCap`；
+    /// 若实参明显是类型名（如 `FixedStr<I32>`），返回 `None` 以便调用点精准报 `E_TYPE_MISMATCH`。
+    pub(crate) fn path_arg_as_const_cap(&mut self, arg: &PathArg) -> Option<ConstCap> {
+        match arg {
+            PathArg::ConstCap(c) => Some(c.clone()),
+            PathArg::Type(TypeRef::Named {
+                name,
+                range: None,
+                span,
+            }) => {
+                if is_reserved_type_name(name) {
+                    return None;
+                }
+                let segs = vec![name.clone()];
+                if matches!(self.resolve_symbol_head(&segs, *span), Some((_, SymKind::Const))) {
+                    Some(ConstCap::Path(segs, *span))
+                } else {
+                    None
+                }
+            }
+            PathArg::Type(TypeRef::Qualified {
+                segments,
+                range: None,
+                span,
+            }) => {
+                let is_bytes_len =
+                    segments.len() >= 2 && segments.last().map(String::as_str) == Some("BYTES_LEN");
+                if is_bytes_len
+                    || matches!(self.resolve_symbol_head(segments, *span), Some((_, SymKind::Const)))
+                {
+                    Some(ConstCap::Path(segments.clone(), *span))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 校验局部变量、函数参数与循环变量不得遮蔽当前作用域可见的顶层常量（`E_CONST_SHADOWED`）。
+    pub(crate) fn check_not_shadowing_const(&mut self, name: &str, span: Span) {
+        if let Some((_, SymKind::Const)) =
+            self.resolve_symbol_head(std::slice::from_ref(&name.to_string()), span)
+        {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_CONST_SHADOWED",
+                    "E_CONST_SHADOWED.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("name", name)
+                .with_symbol(name),
+            );
+        }
+    }
+
+    /// 解析值表达式中的顶层常量引用（`CONST` 或 `alias::CONST`），登记 `ConstRef` 并对标量常量同步注入 `FoldedConst`。
+    fn try_resolve_const_value_ref(
+        &mut self,
+        expr_id: usize,
+        segs: &[String],
+        span: Span,
+    ) -> Option<Ty> {
+        let (const_key, SymKind::Const) = self.resolve_symbol_head(segs, span)? else {
+            return None;
+        };
+        let cd = self.info.const_defs.get(&const_key)?.clone();
+        self.info
+            .resolved_paths
+            .insert(expr_id, ResolvedPathTarget::ConstRef(const_key));
+        if let Some(ref val) = cd.evaluated {
+            match (cd.ty.strip_refinement(), val) {
+                (Ty::Int { width, .. }, _) => {
+                    if let Some(iv) = host_val_to_i128(val) {
+                        self.info
+                            .folded_consts
+                            .insert(expr_id, FoldedConst::Int(width, iv));
+                    }
+                }
+                (Ty::Fixed { name, .. }, HostVal::I64(raw)) => {
+                    self.info
+                        .folded_consts
+                        .insert(expr_id, FoldedConst::Fixed(name, *raw));
+                }
+                (Ty::Bps { .. }, HostVal::I64(raw)) => {
+                    self.info
+                        .folded_consts
+                        .insert(expr_id, FoldedConst::Bps(*raw));
+                }
+                _ => {}
+            }
+        }
+        Some(cd.ty)
+    }
+
+    /// 检查 `match` 分支中的常量模式（支持 `CONST` 与 `alias::CONST`，产精确区间或布尔 `NormPat`）。
+    fn check_const_pattern(
+        &mut self,
+        const_key: &str,
+        disp: &str,
+        base_ty: &Ty,
+        span: Span,
+        is_single_ident: bool,
+    ) -> NormPat {
+        if self.failed_const_nodes.contains(const_key) {
+            return NormPat::Wild;
+        }
+        let Some(cd) = self.info.const_defs.get(const_key).cloned() else {
+            return NormPat::Wild;
+        };
+        let Some(val) = cd.evaluated else {
+            return NormPat::Wild;
+        };
+        let cbase = cd.ty.strip_refinement();
+        let tbase = base_ty.strip_refinement();
+        match (&cbase, &val) {
+            (Ty::Bool, HostVal::Bool(b)) => {
+                if tbase != Ty::Bool {
+                    self.emit_pat_mismatch(base_ty, disp, span);
+                    return NormPat::Wild;
+                }
+                self.info.resolved_pattern_consts.insert(
+                    (self.file.clone(), span.line, span.col, span.end_col),
+                    (Ty::Bool, HostVal::Bool(*b)),
+                );
+                NormPat::Bool(*b)
+            }
+            (Ty::Int { width, .. }, _) => {
+                if !matches!(tbase, Ty::Int { width: tw, .. } if tw == *width) {
+                    self.emit_pat_mismatch(base_ty, disp, span);
+                    return NormPat::Wild;
+                }
+                if let Some(iv) = host_val_to_i128(&val) {
+                    self.info.resolved_pattern_consts.insert(
+                        (self.file.clone(), span.line, span.col, span.end_col),
+                        (cbase, HostVal::I128(iv)),
+                    );
+                    NormPat::Range(iv, iv)
+                } else {
+                    NormPat::Wild
+                }
+            }
+            (Ty::Fixed { name, .. }, HostVal::I64(raw)) => {
+                if !matches!(tbase, Ty::Fixed { name: ref tn, .. } if tn == name) {
+                    self.emit_pat_mismatch(base_ty, disp, span);
+                    return NormPat::Wild;
+                }
+                self.info.resolved_pattern_consts.insert(
+                    (self.file.clone(), span.line, span.col, span.end_col),
+                    (cbase, HostVal::I64(*raw)),
+                );
+                NormPat::Range(*raw as i128, *raw as i128)
+            }
+            (Ty::Bps { .. }, HostVal::I64(raw)) => {
+                if !matches!(tbase, Ty::Bps { .. }) {
+                    self.emit_pat_mismatch(base_ty, disp, span);
+                    return NormPat::Wild;
+                }
+                self.info.resolved_pattern_consts.insert(
+                    (self.file.clone(), span.line, span.col, span.end_col),
+                    (cbase, HostVal::I64(*raw)),
+                );
+                NormPat::Range(*raw as i128, *raw as i128)
+            }
+            _ => {
+                if is_single_ident {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_CONST_SHADOWED",
+                            "E_CONST_SHADOWED.msg",
+                            &self.file,
+                            span,
+                        )
+                        .with_arg("name", disp)
+                        .with_symbol(disp),
+                    );
+                } else {
+                    self.emit_pat_mismatch(base_ty, disp, span);
+                }
+                NormPat::Wild
+            }
+        }
+    }
+
+    /// 检查编译期资源嵌入 `embed_bytes("rel/path")` / `embed_str("rel/path")` 并经 5 层沙盒加载原始字节。
+    fn check_embed_expr(
+        &mut self,
+        expr_id: usize,
+        args: &[Expr],
+        is_str: bool,
+        span: Span,
+    ) -> ExprCheckRes {
+        let callee = if is_str { "embed_str" } else { "embed_bytes" };
+        if args.len() != 1 {
+            self.diags.push(
+                Diagnostic::error_key("E_ARG_COUNT", "E_ARG_COUNT.fn.msg", &self.file, span)
+                    .with_arg("callee", callee)
+                    .with_arg("expected", "1")
+                    .with_arg("found", args.len().to_string()),
+            );
+            return None;
+        }
+        let ExprKind::StrLit(ref rel_path) = args[0].kind else {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_EMBED_PATH_NOT_LITERAL",
+                    "E_EMBED_PATH_NOT_LITERAL.msg",
+                    &self.file,
+                    args[0].span,
+                )
+                .with_arg("callee", callee),
+            );
+            return None;
+        };
+        let mod_id = self.scope.mod_id;
+        let mut total = self.mod_embed_bytes.get(&mod_id).copied().unwrap_or(0);
+        let res = embed::resolve_and_read_embed(
+            self.base_dir.as_deref(),
+            callee,
+            rel_path,
+            is_str,
+            &mut total,
+            &self.file,
+            span,
+        );
+        self.mod_embed_bytes.insert(mod_id, total);
+        match res {
+            Ok((_, _, bytes)) => {
+                if is_str {
+                    let s = String::from_utf8(bytes).expect("embed_str validated UTF-8");
+                    self.info.embedded_strs.insert(expr_id, s);
+                    Some((Ty::Str, vec![]))
+                } else {
+                    let n = bytes.len();
+                    self.info.embedded_bytes.insert(expr_id, bytes);
+                    Some((Ty::Array(Box::new(Ty::u8()), n), vec![]))
+                }
+            }
+            Err(d) => {
+                self.diags.push(d);
+                None
             }
         }
     }

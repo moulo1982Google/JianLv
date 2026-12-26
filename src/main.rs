@@ -260,6 +260,7 @@ fn main() {
     let mut offline = false;
     let mut frozen = false;
     let mut duplicates = false;
+    let mut fmt_check = false;
 
     let missing_opt = |opt: &str, loc: Locale| -> ! {
         let cat = MessageCatalog::builtin(loc);
@@ -363,6 +364,9 @@ fn main() {
             }
             "--duplicates" => {
                 duplicates = true;
+            }
+            "--check" => {
+                fmt_check = true;
             }
             "-h" | "--help" => {
                 usage(&MessageCatalog::builtin(locale));
@@ -499,6 +503,52 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    if cmd == "fmt" {
+        let target_str = input.unwrap_or_else(|| ".".to_string());
+        let target_path = Path::new(&target_str);
+        let files = collect_fmt_target_files(target_path);
+        if files.is_empty() {
+            eprintln!("no .jian files found at '{target_str}'");
+            process::exit(1);
+        }
+        let mut had_error = false;
+        let mut dirty_files: Vec<String> = Vec::new();
+        for fpath in &files {
+            let disp = pkg::normalize_display_path(fpath);
+            let Ok(src) = fs::read_to_string(fpath) else {
+                eprintln!("failed to read '{disp}'");
+                had_error = true;
+                continue;
+            };
+            match jian::fmt::format_source(&disp, &src) {
+                Ok(formatted) => {
+                    if formatted != src {
+                        if fmt_check {
+                            dirty_files.push(disp);
+                        } else if let Err(e) = write_file_atomic(fpath, &formatted) {
+                            eprintln!("failed to write '{disp}': {e}");
+                            had_error = true;
+                        }
+                    }
+                }
+                Err(diags) => {
+                    print_diagnostics(&diags, &format, &catalog);
+                    had_error = true;
+                }
+            }
+        }
+        if had_error {
+            process::exit(1);
+        }
+        if fmt_check && !dirty_files.is_empty() {
+            for df in &dirty_files {
+                println!("{df}");
+            }
+            process::exit(1);
+        }
+        return;
     }
 
     let resolve_opts = ResolveOptions {
@@ -1148,4 +1198,66 @@ fn main() {
             process::exit(2);
         }
     }
+}
+
+/// 递归收集 `jian fmt` 目标 `.jian` 文件（支持单文件、`Jian.toml` 所在目录或工程目录，自动跳过构建与隐藏目录）。
+fn collect_fmt_target_files(target: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if target.is_file() {
+        if target.file_name().and_then(|s| s.to_str()) == Some("Jian.toml") {
+            let dir = target.parent().unwrap_or_else(|| Path::new("."));
+            walk_jian_files(dir, &mut files);
+        } else if target.extension().and_then(|s| s.to_str()) == Some("jian") {
+            files.push(target.to_path_buf());
+        }
+    } else if target.is_dir() {
+        walk_jian_files(target, &mut files);
+    }
+    files.sort();
+    files
+}
+
+fn walk_jian_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with('.')
+                || matches!(name, "target" | "vendor" | "node_modules")
+            {
+                continue;
+            }
+            walk_jian_files(&p, out);
+        } else if meta.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jian") {
+            out.push(p);
+        }
+    }
+}
+
+/// 原子写回格式化结果：先写入同目录临时文件再覆盖重命名，失败时清理临时文件且绝不破坏原文件。
+fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("source.jian");
+    let tmp = parent.join(format!(".{fname}.{}.jianfmt.tmp", process::id()));
+    fs::write(&tmp, content.as_bytes())?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        // Windows 下若目标文件已存在，尝试移除旧文件后完成重命名，失败则清理临时文件
+        let copy_res = fs::copy(&tmp, path).map(|_| ());
+        let _ = fs::remove_file(&tmp);
+        return copy_res.map_err(|_| e);
+    }
+    Ok(())
 }

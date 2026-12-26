@@ -258,7 +258,16 @@ impl<'a> LspServer<'a> {
         }
 
         let display_file = uri_to_display_name(uri);
-        let diags = crate::check_source(&display_file, src).diagnostics;
+        let base_dir = uri_to_fs_path(uri).map(|p| {
+            let par = p.parent().unwrap_or_else(|| Path::new("."));
+            if par.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                par.to_path_buf()
+            }
+        });
+        let diags =
+            crate::check_source_with_base_dir(&display_file, src, base_dir.as_deref()).diagnostics;
         let mut items = String::from("[");
         for (idx, diag) in diags.iter().enumerate() {
             if idx > 0 {

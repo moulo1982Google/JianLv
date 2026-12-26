@@ -10,7 +10,10 @@ pub mod checker_pat;
 pub mod checker_scope;
 pub mod checker_trait;
 pub mod codegen;
+pub mod const_eval;
+pub mod embed;
 pub mod exe_builder;
+pub mod fmt;
 pub mod layout_build;
 pub mod lexer;
 pub mod manifest;
@@ -52,6 +55,16 @@ pub fn check_source(file: &str, src: &str) -> CheckOutput {
     out
 }
 
+/// 检查单文件源码并显式指定 `embed_*` 资产沙盒基目录（`None` 表示内存无盘文档，禁止嵌入文件）。
+pub fn check_source_with_base_dir(
+    file: &str,
+    src: &str,
+    base_dir: Option<&Path>,
+) -> CheckOutput {
+    let (out, _) = check_source_with_info_and_base_dir(file, src, base_dir);
+    out
+}
+
 /// 容错解析：即便存在未完结语句（如编辑器刚输入 `Enum::`）仍返回已恢复的顶层声明树，专供 LSP 使用。
 pub fn parse_source_lossy(file: &str, src: &str) -> ast::Program {
     let (tokens, _) = lexer::tokenize_lossy(file, src);
@@ -60,6 +73,15 @@ pub fn parse_source_lossy(file: &str, src: &str) -> ast::Program {
 }
 
 pub fn check_source_with_info(file: &str, src: &str) -> (CheckOutput, Option<types::TypeInfo>) {
+    let base_dir = embed::infer_single_file_base_dir(file);
+    check_source_with_info_and_base_dir(file, src, base_dir.as_deref())
+}
+
+pub fn check_source_with_info_and_base_dir(
+    file: &str,
+    src: &str,
+    base_dir: Option<&Path>,
+) -> (CheckOutput, Option<types::TypeInfo>) {
     let tokens = match lexer::tokenize(file, src) {
         Ok(t) => t,
         Err(diagnostics) => {
@@ -84,7 +106,7 @@ pub fn check_source_with_info(file: &str, src: &str) -> (CheckOutput, Option<typ
             );
         }
     };
-    let (diagnostics, info) = checker::check_program_with_info(file, &prog);
+    let (diagnostics, info) = checker::check_program_with_info_and_base_dir(file, &prog, base_dir);
     (
         CheckOutput {
             program: Some(prog),
@@ -364,7 +386,17 @@ pub enum VmRunError {
 
 /// 将单文件简律源码编译为经 Bytecode Verifier 强制校验通过的 `.jbc` 字节流。
 pub fn compile_to_jbc(file: &str, src: &str) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
-    let (out, info) = check_source_with_info(file, src);
+    let base_dir = embed::infer_single_file_base_dir(file);
+    compile_to_jbc_with_base_dir(file, src, base_dir.as_deref())
+}
+
+/// 将单文件源码编译为 `.jbc` 字节流并显式指定 `embed_*` 资产沙盒基目录。
+pub fn compile_to_jbc_with_base_dir(
+    file: &str,
+    src: &str,
+    base_dir: Option<&Path>,
+) -> Result<(Vec<u8>, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let (out, info) = check_source_with_info_and_base_dir(file, src, base_dir);
     if out.has_errors() {
         return Err(out.diagnostics);
     }
@@ -402,13 +434,16 @@ pub fn compile_to_jbc_with_cache_dir(
     src: &str,
     cache_dir: Option<&Path>,
 ) -> Result<(Vec<u8>, Vec<Diagnostic>, bool), Vec<Diagnostic>> {
-    let cache_key = cache_dir.map(|_| cache::compute_single_file_cache_key(file, src.as_bytes()));
+    let base_dir = embed::infer_single_file_base_dir(file);
+    let cache_key = cache_dir.and_then(|_| {
+        cache::compute_single_file_cache_key_with_embeds(file, src, base_dir.as_deref())
+    });
     if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
         if let Some(bytes) = cache::read_verified_cache(dir, key, file) {
             return Ok((bytes, Vec::new(), true));
         }
     }
-    let (bytes, warnings) = compile_to_jbc(file, src)?;
+    let (bytes, warnings) = compile_to_jbc_with_base_dir(file, src, base_dir.as_deref())?;
     if warnings.is_empty() {
         if let (Some(dir), Some(ref key)) = (cache_dir, &cache_key) {
             cache::write_cache_atomic(dir, key, &bytes);

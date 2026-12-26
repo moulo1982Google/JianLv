@@ -101,14 +101,27 @@ fn ui_pass_suite() {
     for path in &files {
         let src = fs::read_to_string(path).expect("read ui pass file");
         let rel = normalize_snapshot_text(&normalize_display_path(path), &root);
-        let compiled = jian::compile_to_rust(&rel, &src);
+        let compiled_jbc = jian::compile_to_jbc_with_base_dir(&rel, &src, path.parent());
         assert!(
-            compiled.is_ok(),
-            "UI pass case failed ({}): {:?}",
+            compiled_jbc.is_ok(),
+            "UI pass case failed .jbc compile ({}): {:?}",
             rel,
-            compiled.err()
+            compiled_jbc.err()
         );
-        let (_, diags) = compiled.unwrap();
+        let (jbc_bytes, diags) = compiled_jbc.unwrap();
+        jian::jbc_verify::verify_jbc_bytes(&rel, &jbc_bytes)
+            .unwrap_or_else(|e| panic!("UI pass case failed .jbc verify ({rel}): {e:?}"));
+
+        // 对未命中 `E_RUST_BACKEND_UNSUPPORTED` 的存量用例同步复核旧 Rust 转译后端不退化
+        if let Err(rust_errs) = jian::compile_to_rust(&rel, &src) {
+            assert!(
+                rust_errs
+                    .iter()
+                    .all(|d| d.code == "E_RUST_BACKEND_UNSUPPORTED"),
+                "UI pass case unexpectedly failed Rust backend ({rel}): {rust_errs:?}"
+            );
+        }
+
         let zh_path = path.with_extension("zh.stderr");
         let en_path = path.with_extension("en.stderr");
         if zh_path.exists() || en_path.exists() {

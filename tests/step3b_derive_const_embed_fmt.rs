@@ -978,6 +978,30 @@ impl Measurable for Box {
 }
 fn main() -> I64 uses [] { return 0; }
 "#;
+    let mod_const_val = r#"
+pub trait Measurable {
+    fn measure(self) -> I64 uses [];
+}
+pub const SCALE: I64 = 100;
+@derive(Debug)
+pub struct Box { pub v: I64 }
+impl Measurable for Box {
+    fn measure(self) -> I64 uses [] { return self.v; }
+}
+fn main() -> I64 uses [] { return 0; }
+"#;
+    let mod_const_val_v2 = r#"
+pub trait Measurable {
+    fn measure(self) -> I64 uses [];
+}
+pub const SCALE: I64 = 200;
+@derive(Debug)
+pub struct Box { pub v: I64 }
+impl Measurable for Box {
+    fn measure(self) -> I64 uses [] { return self.v; }
+}
+fn main() -> I64 uses [] { return 0; }
+"#;
     let h0 = verify_jbc_bytes("a.jian", &compile_to_jbc("a.jian", base_src).unwrap().0)
         .unwrap()
         .module()
@@ -997,6 +1021,17 @@ fn main() -> I64 uses [] { return 0; }
     .unwrap()
     .module()
     .export_abi_hash;
+    let h_const1 = verify_jbc_bytes("d.jian", &compile_to_jbc("d.jian", mod_const_val).unwrap().0)
+        .unwrap()
+        .module()
+        .export_abi_hash;
+    let h_const2 = verify_jbc_bytes(
+        "e.jian",
+        &compile_to_jbc("e.jian", mod_const_val_v2).unwrap().0,
+    )
+    .unwrap()
+    .module()
+    .export_abi_hash;
 
     assert_eq!(h0, h0_again, "export_abi_hash V3 must be deterministic");
     assert_ne!(
@@ -1007,4 +1042,1162 @@ fn main() -> I64 uses [] { return 0; }
         h0, h_derive,
         "export_abi_hash V3 must change when pub type adds @derive(Eq) impl"
     );
+    assert_ne!(
+        h0, h_const1,
+        "export_abi_hash V3 must change when pub const is added"
+    );
+    assert_ne!(
+        h_const1, h_const2,
+        "export_abi_hash V3 must change when pub const evaluated value changes"
+    );
+}
+
+// ==================== 支柱 4：const fn / const 统一拓扑沙盒与 embed_*（T4-01 ~ T4-10） ====================
+
+fn lsp_frame(json: &str) -> String {
+    format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+}
+
+fn read_lsp_responses(raw: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = raw;
+    while !cur.is_empty() {
+        let Some(pos) = cur.windows(4).position(|w| w == b"\r\n\r\n") else {
+            break;
+        };
+        let hdr = std::str::from_utf8(&cur[..pos]).unwrap_or("");
+        let mut len: Option<usize> = None;
+        for line in hdr.split("\r\n") {
+            if let Some(v) = line.strip_prefix("Content-Length:") {
+                len = v.trim().parse().ok();
+            }
+        }
+        let Some(n) = len else { break };
+        let body_start = pos + 4;
+        if body_start + n > cur.len() {
+            break;
+        }
+        let body = String::from_utf8_lossy(&cur[body_start..body_start + n]).to_string();
+        out.push(body);
+        cur = &cur[body_start + n..];
+    }
+    out
+}
+
+fn strip_line_table_and_hash(jbc_bytes: &[u8]) -> [u8; 32] {
+    let mut m = verify_jbc_bytes("fmt_cmp.jbc", jbc_bytes)
+        .unwrap()
+        .module()
+        .clone();
+    for f in &mut m.functions {
+        f.line_table.clear();
+    }
+    let clean = encode_jbc(&m).unwrap();
+    jian::sha256::sha256_bytes(&clean)
+}
+
+#[test]
+fn t4_01_const_fn_recursion_loop_fixed_aggregate_derive_and_match_patterns() {
+    let src = r#"
+@derive(Eq, Clone, Bytes, Json)
+struct Entry {
+    id: U64,
+    px: Price,
+    tag: FixedStr<4>,
+}
+
+@derive(Eq)
+enum Mode {
+    Fast,
+    Weighted(I64),
+}
+
+const fn fact(n: I64) -> I64 uses [] {
+    if n <= 1 {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+const fn build_lut() -> Array<I64, 5> uses [] {
+    let mut arr: Array<I64, 5> = [0; 5];
+    for i in 0..5 {
+        let idx: U64 = U64::try_from(i).unwrap_or(0_u64);
+        arr[idx] = i * i + 1;
+    }
+    return arr;
+}
+
+const fn roundtrip_entry() -> Entry uses [] {
+    let e: Entry = Entry {
+        id: 7_u64,
+        px: 12.5_px + 2.5_px,
+        tag: FixedStr<4>::from_str("OK").unwrap_or(FixedStr<4>::empty()),
+    };
+    let b: Array<U8, Entry::BYTES_LEN> = e.to_bytes();
+    let e2: Entry = match Entry::from_bytes(b.as_slice()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => e,
+    };
+    let j: Str = e2.to_json();
+    return match Entry::from_json(j) {
+        Result::Ok(v) => v,
+        Result::Err(_) => e2,
+    };
+}
+
+const FACT_6: I64 = fact(6);
+const LUT_LEN: U64 = 5_u64;
+const LUT: Array<I64, LUT_LEN> = build_lut();
+const DEF_ENTRY: Entry = roundtrip_entry();
+const MODE_VAL: Mode = Mode::Weighted(42);
+const POS_BOUND: I64 = 10;
+const MIN_C: I64 = -10;
+const MAX_C: I64 = 10;
+const ENABLED: Bool = true;
+
+fn classify(x: I64<MIN_C..=MAX_C>) -> I64 uses [] {
+    return match x {
+        -POS_BOUND..=-1 => 100,
+        0 => 200,
+        1..=POS_BOUND => 300,
+    };
+}
+
+fn check_flag(b: Bool) -> I64 uses [] {
+    return match b {
+        ENABLED => 1,
+        false => 0,
+    };
+}
+
+fn main() -> I64 uses [] {
+    if FACT_6 != fact(6) || FACT_6 != 720 {
+        return 1;
+    }
+    let rt_lut: Array<I64, 5> = build_lut();
+    if LUT[4_u64] != rt_lut[4_u64] || LUT[4_u64] != 17 {
+        return 2;
+    }
+    let rt_e: Entry = roundtrip_entry();
+    if !DEF_ENTRY.eq(rt_e) || DEF_ENTRY.px != 15.0_px {
+        return 3;
+    }
+    if !MODE_VAL.eq(Mode::Weighted(42)) {
+        return 4;
+    }
+    if classify(-10) != 100 || classify(0) != 200 || classify(10) != 300 {
+        return 5;
+    }
+    if check_flag(true) != 1 || check_flag(false) != 0 {
+        return 6;
+    }
+    return 0;
+}
+"#;
+    let (code, _) = run_ok(src);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn t4_02_interleaved_dag_tag_cap_bytes_len_pkt_cap_and_cross_pkg_const() {
+    // 1. 交错 DAG：TAG_CAP -> Header -> Header::BYTES_LEN -> PKT_CAP -> Packet
+    let src = r#"
+const TAG_CAP: U64 = 8_u64;
+
+@derive(Bytes)
+struct Header {
+    tag: FixedStr<TAG_CAP>,
+}
+
+const PKT_CAP: U64 = Header::BYTES_LEN + 4_u64;
+
+struct Packet {
+    raw: Array<U8, PKT_CAP>,
+}
+
+fn main() -> I64 uses [] {
+    let p: Packet = Packet { raw: [7_u8; PKT_CAP] };
+    if Header::BYTES_LEN != 12_u64 || PKT_CAP != 16_u64 {
+        return 1;
+    }
+    if p.raw.len() != 16_u64 || p.raw[15_u64] != 7_u8 {
+        return 2;
+    }
+    return 0;
+}
+"#;
+    let (code, _) = run_ok(src);
+    assert_eq!(code, 0);
+
+    // 2. 跨包 pub const / pub const fn + 跨包 match 常量模式
+    let root = fresh_dir("cross_pkg_const");
+    write_file(
+        &root,
+        "dep/Jian.toml",
+        "[package]\nname = \"cdep\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &root,
+        "dep/src/lib.jian",
+        r#"
+pub const BASE_CAP: U64 = 6_u64;
+pub const MAGIC: I64 = 77;
+pub const fn triple(x: I64) -> I64 uses [] {
+    return x * 3;
+}
+"#,
+    );
+    write_file(
+        &root,
+        "app/Jian.toml",
+        "[package]\nname = \"capp\"\nversion = \"0.1.0\"\nkind = \"app\"\n\n[dependencies]\ncdep = { path = \"../dep\" }\n",
+    );
+    write_file(
+        &root,
+        "app/src/main.jian",
+        r#"
+import cdep as d;
+import cdep::BASE_CAP;
+import cdep::triple;
+
+const DERIVED: I64 = triple(d::MAGIC);
+
+fn main() -> I64 uses [] {
+    let buf: Array<U8, BASE_CAP> = [1_u8; BASE_CAP];
+    let hit: I64 = match 77 {
+        d::MAGIC => 1,
+        _ => 0,
+    };
+    if buf.len() != 6_u64 || DERIVED != 231 || hit != 1 {
+        return 1;
+    }
+    return 0;
+}
+"#,
+    );
+    let mut host = CaptureHost::new();
+    let (code, _) = jian::run_project_on_vm(
+        &root.join("app"),
+        &ResolveOptions::default(),
+        VmConfig::default(),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+
+    // 3. pub const 泄露私有类型 -> E_VISIBILITY_LEAK
+    let leak_root = fresh_dir("const_vis_leak");
+    write_file(
+        &leak_root,
+        "Jian.toml",
+        "[package]\nname = \"cleak\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &leak_root,
+        "src/lib.jian",
+        r#"
+struct Secret { x: I64 }
+pub const LEAKED: Secret = Secret { x: 1 };
+"#,
+    );
+    let out = check_project(&leak_root, &ResolveOptions::default()).unwrap();
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_VISIBILITY_LEAK"),
+        "expected E_VISIBILITY_LEAK, got:\n{}",
+        fmt_diags(&out.diagnostics)
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&leak_root);
+}
+
+#[test]
+fn t4_03_embed_bytes_and_embed_str_single_multipkg_and_standalone_exe() {
+    let root = fresh_dir("embed_full");
+    // 1. 单文件：小字节块 + >64B 256 字节块（覆盖去重 __jian_embed_blob）+ 保留 CRLF 的 embed_str
+    fs::create_dir_all(root.join("single/assets")).unwrap();
+    fs::write(root.join("single/assets/lut.bin"), [0_u8, 1, 255, 128, 42]).unwrap();
+    let big_blob: Vec<u8> = (0u16..256).map(|i| (i & 0xFF) as u8).collect();
+    fs::write(root.join("single/assets/big.bin"), &big_blob).unwrap();
+    fs::write(root.join("single/assets/msg.txt"), b"line1\r\nline2").unwrap();
+
+    let single_src = r#"
+const LUT: Array<U8, 5> = embed_bytes("assets/lut.bin");
+const MSG: Str = embed_str("assets/msg.txt");
+
+fn main() -> I64 uses [] {
+    let big: Array<U8, 256> = embed_bytes("assets/big.bin");
+    let big2: Array<U8, 256> = embed_bytes("assets/big.bin");
+    if LUT[0_u64] != 0_u8 || LUT[2_u64] != 255_u8 || LUT[4_u64] != 42_u8 {
+        return 1;
+    }
+    if big[0_u64] != 0_u8 || big[255_u64] != 255_u8 || big2[123_u64] != 123_u8 {
+        return 2;
+    }
+    if MSG != "line1\r\nline2" {
+        return 3;
+    }
+    return 42;
+}
+"#;
+    let single_file = root.join("single/app.jian");
+    fs::write(&single_file, single_src).unwrap();
+    let single_disp = jian::pkg::normalize_display_path(&single_file);
+    let mut host = CaptureHost::new();
+    let (code, _) =
+        jian::run_source_on_vm(&single_disp, single_src, VmConfig::default(), &mut host).unwrap();
+    assert_eq!(code, 42);
+
+    // 2. 通过 CLI `jian build --exe` 构建单文件独立可执行体，彻底删除原源码与资产后仍独立运行返回 42
+    let exe_out = root.join(if cfg!(windows) {
+        "standalone_embed.exe"
+    } else {
+        "standalone_embed"
+    });
+    let jian_bin = env!("CARGO_BIN_EXE_jian");
+    let st = std::process::Command::new(jian_bin)
+        .arg("build")
+        .arg("--exe")
+        .arg("--no-cache")
+        .arg("-o")
+        .arg(&exe_out)
+        .arg(&single_file)
+        .status()
+        .expect("run jian build --exe");
+    assert!(st.success(), "jian build --exe failed");
+    fs::remove_dir_all(root.join("single")).unwrap();
+    let run_st = std::process::Command::new(&exe_out)
+        .status()
+        .expect("run standalone exe");
+    assert_eq!(run_st.code(), Some(42));
+
+    // 3. 多包工程中依赖包自带 embed_bytes / embed_str
+    write_file(
+        &root,
+        "mp/dep/Jian.toml",
+        "[package]\nname = \"edep\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    );
+    fs::create_dir_all(root.join("mp/dep/assets")).unwrap();
+    fs::write(root.join("mp/dep/assets/k.bin"), [10_u8, 20, 30]).unwrap();
+    write_file(
+        &root,
+        "mp/dep/src/lib.jian",
+        r#"
+pub fn dep_sum() -> I64 uses [] {
+    let b: Array<U8, 3> = embed_bytes("assets/k.bin");
+    return I64::from(b[0_u64]) + I64::from(b[1_u64]) + I64::from(b[2_u64]);
+}
+"#,
+    );
+    write_file(
+        &root,
+        "mp/app/Jian.toml",
+        "[package]\nname = \"eapp\"\nversion = \"0.1.0\"\nkind = \"app\"\n\n[dependencies]\nedep = { path = \"../dep\" }\n",
+    );
+    fs::create_dir_all(root.join("mp/app/assets")).unwrap();
+    fs::write(root.join("mp/app/assets/hello.txt"), "hi").unwrap();
+    write_file(
+        &root,
+        "mp/app/src/main.jian",
+        r#"
+import edep::dep_sum;
+fn main() -> I64 uses [] {
+    let s: Str = embed_str("assets/hello.txt");
+    if s != "hi" {
+        return 1;
+    }
+    return dep_sum();
+}
+"#,
+    );
+    let mut host2 = CaptureHost::new();
+    let (mp_code, _) = jian::run_project_on_vm(
+        &root.join("mp/app"),
+        &ResolveOptions::default(),
+        VmConfig::default(),
+        &mut host2,
+    )
+    .unwrap();
+    assert_eq!(mp_code, 60);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t4_04_embed_cache_invalidation_lock_frozen_drift_and_vendor_offline() {
+    let root = fresh_dir("embed_cache_vendor");
+    let cache_dir = root.join("cache");
+
+    // 1. 单文件缓存击穿：修改嵌入资产后缓存必 miss 且输出新字节
+    fs::create_dir_all(root.join("sf/assets")).unwrap();
+    fs::write(root.join("sf/assets/v.bin"), [11_u8, 22]).unwrap();
+    let sf_src = r#"
+fn main() -> I64 uses [] {
+    let b: Array<U8, 2> = embed_bytes("assets/v.bin");
+    return I64::from(b[0_u64]) + I64::from(b[1_u64]);
+}
+"#;
+    let sf_path = root.join("sf/main.jian");
+    fs::write(&sf_path, sf_src).unwrap();
+    let sf_disp = jian::pkg::normalize_display_path(&sf_path);
+
+    let (b1, _, hit1) =
+        jian::compile_to_jbc_with_cache_dir(&sf_disp, sf_src, Some(&cache_dir)).unwrap();
+    assert!(!hit1);
+    let (b2, _, hit2) =
+        jian::compile_to_jbc_with_cache_dir(&sf_disp, sf_src, Some(&cache_dir)).unwrap();
+    assert!(hit2);
+    assert_eq!(b1, b2);
+
+    // 改写资产 -> 立即击穿缓存！
+    fs::write(root.join("sf/assets/v.bin"), [50_u8, 5]).unwrap();
+    let (b3, _, hit3) =
+        jian::compile_to_jbc_with_cache_dir(&sf_disp, sf_src, Some(&cache_dir)).unwrap();
+    assert!(!hit3, "modifying embedded asset must bust single-file cache");
+    let mut host = CaptureHost::new();
+    assert_eq!(
+        jian::run_jbc_bytes_on_vm(&sf_disp, &b3, VmConfig::default(), &mut host, false).unwrap(),
+        55
+    );
+
+    // 2. 多包工程：lock --frozen 漂移检出 + cache 击穿 + vendor 后删上游 --offline --frozen 全通
+    write_file(
+        &root,
+        "ws/dep/Jian.toml",
+        "[package]\nname = \"vdep\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    );
+    fs::create_dir_all(root.join("ws/dep/assets")).unwrap();
+    fs::write(root.join("ws/dep/assets/lut.bin"), [3_u8, 4, 5]).unwrap();
+    fs::write(root.join("ws/dep/assets/lbl.txt"), "v1").unwrap();
+    write_file(
+        &root,
+        "ws/dep/src/lib.jian",
+        r#"
+pub fn score() -> I64 uses [] {
+    let b: Array<U8, 3> = embed_bytes("assets/lut.bin");
+    let s: Str = embed_str("assets/lbl.txt");
+    if s != "v1" {
+        return 999;
+    }
+    return I64::from(b[0_u64]) + I64::from(b[1_u64]) + I64::from(b[2_u64]);
+}
+"#,
+    );
+    write_file(
+        &root,
+        "ws/app/Jian.toml",
+        "[package]\nname = \"vapp\"\nversion = \"0.1.0\"\nkind = \"app\"\n\n[dependencies]\nvdep = { path = \"../dep\" }\n",
+    );
+    write_file(
+        &root,
+        "ws/app/src/main.jian",
+        "import vdep::score;\nfn main() -> I64 uses [] { return score(); }\n",
+    );
+
+    let app_dir = root.join("ws/app");
+    let checked = check_project(&app_dir, &ResolveOptions::default()).unwrap();
+    assert!(!checked.has_errors());
+    let lock_txt = jian::pkg::build_lockfile(&checked.graph, &checked.pkg_required_effects).render();
+    fs::write(&checked.graph.lock_path, lock_txt).unwrap();
+
+    // 缓存命中验证
+    let frozen_opts = ResolveOptions {
+        frozen: true,
+        ..ResolveOptions::default()
+    };
+    let (_, _, phit1) =
+        jian::compile_project_to_jbc_with_cache_dir(&app_dir, &frozen_opts, "jbc", Some(&cache_dir))
+            .unwrap();
+    assert!(!phit1);
+    let (_, _, phit2) =
+        jian::compile_project_to_jbc_with_cache_dir(&app_dir, &frozen_opts, "jbc", Some(&cache_dir))
+            .unwrap();
+    assert!(phit2);
+
+    // 篡改依赖包资产 -> --frozen 必须报内容哈希漂移！
+    fs::write(root.join("ws/dep/assets/lut.bin"), [9_u8, 9, 9]).unwrap();
+    let drift_err = check_project(&app_dir, &frozen_opts).unwrap_err();
+    assert!(
+        drift_err
+            .iter()
+            .any(|d| d.code == "E_LOCK_HASH_MISMATCH" || d.code == "E_LOCK_OUT_OF_SYNC"),
+        "expected lock mismatch after asset edit, got: {:?}",
+        drift_err
+    );
+
+    // 恢复资产、执行 vendor、彻底删除上游 dep 目录，在 --offline --frozen 下全绿运行！
+    fs::write(root.join("ws/dep/assets/lut.bin"), [3_u8, 4, 5]).unwrap();
+    let graph = jian::resolve_project_graph(&app_dir, &frozen_opts).unwrap();
+    let vdir = jian::pkg::vendor_packages(&graph).unwrap();
+    assert!(vdir.join("vdep-b0_1/assets/lut.bin").is_file());
+    assert!(vdir.join("vdep-b0_1/assets/lbl.txt").is_file());
+    fs::remove_dir_all(root.join("ws/dep")).unwrap();
+
+    let offline_frozen = ResolveOptions {
+        offline: true,
+        frozen: true,
+        ..ResolveOptions::default()
+    };
+    let mut host_off = CaptureHost::new();
+    let (off_code, _) =
+        jian::run_project_on_vm(&app_dir, &offline_frozen, VmConfig::default(), &mut host_off)
+            .unwrap();
+    assert_eq!(off_code, 12);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t4_05_const_fn_and_const_static_rejections() {
+    // 1. const fn 声明非空 uses [...]
+    assert_err(
+        "const fn bad() -> I64 uses [Console] { return 1; }\n",
+        "E_CONST_FN_EFFECT_FORBIDDEN",
+    );
+    // 2. async const fn / await
+    assert_err(
+        "async const fn bad() -> I64 uses [] { return 1; }\n",
+        "E_CONST_FN_ASYNC_FORBIDDEN",
+    );
+    // 3. const fn 声明 reads [...]
+    assert_err(
+        "state Cold { x: I64 }\nconst fn bad(v: StateView<Cold>) -> I64 reads [Cold] uses [] { return v.x; }\n",
+        "E_CONST_FN_FORBIDDEN_CONSTRUCT",
+    );
+    // 4. const fn 使用 with
+    assert_err(
+        "effect E { fn ping() -> I64; }\nconst fn bad() -> I64 uses [] { return with E { fn ping() -> I64 { return 1; } } in { E.ping() }; }\n",
+        "E_CONST_FN_FORBIDDEN_CONSTRUCT",
+    );
+    // 5. const / const fn 调用非 const fn
+    assert_err(
+        "fn dyn_f() -> I64 uses [] { return 1; }\nconst X: I64 = dyn_f();\n",
+        "E_CONST_CALL_NON_CONST",
+    );
+    assert_err(
+        "fn dyn_f(x: I64) -> Bool uses [] { return x > 0; }\nconst fn bad() -> U64 uses [] { return (0..5).iter().filter(dyn_f).count(); }\n",
+        "E_CONST_CALL_NON_CONST",
+    );
+    // 6. E_CONST_SHADOWED：let、函数参数、for 循环变量、非标量 match 绑定遮蔽顶层常量
+    assert_err(
+        "const LIMIT: I64 = 10;\nfn main() -> I64 uses [] { let LIMIT: I64 = 2; return LIMIT; }\n",
+        "E_CONST_SHADOWED",
+    );
+    assert_err(
+        "const LIMIT: I64 = 10;\nfn f(LIMIT: I64) -> I64 uses [] { return LIMIT; }\n",
+        "E_CONST_SHADOWED",
+    );
+    assert_err(
+        "const LIMIT: I64 = 10;\nfn f() -> I64 uses [] { for LIMIT in 0..5 {} return 0; }\n",
+        "E_CONST_SHADOWED",
+    );
+    assert_err(
+        "struct Pair { a: I64 }\nconst P: Pair = Pair { a: 1 };\nfn f(x: Pair) -> I64 uses [] { return match x { P => 1 }; }\n",
+        "E_CONST_SHADOWED",
+    );
+}
+
+#[test]
+fn t4_06_const_cycles_and_invalid_const_types() {
+    // 1. 直接自引用环
+    assert_err("const A: I64 = A + 1;\n", "E_CONST_CYCLE");
+    // 2. 三节点常量环
+    assert_err(
+        "const A: I64 = B + 1;\nconst B: I64 = C + 1;\nconst C: I64 = A + 1;\n",
+        "E_CONST_CYCLE",
+    );
+    // 3. const fn match 模式回指 const 形成环
+    assert_err(
+        r#"
+const LIMIT: I64 = f(1);
+const fn f(x: I64) -> I64 uses [] {
+    return match x {
+        LIMIT => 0,
+        _ => 1,
+    };
+}
+"#,
+        "E_CONST_CYCLE",
+    );
+    // 4. 自引用 wire-bytes 环：struct Loop { b: Array<U8, Loop::BYTES_LEN> }
+    assert_err(
+        "@derive(Bytes)\nstruct Loop { b: Array<U8, Loop::BYTES_LEN> }\n",
+        "E_CONST_CYCLE",
+    );
+    // 5. E_CONST_INVALID_TYPE：StateBlock / RingBuf / 超 64 KiB 栈大小
+    assert_err(
+        "state Cold { x: I64 }\nconst C: Cold = Cold { x: 1 };\n",
+        "E_CONST_INVALID_TYPE",
+    );
+    assert_err(
+        "const RB: RingBuf<I64, 4> = RingBuf<I64, 4>::new();\n",
+        "E_CONST_INVALID_TYPE",
+    );
+    assert_err(
+        "const HUGE: Array<U64, 9000> = [0_u64; 9000];\n",
+        "E_CONST_INVALID_TYPE",
+    );
+}
+
+#[test]
+fn t4_07_const_eval_sandbox_fuel_and_traps() {
+    // 1. 超 100 万步燃料上限 -> E_CONST_EVAL_FUEL_EXCEEDED
+    assert_err(
+        r#"
+const fn burn() -> I64 uses [] {
+    let mut s: I64 = 0;
+    for i in 0..500000 {
+        s = s.saturating_add(i);
+    }
+    return s;
+}
+const X: I64 = burn();
+"#,
+        "E_CONST_EVAL_FUEL_EXCEEDED",
+    );
+    // 2. 整数溢出 -> E_CONST_EVAL_TRAP
+    assert_err(
+        r#"
+const fn boom(x: I64) -> I64 uses [] { return x + 1; }
+const X: I64 = boom(9223372036854775807_i64);
+"#,
+        "E_CONST_EVAL_TRAP",
+    );
+    // 3. 除零 -> E_CONST_EVAL_TRAP
+    assert_err(
+        r#"
+const fn div0(d: I64) -> I64 uses [] { return 10 / d; }
+const X: I64 = div0(0);
+"#,
+        "E_CONST_EVAL_TRAP",
+    );
+    // 4. 数组越界 -> E_CONST_EVAL_TRAP
+    assert_err(
+        r#"
+const fn oob(i: U64) -> I64 uses [] {
+    let a: Array<I64, 2> = [1, 2];
+    return a[i];
+}
+const X: I64 = oob(5_u64);
+"#,
+        "E_CONST_EVAL_TRAP",
+    );
+    // 5. requires 前置契约失败 -> E_CONST_EVAL_TRAP
+    assert_err(
+        r#"
+const fn positive(x: I64) -> I64 uses []
+    requires x > 0
+{
+    return x;
+}
+const X: I64 = positive(-1);
+"#,
+        "E_CONST_EVAL_TRAP",
+    );
+    // 6. 后置契约 ensures 失败 -> E_CONST_EVAL_TRAP
+    assert_err(
+        r#"
+const fn make_99() -> I64 uses []
+    ensures result <= 10
+{
+    return 99;
+}
+const BAD: I64 = make_99();
+"#,
+        "E_CONST_EVAL_TRAP",
+    );
+}
+
+#[test]
+fn t4_08_embed_five_layer_sandbox_rejections() {
+    let root = fresh_dir("embed_sandbox");
+    let box_dir = root.join("box");
+    fs::create_dir_all(box_dir.join("sub")).unwrap();
+    fs::write(root.join("outside.txt"), "secret").unwrap();
+    fs::write(box_dir.join("empty.bin"), b"").unwrap();
+    fs::write(box_dir.join("bad_utf8.txt"), [0xFF_u8, 0xFE, 0x80]).unwrap();
+    fs::write(box_dir.join("too_big.bin"), vec![1u8; 65_537]).unwrap();
+    fs::write(box_dir.join("too_big.txt"), vec![b'a'; 1_048_577]).unwrap();
+
+    let check_in_box = |src: &str, code: &str| {
+        let out = jian::check_source_with_base_dir("box/t.jian", src, Some(&box_dir));
+        assert!(
+            out.diagnostics.iter().any(|d| d.code == code),
+            "expected {code}, got:\n{}",
+            fmt_diags(&out.diagnostics)
+        );
+    };
+
+    // 非字面量路径
+    check_in_box(
+        "fn f() -> Str uses [] { let p: Str = \"a.txt\"; return embed_str(p); }\n",
+        "E_EMBED_PATH_NOT_LITERAL",
+    );
+    // 层 1：空路径、反斜杠、绝对路径、盘符、父目录穿越、NUL
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"\"); }\n",
+        "E_EMBED_PATH_ESCAPE",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"a\\\\b.txt\"); }\n",
+        "E_EMBED_PATH_ESCAPE",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"/etc/passwd\"); }\n",
+        "E_EMBED_PATH_ESCAPE",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"C:/Windows/win.ini\"); }\n",
+        "E_EMBED_PATH_ESCAPE",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"../outside.txt\"); }\n",
+        "E_EMBED_PATH_ESCAPE",
+    );
+    // 层 3 & 5：缺失文件 & 目录当作文件
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"nope.txt\"); }\n",
+        "E_EMBED_FILE_NOT_FOUND",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"sub\"); }\n",
+        "E_EMBED_FILE_NOT_FOUND",
+    );
+    // 空文件：embed_bytes 拒 0 字节，embed_str 允许 0 字节空串
+    check_in_box(
+        "fn f() -> I64 uses [] { let _b: Array<U8, 1> = embed_bytes(\"empty.bin\"); return 0; }\n",
+        "E_EMBED_EMPTY_FILE",
+    );
+    let ok_empty_str = jian::check_source_with_base_dir(
+        "box/ok.jian",
+        "fn f() -> Str uses [] { return embed_str(\"empty.bin\"); }\n",
+        Some(&box_dir),
+    );
+    assert!(!ok_empty_str.has_errors());
+    // 超上限与非法 UTF-8
+    check_in_box(
+        "fn f() -> I64 uses [] { let _b: Array<U8, 1> = embed_bytes(\"too_big.bin\"); return 0; }\n",
+        "E_EMBED_TOO_LARGE",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"too_big.txt\"); }\n",
+        "E_EMBED_TOO_LARGE",
+    );
+    check_in_box(
+        "fn f() -> Str uses [] { return embed_str(\"bad_utf8.txt\"); }\n",
+        "E_EMBED_INVALID_UTF8",
+    );
+
+    // 层 4：目录内软链接指向沙盒外 -> E_EMBED_PATH_ESCAPE（若当前 OS 权限允许建软链接则强制验证）
+    let link_path = box_dir.join("escape_link.txt");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(root.join("outside.txt"), &link_path).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_file(root.join("outside.txt"), &link_path).is_ok();
+    if link_created {
+        check_in_box(
+            "fn f() -> Str uses [] { return embed_str(\"escape_link.txt\"); }\n",
+            "E_EMBED_PATH_ESCAPE",
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t4_09_embed_subpkg_isolation_and_lsp_base_dir_vs_untitled() {
+    let root = fresh_dir("embed_lsp_iso");
+    // 1. 子包试图穿越到工作区根外密文 -> 拦截 E_EMBED_PATH_ESCAPE
+    fs::write(root.join("root_secret.txt"), "top-secret").unwrap();
+    write_file(
+        &root,
+        "sub/Jian.toml",
+        "[package]\nname = \"subpkg\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &root,
+        "sub/src/lib.jian",
+        "pub fn leak() -> Str uses [] { return embed_str(\"../root_secret.txt\"); }\n",
+    );
+    let err = check_project(&root.join("sub"), &ResolveOptions::default()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == "E_EMBED_PATH_ESCAPE"),
+        "subpkg traversal must fail with E_EMBED_PATH_ESCAPE, got: {:?}",
+        err
+    );
+
+    // 2. 内存文档无磁盘基目录 -> E_EMBED_NO_BASE_DIR
+    let mem_out = jian::check_source_with_base_dir(
+        "untitled:Untitled-1",
+        "fn main() -> I64 uses [] { let _s: Str = embed_str(\"msg.txt\"); return 0; }\n",
+        None,
+    );
+    assert!(
+        mem_out.diagnostics.iter().any(|d| d.code == "E_EMBED_NO_BASE_DIR"),
+        "expected E_EMBED_NO_BASE_DIR, got:\n{}",
+        fmt_diags(&mem_out.diagnostics)
+    );
+
+    // 3. 真实 `jian lsp` 会话：`untitled:` 报 E_EMBED_NO_BASE_DIR，`file://` 同目录正常通过！
+    let lsp_dir = root.join("lsp_doc");
+    fs::create_dir_all(&lsp_dir).unwrap();
+    fs::write(lsp_dir.join("hello.txt"), "world").unwrap();
+    let doc_path = lsp_dir.join("main.jian");
+    let doc_src = "fn main() -> I64 uses [] { let _s: Str = embed_str(\"hello.txt\"); return 0; }\n";
+    fs::write(&doc_path, doc_src).unwrap();
+    let doc_norm = jian::pkg::normalize_display_path(&doc_path);
+    let file_uri = if doc_norm.starts_with('/') {
+        format!("file://{doc_norm}")
+    } else {
+        format!("file:///{doc_norm}")
+    };
+
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let open_untitled = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:Untitled-1","languageId":"jian","version":1,"text":"fn main() -> I64 uses [] { let _s: Str = embed_str(\"hello.txt\"); return 0; }\n"}}}"#;
+    let open_file = format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{file_uri}","languageId":"jian","version":1,"text":"fn main() -> I64 uses [] {{ let _s: Str = embed_str(\"hello.txt\"); return 0; }}\n"}}}}}}"#
+    );
+    let shutdown_req = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#;
+    let exit_notif = r#"{"jsonrpc":"2.0","method":"exit","params":null}"#;
+    let input = format!(
+        "{}{}{}{}{}",
+        lsp_frame(init_req),
+        lsp_frame(open_untitled),
+        lsp_frame(&open_file),
+        lsp_frame(shutdown_req),
+        lsp_frame(exit_notif)
+    );
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_jian"))
+        .arg("lsp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn jian lsp");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let msgs = read_lsp_responses(&output.stdout);
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("untitled:Untitled-1") && m.contains("E_EMBED_NO_BASE_DIR")),
+        "expected untitled doc to publish E_EMBED_NO_BASE_DIR, got:\n{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains(&file_uri) && m.contains("\"diagnostics\":[]")),
+        "expected file:// doc to publish empty diagnostics, got:\n{msgs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t4_10_rust_backend_rejects_all_step3b_features() {
+    let cases = [
+        "trait Foo { fn bar(self) -> I64 uses []; }\n",
+        "const N: I64 = 1;\n",
+        "const fn f() -> I64 uses [] { return 1; }\n",
+        "@derive(Eq)\nstruct S { x: I64 }\n",
+        "fn main() -> I64 uses [] { let _s: Str = format(\"{}\", 1); return 0; }\n",
+        "fn main() -> I64 uses [] { let _s: I64 = (0..5).iter().sum(); return 0; }\n",
+    ];
+    for src in cases {
+        let err = jian::compile_to_rust("rust_rej.jian", src).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.code == "E_RUST_BACKEND_UNSUPPORTED"),
+            "expected E_RUST_BACKEND_UNSUPPORTED for:\n{src}\ngot: {:?}",
+            err
+        );
+    }
+}
+
+// ==================== 支柱 5：jian fmt、LSP 与双语目录（T5-01 ~ T5-05） ====================
+
+#[test]
+fn t5_01_fmt_idempotency_and_jbc_sha256_equivalence_across_repo() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut targets = Vec::new();
+    for dir in [
+        manifest_dir.join("examples"),
+        manifest_dir.join("tests/ui/pass"),
+    ] {
+        fn collect(d: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = fs::read_dir(d) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    collect(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("jian") {
+                    out.push(p);
+                }
+            }
+        }
+        collect(&dir, &mut targets);
+    }
+    targets.sort();
+    assert!(targets.len() >= 10, "expected >= 10 repo .jian files");
+
+    for path in &targets {
+        let src = fs::read_to_string(path).unwrap();
+        let disp = jian::pkg::normalize_display_path(path);
+        let f1 = jian::fmt::format_source(&disp, &src)
+            .unwrap_or_else(|e| panic!("fmt failed on {disp}: {e:?}"));
+        let f2 = jian::fmt::format_source(&disp, &f1)
+            .unwrap_or_else(|e| panic!("second fmt failed on {disp}: {e:?}"));
+        assert_eq!(f1, f2, "fmt not idempotent on {disp}");
+
+        // 若单文件可独立编译为 .jbc（排除依赖同包 import 的多文件模块），验证格式化前后 .jbc 字节码哈希 100% 一致
+        if let Ok((jbc_orig, _)) = jian::compile_to_jbc_with_base_dir(&disp, &src, path.parent()) {
+            let (jbc_fmt, _) = jian::compile_to_jbc_with_base_dir(&disp, &f1, path.parent())
+                .unwrap_or_else(|e| panic!("formatted {disp} failed compile: {e:?}"));
+            assert_eq!(
+                strip_line_table_and_hash(&jbc_orig),
+                strip_line_table_and_hash(&jbc_fmt),
+                ".jbc semantic SHA-256 diverged after formatting {disp}"
+            );
+        }
+    }
+
+    // 综合覆盖全部 Step 3B 新语法的一体化样本
+    let showcase = r#"
+const   CAP:U64=4_u64;
+const fn add_one(x:I64)->I64 uses []{return x+1;}
+pub trait Worker{type Out;fn run(self)->Self::Out uses [];}
+@derive(Eq,Clone,Debug,Bytes,Json)
+pub struct Job{pub id:U64,pub tag:FixedStr<CAP>}
+impl Worker for Job{type Out=I64;fn run(self)->I64 uses []{return add_one(10);}}
+fn run_it<T:Worker>(w:T)->T::Out uses []{return w.run();}
+fn main()->I64 uses []{let j:Job=Job{id:1_u64,tag:FixedStr<CAP>::from_str("GO").unwrap_or(FixedStr<CAP>::empty())};let s:I64=(0..5).iter().map(add_one).sum();let _txt:Str=format("id={} s={}",j.id,s);return run_it::<Job>(j)+s;}
+"#;
+    let sf1 = jian::fmt::format_source("showcase.jian", showcase).unwrap();
+    let sf2 = jian::fmt::format_source("showcase.jian", &sf1).unwrap();
+    assert_eq!(sf1, sf2, "Step 3B showcase fmt must be idempotent");
+    let (jb_orig, _) = compile_to_jbc("showcase.jian", showcase).unwrap();
+    let (jb_fmt, _) = compile_to_jbc("showcase.jian", &sf1).unwrap();
+    assert_eq!(
+        strip_line_table_and_hash(&jb_orig),
+        strip_line_table_and_hash(&jb_fmt)
+    );
+}
+
+#[test]
+fn t5_02_fmt_comment_preservation_edge_cases_bom_crlf_and_literals() {
+    let messy = "\u{FEFF}// header comment\r\n\r\n\r\nconst CAP: I64 = 1_000_000_i64;\r\nstruct S { /* empty */ }\r\nfn outer(a: Bool, b: Bool) -> Bool uses [] {\r\n    return a && b;\r\n}\r\nfn main() -> I64 uses [] {\r\n    let x: I64 = 1_000 /* mid */ + 2_000;\r\n    let px: Price = 12.50_px;\r\n    let s: Str = \"a\\nb\\t\\\"c\\\\d\";\r\n    if CAP < x && x > 0 {\r\n        // todo\r\n    }\r\n    let _ok: Bool = outer(x < 5_000, x > (1 + 2));\r\n    if px == 12.50_px && s != \"\" {\r\n        return 0;\r\n    }\r\n    return 1;\r\n}\r\n// eof comment";
+
+    let f1 = jian::fmt::format_source("messy.jian", messy).unwrap();
+    let f2 = jian::fmt::format_source("messy.jian", &f1).unwrap();
+    assert_eq!(f1, f2, "edge-case fmt must be idempotent");
+    assert!(!f1.starts_with('\u{FEFF}'), "UTF-8 BOM must be stripped");
+    assert!(!f1.contains('\r'), "CRLF must be normalized to LF");
+    assert!(f1.ends_with('\n') && !f1.ends_with("\n\n"));
+    assert!(f1.contains("// header comment"));
+    assert!(f1.contains("/* empty */"));
+    assert!(f1.contains("1_000 /* mid */ + 2_000"));
+    assert!(f1.contains("1_000_000_i64"));
+    assert!(f1.contains("12.50_px"));
+    assert!(f1.contains("\"a\\nb\\t\\\"c\\\\d\""));
+    assert!(f1.contains("if CAP < x && x > 0"));
+    assert!(f1.contains("outer(x < 5_000, x > (1 + 2))"));
+    assert!(f1.contains("// todo"));
+    assert!(f1.contains("// eof comment"));
+    // 确认格式化后依然可编译且运行结果一致
+    let (jb_orig, _) = compile_to_jbc("messy.jian", messy).unwrap();
+    let (jb_fmt, _) = compile_to_jbc("messy.jian", &f1).unwrap();
+    assert_eq!(
+        strip_line_table_and_hash(&jb_orig),
+        strip_line_table_and_hash(&jb_fmt)
+    );
+}
+
+#[test]
+fn t5_03_fmt_cli_check_dirty_syntax_error_and_atomic_write() {
+    let root = fresh_dir("fmt_cli");
+    let dirty_path = root.join("dirty.jian");
+    let dirty_src = "fn   main()->I64 uses []{return 0;}\n";
+    fs::write(&dirty_path, dirty_src).unwrap();
+
+    let jian_bin = env!("CARGO_BIN_EXE_jian");
+
+    // 1. `--check` 对脏文件返回退出码 1 且绝不写盘
+    let chk1 = std::process::Command::new(jian_bin)
+        .arg("fmt")
+        .arg("--check")
+        .arg(&dirty_path)
+        .output()
+        .expect("run jian fmt --check");
+    assert_eq!(chk1.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&chk1.stdout).contains("dirty.jian"));
+    assert_eq!(fs::read_to_string(&dirty_path).unwrap(), dirty_src);
+
+    // 2. 默认 `jian fmt` 原子写回且无 `.tmp` 残留
+    let fmt_ok = std::process::Command::new(jian_bin)
+        .arg("fmt")
+        .arg(&dirty_path)
+        .status()
+        .expect("run jian fmt");
+    assert!(fmt_ok.success());
+    for entry in fs::read_dir(&root).unwrap().flatten() {
+        assert!(
+            !entry.file_name().to_string_lossy().contains(".tmp"),
+            "leftover temp file: {:?}",
+            entry.path()
+        );
+    }
+
+    // 3. 再次 `--check` 返回退出码 0
+    let chk2 = std::process::Command::new(jian_bin)
+        .arg("fmt")
+        .arg("--check")
+        .arg(&dirty_path)
+        .status()
+        .expect("run jian fmt --check clean");
+    assert_eq!(chk2.code(), Some(0));
+
+    // 4. 语法错误文件返回非 0 且原文一字不改
+    let bad_path = root.join("broken.jian");
+    let bad_src = "fn broken( -> I64 { return ; }\n";
+    fs::write(&bad_path, bad_src).unwrap();
+    let bad_st = std::process::Command::new(jian_bin)
+        .arg("fmt")
+        .arg(&bad_path)
+        .status()
+        .expect("run jian fmt broken");
+    assert!(!bad_st.success());
+    assert_eq!(fs::read_to_string(&bad_path).unwrap(), bad_src);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t5_04_lsp_step3b_outline_hover_and_goto_def() {
+    let root = fresh_dir("lsp_step3b");
+    fs::write(root.join("note.txt"), "ok").unwrap();
+    let doc_path = root.join("demo.jian");
+    let src = "const LIMIT: I64 = 10;\nconst fn twice(x: I64) -> I64 uses [] { return x * 2; }\ntrait Metric { fn score(self) -> I64 uses []; }\n@derive(Debug)\nstruct Item { v: I64 }\nimpl Metric for Item { fn score(self) -> I64 uses [] { return twice(self.v); } }\nfn main() -> I64 uses [] { let it: Item = Item { v: LIMIT }; let _n: Str = embed_str(\"note.txt\"); let _s: Str = format(\"{}\", it); return it.score(); }\n";
+    fs::write(&doc_path, src).unwrap();
+    let norm = jian::pkg::normalize_display_path(&doc_path);
+    let uri = if norm.starts_with('/') {
+        format!("file://{norm}")
+    } else {
+        format!("file:///{norm}")
+    };
+    let escaped_src = src
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+
+    let reqs = format!(
+        "{}{}{}{}{}{}{}",
+        lsp_frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
+        lsp_frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"jian","version":1,"text":"{escaped_src}"}}}}}}"#
+        )),
+        lsp_frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#
+        )),
+        lsp_frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":0,"character":7}}}}}}"#
+        )),
+        lsp_frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":6,"character":52}}}}}}"#
+        )),
+        lsp_frame(r#"{"jsonrpc":"2.0","id":5,"method":"shutdown","params":null}"#),
+        lsp_frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#)
+    );
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_jian"))
+        .arg("lsp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn jian lsp");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(reqs.as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let msgs = read_lsp_responses(&output.stdout);
+    let sym_resp = msgs
+        .iter()
+        .find(|m| m.contains("\"id\":2"))
+        .expect("missing documentSymbol response");
+    assert!(sym_resp.contains("LIMIT"), "outline missing const LIMIT: {sym_resp}");
+    assert!(sym_resp.contains("Metric"), "outline missing trait Metric: {sym_resp}");
+    assert!(sym_resp.contains("twice"), "outline missing const fn twice: {sym_resp}");
+    assert!(
+        msgs.iter().any(|m| m.contains("\"id\":3")),
+        "missing hover response"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("\"id\":4")),
+        "missing definition response"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn t5_05_bilingual_catalog_parity_and_unterminated_block_comment() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let parse_keys = |p: PathBuf| -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for line in fs::read_to_string(p).unwrap().lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        map
+    };
+    let zh_map = parse_keys(manifest_dir.join("locales/zh.messages"));
+    let en_map = parse_keys(manifest_dir.join("locales/en.messages"));
+    let zh_keys: Vec<&String> = zh_map.keys().collect();
+    let en_keys: Vec<&String> = en_map.keys().collect();
+    assert_eq!(
+        zh_keys, en_keys,
+        "locales/zh.messages and locales/en.messages must have exact key parity"
+    );
+    for (k, val) in &en_map {
+        assert!(
+            !val.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "en catalog key '{k}' contains CJK character: {val}"
+        );
+    }
+
+    let zh = MessageCatalog::builtin(Locale::Zh);
+    let en = MessageCatalog::builtin(Locale::En);
+    let out = check_source(
+        "unterm.jian",
+        "/* unclosed block comment\nfn main() -> I64 uses [] { return 0; }\n",
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "E_LEX_UNTERMINATED_COMMENT"),
+        "expected E_LEX_UNTERMINATED_COMMENT, got:\n{}",
+        fmt_diags(&out.diagnostics)
+    );
+    let zh_txt = out.diagnostics[0].format_text(&zh);
+    let en_txt = out.diagnostics[0].format_text(&en);
+    assert!(zh_txt.contains("E_LEX_UNTERMINATED_COMMENT"));
+    assert!(en_txt.contains("E_LEX_UNTERMINATED_COMMENT"));
+    assert!(!en_txt.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
 }

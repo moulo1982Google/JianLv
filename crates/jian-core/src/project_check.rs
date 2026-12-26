@@ -602,50 +602,74 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
     //     2) 任何 `state module` 经任意条 `import` 边（含 `state -> normal -> hotfix`）可达 `hotfix module`。
     check_state_to_hotfix_isolation(&graph, &parsed_modules, &mod_edges, &mut diags);
 
-    // 6. 锁步运行 `Checker`（跨模块前向可见、零顺序依赖，含 trait/impl/单态化）
+    // 6. 锁步运行 `Checker`（跨模块前向可见、零顺序依赖，含 trait/impl/单态化与统一拓扑 const DAG）
     let mut checker = Checker::new("", info, ModuleScope::default());
-    // 6a. 收集所有模块类型名与特征名（并回写每模块本地 unit 后缀至 `parsed_modules[mid].scope`）
+    // 6a. 收集所有模块类型名、特征名与顶层 const/const fn 名（并回写每模块本地 unit 后缀至 `parsed_modules[mid].scope`）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.collect_module_type_names(&pm.program);
         parsed_modules[mid].scope.active_unit_suffixes =
             checker.scope.active_unit_suffixes.clone();
     }
+    // 6b-0. 统一拓扑 DAG 解析类型容量/派生、`const fn` 体校验与 `jian-vm` Tier-0 常量沙盒求值
+    {
+        let dag_mods: Vec<crate::const_eval::DagModInput<'_>> = ordered_mod_ids
+            .iter()
+            .map(|&mid| {
+                let pm = &parsed_modules[mid];
+                crate::const_eval::DagModInput {
+                    mod_id: pm.mod_id,
+                    file: pm.display_path.clone(),
+                    scope: pm.scope.clone(),
+                    base_dir: Some(graph.packages[pm.pkg_id].root_dir.clone()),
+                    program: &pm.program,
+                }
+            })
+            .collect();
+        checker.run_unified_const_dag(&dag_mods);
+    }
     // 6b-1. 收集所有模块特征签名（跨模块 `impl` 与泛型函数约束依赖）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.collect_module_trait_sigs(&pm.program);
     }
     // 6b-2. 收集所有模块字段、变体、状态机、效应与函数（含泛型函数）签名
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.collect_module_sigs(pm.mod_id, &pm.program);
     }
     // 6b-2b. 校验并注册所有模块 `@derive(...)` 白名单派生契约（先于用户 `impl` 以捕获重复实现）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.collect_module_derives(pm.mod_id, &pm.program);
     }
     // 6b-3. 收集并校验所有模块 `impl`（孤儿规则、Coherence、上限子集律）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.collect_module_impls(pm.mod_id, &pm.program);
     }
     // 6c. 全局签名就绪后执行递归环、非逃逸视图禁止入字段、冷态零堆穿透、复合线性禁入容器、256KB 栈上限检验
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.validate_module_types_post_sigs(&pm.program);
     }
     // 6d. 检查全部模块的函数体、impl 方法体与状态机规则
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];
-        checker.switch_module(&pm.display_path, pm.scope.clone());
+        let pkg_root = graph.packages[pm.pkg_id].root_dir.clone();
+        checker.switch_module_with_base(&pm.display_path, pm.scope.clone(), Some(pkg_root));
         checker.check_module_bodies(&pm.program);
     }
     // 6e. 排空编译期泛型单态化工作表
@@ -1143,6 +1167,23 @@ fn audit_visibility_leaks(
                         all_item_meta,
                         diags,
                     );
+                }
+                Item::Const(c) if vis_rank(c.vis) > 0 => {
+                    let key = format!("{}{}", pm.key_prefix, c.name);
+                    if let Some(cd) = info.const_defs.get(&key) {
+                        let mut refs = Vec::new();
+                        collect_ty_ref_keys(&cd.ty, &mut refs);
+                        check_leaks_against(
+                            &c.name,
+                            c.vis,
+                            &refs,
+                            &pm.display_path,
+                            c.span,
+                            info,
+                            all_item_meta,
+                            diags,
+                        );
+                    }
                 }
                 Item::Trait(t) if vis_rank(t.vis) > 0 => {
                     let key = format!("{}{}", pm.key_prefix, t.name);

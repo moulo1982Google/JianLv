@@ -210,6 +210,12 @@ impl Checker {
                     if self.info.generic_fns.contains_key(name) {
                         return Some((name.clone(), SymKind::Fn));
                     }
+                    if self.info.const_defs.contains_key(name) {
+                        return Some((name.clone(), SymKind::Const));
+                    }
+                    if self.known_fn_keys.contains(name) {
+                        return Some((name.clone(), SymKind::Fn));
+                    }
                 }
                 // 2. 查当前模块显式导入符号
                 if let Some(sym) = self.scope.imported_syms.get(name) {

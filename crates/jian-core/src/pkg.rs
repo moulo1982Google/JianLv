@@ -44,6 +44,14 @@ pub struct ResolvedDepEdge {
     pub dep_span: Span,
 }
 
+/// 包内通过 `embed_bytes`/`embed_str` 引用的静态嵌入资产（原始字节未篡改，纳入 `content_sha256`/缓存/vendor）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedAsset {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub sha256: String,
+}
+
 /// 已完成 MVS 收敛并按拓扑序编号的包节点。
 #[derive(Clone, Debug)]
 pub struct ResolvedPkg {
@@ -63,6 +71,7 @@ pub struct ResolvedPkg {
     pub git_commit: Option<String>,
     pub content_sha256: String,
     pub modules: Vec<ModuleFile>,
+    pub embedded_assets: Vec<EmbeddedAsset>,
     pub deps: Vec<ResolvedDepEdge>,
 }
 
@@ -280,6 +289,7 @@ struct LoadedPkg {
     git_commit: Option<String>,
     content_sha256: String,
     modules: Vec<ModuleFile>,
+    embedded_assets: Vec<EmbeddedAsset>,
 }
 
 /// 加载单个包目录：校验无 symlink、解析 `Jian.toml`、扫描 `src/` 模块防火墙、计算确定性 `content_sha256`。
@@ -336,11 +346,16 @@ fn load_single_package(
     if !diags.is_empty() {
         return Err(diags);
     }
+    let (embedded_assets, embed_raw_blobs) = scan_pkg_embedded_assets(&pkg_dir, &modules, &mut diags);
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     let has_cold_state = pkg_meta.layer == PkgLayer::State
         || modules
             .iter()
             .any(|m| module_declares_cold_state(&m.source));
-    let content_sha256 = compute_pkg_content_sha256(&manifest_src, &modules);
+    let content_sha256 =
+        compute_pkg_content_sha256_with_embeds(&manifest_src, &modules, &embed_raw_blobs);
 
     Ok(LoadedPkg {
         name: pkg_meta.name.clone(),
@@ -357,6 +372,7 @@ fn load_single_package(
         git_commit,
         content_sha256,
         modules,
+        embedded_assets,
     })
 }
 
@@ -583,8 +599,60 @@ fn scan_dir_recursive(
     }
 }
 
-/// 计算包确定性 `content_sha256`（`\r\n` 统一归一化为 `\n`，按相对路径升序）。
+/// 扫描包内全部模块的 `embed_bytes` / `embed_str` 资产，执行 5 层沙盒与无符号链接校验并返回按路径排序的原始字节。
+fn scan_pkg_embedded_assets(
+    pkg_dir: &Path,
+    modules: &[ModuleFile],
+    diags: &mut Vec<Diagnostic>,
+) -> (Vec<EmbeddedAsset>, Vec<(String, Vec<u8>)>) {
+    let mut by_rel: BTreeMap<String, (PathBuf, String, Vec<u8>)> = BTreeMap::new();
+    for m in modules {
+        let mut mod_total = 0usize;
+        for lit in crate::embed::scan_embed_literals(&m.display_path, &m.source) {
+            let callee = if lit.is_str { "embed_str" } else { "embed_bytes" };
+            match crate::embed::resolve_and_read_embed(
+                Some(pkg_dir),
+                callee,
+                &lit.raw_path,
+                lit.is_str,
+                &mut mod_total,
+                &m.display_path,
+                lit.span,
+            ) {
+                Ok((norm_rel, abs_path, bytes)) => {
+                    let digest = jian_vm::layout::hash_to_hex(&jian_vm::sha256::sha256_bytes(&bytes));
+                    by_rel
+                        .entry(norm_rel)
+                        .or_insert((abs_path, digest, bytes));
+                }
+                Err(d) => diags.push(d),
+            }
+        }
+    }
+    let mut assets = Vec::with_capacity(by_rel.len());
+    let mut blobs = Vec::with_capacity(by_rel.len());
+    for (rel_path, (abs_path, sha256, bytes)) in by_rel {
+        assets.push(EmbeddedAsset {
+            rel_path: rel_path.clone(),
+            abs_path,
+            sha256,
+        });
+        blobs.push((rel_path, bytes));
+    }
+    (assets, blobs)
+}
+
+/// 计算包确定性 `content_sha256`（源码 `\r\n` 归一化为 `\n`，按相对路径升序）。
 pub fn compute_pkg_content_sha256(manifest_src: &str, modules: &[ModuleFile]) -> String {
+    compute_pkg_content_sha256_with_embeds(manifest_src, modules, &[])
+}
+
+/// 计算包含嵌入静态资产的包确定性 `content_sha256`（嵌入资产严格按原始未篡改字节计算，绝不做 CRLF 替换）。
+pub fn compute_pkg_content_sha256_with_embeds(
+    manifest_src: &str,
+    modules: &[ModuleFile],
+    embed_raw_blobs: &[(String, Vec<u8>)],
+) -> String {
     let mut hasher = Sha256::new();
     let norm_manifest = manifest_src.replace("\r\n", "\n");
     feed_file_hash(&mut hasher, "Jian.toml", norm_manifest.as_bytes());
@@ -594,6 +662,19 @@ pub fn compute_pkg_content_sha256(manifest_src: &str, modules: &[ModuleFile]) ->
     for m in sorted {
         let norm_src = m.source.replace("\r\n", "\n");
         feed_file_hash(&mut hasher, &m.rel_path, norm_src.as_bytes());
+    }
+    if !embed_raw_blobs.is_empty() {
+        let mut sorted_embeds: Vec<&(String, Vec<u8>)> = embed_raw_blobs.iter().collect();
+        sorted_embeds.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel_path, raw_bytes) in sorted_embeds {
+            hasher.update(b"EMBED ");
+            hasher.update(rel_path.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(raw_bytes.len().to_string().as_bytes());
+            hasher.update(b"\n");
+            hasher.update(raw_bytes);
+            hasher.update(b"\n");
+        }
     }
     hasher.finalize_hex()
 }
@@ -1189,6 +1270,7 @@ pub fn resolve_package_graph(
             git_commit: lp.git_commit.clone(),
             content_sha256: lp.content_sha256.clone(),
             modules: lp.modules.clone(),
+            embedded_assets: lp.embedded_assets.clone(),
             deps,
         });
     }
@@ -1968,6 +2050,24 @@ pub fn vendor_packages(graph: &ResolvedGraph) -> Result<PathBuf, Vec<Diagnostic>
                 let _ = fs::create_dir_all(parent);
             }
             let _ = fs::write(&target_file, &m.source);
+        }
+        for ea in &p.embedded_assets {
+            let src_joined = p.root_dir.join(&ea.rel_path);
+            if !ensure_not_symlink(&src_joined, &p.manifest_display, Span::new(1, 1, 1), &mut diags)
+                || !ensure_not_symlink(
+                    &ea.abs_path,
+                    &p.manifest_display,
+                    Span::new(1, 1, 1),
+                    &mut diags,
+                )
+            {
+                continue;
+            }
+            let target_asset = dst.join(&ea.rel_path);
+            if let Some(parent) = target_asset.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&ea.abs_path, &target_asset);
         }
     }
 

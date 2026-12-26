@@ -120,6 +120,24 @@ pub fn lower_project_to_jbc(
     mb.lower_all(&tasks, cold_schemas, cold_hash, export_hash, entry_main_key, is_hotfix_pack)
 }
 
+/// 编译期常量求值沙盒专用轻量模块描述（仅纳入已通过静态校验的 `const fn` 与当前合成求值入口）。
+pub(crate) struct ConstEvalModule<'a> {
+    pub(crate) file: String,
+    pub(crate) key_prefix: String,
+    pub(crate) module_kind: ModuleKind,
+    pub(crate) const_fns: Vec<&'a FnDecl>,
+    pub(crate) extra_eval_fn: Option<&'a FnDecl>,
+}
+
+/// 将编译期常量求值子集（全部可达 `const fn` + 当前合成 `__jian_const_eval_*` 入口）降级为独立 `.jbc` 模块。
+pub(crate) fn lower_const_eval_to_jbc(
+    eval_mods: &[ConstEvalModule<'_>],
+    info: &TypeInfo,
+) -> Result<JbcModule, String> {
+    let mut mb = MirModuleBuilder::new(info, LayoutBuilder::for_single_file(info));
+    mb.lower_const_eval_all(eval_mods)
+}
+
 struct ModuleTask<'a> {
     mod_id: usize,
     file: String,
@@ -206,6 +224,15 @@ struct PendingHandlerMethod {
     span_line: u32,
 }
 
+enum PendingDynamicFn {
+    Handler(Box<PendingHandlerMethod>),
+    EmbedBlob {
+        fn_id: u32,
+        arr_lid: LayoutId,
+        bytes: Vec<u8>,
+    },
+}
+
 pub(crate) struct MirModuleBuilder<'a> {
     pub(crate) info: &'a TypeInfo,
     pub(crate) lb: LayoutBuilder<'a>,
@@ -222,7 +249,8 @@ pub(crate) struct MirModuleBuilder<'a> {
     effect_call_sites: Vec<EffectCallSite>,
     effect_call_site_map: HashMap<(u16, u16), u32>,
     effect_handlers: Vec<EffectHandlerDesc>,
-    pending_handlers: std::collections::VecDeque<PendingHandlerMethod>,
+    pending_dynamic_fns: std::collections::VecDeque<PendingDynamicFn>,
+    embed_blob_fn_ids: HashMap<(LayoutId, [u8; 32]), u32>,
     next_fn_id: u32,
     pub(crate) fn_sigs: HashMap<String, LoweredFnSig>,
     sm_step_fn_ids: HashMap<String, u32>,
@@ -248,11 +276,226 @@ impl<'a> MirModuleBuilder<'a> {
             effect_call_sites: Vec::new(),
             effect_call_site_map: HashMap::new(),
             effect_handlers: Vec::new(),
-            pending_handlers: std::collections::VecDeque::new(),
+            pending_dynamic_fns: std::collections::VecDeque::new(),
+            embed_blob_fn_ids: HashMap::new(),
             next_fn_id: 0,
             fn_sigs: HashMap::new(),
             sm_step_fn_ids: HashMap::new(),
         }
+    }
+
+    fn get_or_register_embed_blob_fn(&mut self, arr_lid: LayoutId, bytes: &[u8]) -> u32 {
+        let hash = jian_vm::sha256::sha256_bytes(bytes);
+        if let Some(&fid) = self.embed_blob_fn_ids.get(&(arr_lid, hash)) {
+            return fid;
+        }
+        let fn_id = self.next_fn_id;
+        self.next_fn_id += 1;
+        self.embed_blob_fn_ids.insert((arr_lid, hash), fn_id);
+        self.pending_dynamic_fns
+            .push_back(PendingDynamicFn::EmbedBlob {
+                fn_id,
+                arr_lid,
+                bytes: bytes.to_vec(),
+            });
+        fn_id
+    }
+
+    fn lower_embed_blob_fn(&mut self, fn_id: u32, arr_lid: LayoutId, bytes: &[u8]) -> Result<JbcFunc, String> {
+        let u8_lid = self.lb.intern_ty(&Ty::u8())?;
+        let reg_types = vec![
+            RegTy::MutPtr(arr_lid),
+            RegTy::U64,
+            RegTy::U8,
+            RegTy::MutPtr(u8_lid),
+        ];
+        let mut code = Vec::new();
+        code.push(enc_ri(Opcode::ZeroMem, 0, 0, bytes.len() as u32));
+        let mut last_b: Option<u8> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == 0 {
+                continue;
+            }
+            code.push(enc_ri(Opcode::ConstU32Zero, 0, 1, i as u32));
+            if last_b != Some(b) {
+                code.push(enc_ri(Opcode::ConstU32Zero, 0, 2, b as u32));
+                last_b = Some(b);
+            }
+            code.push(enc_rrr(Opcode::ElemMutPtr, 0, 3, 0, 1));
+            code.push(enc_rrr(Opcode::StoreVal, 0, 3, 2, 0));
+        }
+        code.push(enc_ri(Opcode::RetVoid, 0, 0, 0));
+        Ok(JbcFunc {
+            name: format!("__jian_embed_blob_{fn_id}"),
+            file: "<embed>".to_string(),
+            module_kind: ModuleKind::Normal,
+            fn_flags: 0,
+            param_reg_slots: 1,
+            has_sret: true,
+            ret_reg_ty: RegTy::Void,
+            sret_layout_id: arr_lid,
+            frame_mem_bytes: 0,
+            frame_slots: Vec::new(),
+            required_effects: Vec::new(),
+            reads_states: Vec::new(),
+            reg_types,
+            code,
+            line_table: Vec::new(),
+        })
+    }
+
+    fn lower_const_eval_all(&mut self, eval_mods: &[ConstEvalModule<'_>]) -> Result<JbcModule, String> {
+        let mut pending: Vec<(String, String, String, String, ModuleKind, &FnDecl)> = Vec::new();
+        for em in eval_mods {
+            for &f in &em.const_fns {
+                let key = format!("{}{}", em.key_prefix, f.name);
+                let canon = key.clone();
+                pending.push((
+                    key,
+                    canon,
+                    em.file.clone(),
+                    em.key_prefix.clone(),
+                    em.module_kind,
+                    f,
+                ));
+            }
+            if let Some(ef) = em.extra_eval_fn {
+                let key = format!("{}{}", em.key_prefix, ef.name);
+                let canon = key.clone();
+                pending.push((
+                    key,
+                    canon,
+                    em.file.clone(),
+                    em.key_prefix.clone(),
+                    em.module_kind,
+                    ef,
+                ));
+            }
+        }
+        pending.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let mut iter_pending: Vec<(String, IterPipeKind)> = self
+            .info
+            .owned_iter_types
+            .iter()
+            .map(|(k, p)| (owned_iter_next_fn_key(k), p.clone()))
+            .collect();
+        iter_pending.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (idx, (key, canon, _, _, module_kind, decl)) in pending.iter().enumerate() {
+            let fn_id = idx as u32;
+            let (ptys, rty, _) = self
+                .info
+                .fn_sigs
+                .get(key)
+                .cloned()
+                .ok_or_else(|| format!("missing const eval fn signature '{key}'"))?;
+            let mut param_reg_tys = Vec::new();
+            let (has_sret, sret_layout_id, ret_reg_ty) = match self.val_kind_of(&rty)? {
+                ValKind::Unit => (false, 0, RegTy::Void),
+                ValKind::Scalar(rt) => (false, 0, rt),
+                ValKind::I128 => (false, 0, RegTy::I128Lo),
+                ValKind::Agg(lid) => {
+                    param_reg_tys.push(RegTy::MutPtr(lid));
+                    (true, lid, RegTy::Void)
+                }
+            };
+            for pt in &ptys {
+                self.push_param_reg_tys(&mut param_reg_tys, pt)?;
+            }
+            let mut fflags = 0u32;
+            if *module_kind == ModuleKind::State {
+                fflags |= fn_flags::IS_COLD_STATE;
+            } else if *module_kind == ModuleKind::Hotfix {
+                fflags |= fn_flags::IS_HOTFIX;
+            }
+            if !decl.ensures.is_empty() {
+                fflags |= fn_flags::HAS_ENSURES;
+            }
+            self.fn_sigs.insert(
+                key.clone(),
+                LoweredFnSig {
+                    fn_id,
+                    canonical_name: canon.clone(),
+                    has_sret,
+                    sret_layout_id,
+                    param_reg_tys,
+                    ret_reg_ty,
+                    required_effects: Vec::new(),
+                    reads_states: Vec::new(),
+                    fn_flags: fflags,
+                },
+            );
+        }
+
+        let base_iter_id = pending.len() as u32;
+        for (off, (key, pipe)) in iter_pending.iter().enumerate() {
+            let fn_id = base_iter_id + off as u32;
+            let self_lid = self.lb.intern_ty(&Ty::Iter(Box::new(pipe.clone())))?;
+            let ret_ty = Ty::Option(Box::new(pipe.item_ty()));
+            let ret_lid = self.lb.intern_ty(&ret_ty)?;
+            self.fn_sigs.insert(
+                key.clone(),
+                LoweredFnSig {
+                    fn_id,
+                    canonical_name: key.clone(),
+                    has_sret: true,
+                    sret_layout_id: ret_lid,
+                    param_reg_tys: vec![RegTy::MutPtr(ret_lid), RegTy::MutPtr(self_lid)],
+                    ret_reg_ty: RegTy::Void,
+                    required_effects: Vec::new(),
+                    reads_states: Vec::new(),
+                    fn_flags: 0,
+                },
+            );
+        }
+
+        self.next_fn_id = (pending.len() + iter_pending.len()) as u32;
+        let mut functions = Vec::with_capacity(self.next_fn_id as usize);
+        for (key, _, file, key_prefix, module_kind, decl) in &pending {
+            let func = self.lower_user_fn(key, file, key_prefix, *module_kind, decl)?;
+            functions.push(func);
+        }
+        for (key, pipe) in &iter_pending {
+            let func = self.lower_owned_iter_next_fn(key, pipe)?;
+            functions.push(func);
+        }
+        while let Some(job) = self.pending_dynamic_fns.pop_front() {
+            let func = match job {
+                PendingDynamicFn::Handler(h) => {
+                    debug_assert_eq!(functions.len() as u32, h.fn_id);
+                    self.lower_handler_method_fn(&h)?
+                }
+                PendingDynamicFn::EmbedBlob {
+                    fn_id,
+                    arr_lid,
+                    bytes,
+                } => {
+                    debug_assert_eq!(functions.len() as u32, fn_id);
+                    self.lower_embed_blob_fn(fn_id, arr_lid, &bytes)?
+                }
+            };
+            functions.push(func);
+        }
+
+        Ok(JbcModule {
+            format_major: jian_vm::jbc::JBC_FORMAT_MAJOR,
+            format_minor: jian_vm::jbc::JBC_FORMAT_MINOR,
+            flags: 0,
+            entry_fn_id: u32::MAX,
+            cold_schema_hash: crate::layout::compute_cold_table_hash(&[]),
+            export_abi_hash: [0u8; 32],
+            string_pool: std::mem::take(&mut self.string_pool),
+            const64: std::mem::take(&mut self.const64),
+            const128: std::mem::take(&mut self.const128),
+            jump_tables: std::mem::take(&mut self.jump_tables),
+            layouts: std::mem::take(&mut self.lb.layouts),
+            cold_schemas: Vec::new(),
+            effects: Vec::new(),
+            effect_call_sites: Vec::new(),
+            effect_handlers: Vec::new(),
+            functions,
+        })
     }
 
     pub(crate) fn intern_str(&mut self, s: &str) -> u32 {
@@ -858,9 +1101,21 @@ impl<'a> MirModuleBuilder<'a> {
             };
             functions.push(func);
         }
-        while let Some(job) = self.pending_handlers.pop_front() {
-            let func = self.lower_handler_method_fn(&job)?;
-            debug_assert_eq!(functions.len() as u32, job.fn_id);
+        while let Some(job) = self.pending_dynamic_fns.pop_front() {
+            let func = match job {
+                PendingDynamicFn::Handler(h) => {
+                    debug_assert_eq!(functions.len() as u32, h.fn_id);
+                    self.lower_handler_method_fn(&h)?
+                }
+                PendingDynamicFn::EmbedBlob {
+                    fn_id,
+                    arr_lid,
+                    bytes,
+                } => {
+                    debug_assert_eq!(functions.len() as u32, fn_id);
+                    self.lower_embed_blob_fn(fn_id, arr_lid, &bytes)?
+                }
+            };
             functions.push(func);
         }
 
@@ -2907,8 +3162,53 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     // ==================== Place（左值与借用地址）降级 ====================
 
+    fn mir_val_to_temp_place(
+        &mut self,
+        mv: MirVal,
+        ety: &Ty,
+        line: u32,
+    ) -> Result<PlaceLoc, String> {
+        match mv {
+            MirVal::Unit => Ok(PlaceLoc::VarUnit),
+            MirVal::Reg(r) => Ok(PlaceLoc::VarReg {
+                reg: r,
+                is_i128: false,
+            }),
+            MirVal::I128(r) => Ok(PlaceLoc::VarReg {
+                reg: r,
+                is_i128: true,
+            }),
+            MirVal::Ptr { reg, lid, is_mut } => Ok(PlaceLoc::MemPtr {
+                ptr: reg,
+                lid,
+                is_mut,
+            }),
+            other => {
+                let lid = self.mb.lb.intern_ty(ety)?;
+                let slot_idx = self.alloc_frame_slot(lid);
+                let ptr = self.alloc_reg(RegTy::MutPtr(lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, ptr, slot_idx, line);
+                self.copy_val_to_mem(ptr, lid, other, line)?;
+                Ok(PlaceLoc::VarSlot { slot_idx, lid })
+            }
+        }
+    }
+
     pub(crate) fn lower_place(&mut self, expr: &Expr, require_mut: bool) -> Result<PlaceLoc, String> {
         let line = expr.span.line as u32;
+        if let Some(ResolvedPathTarget::ConstRef(const_key)) =
+            self.mb.info.resolved_paths.get(&expr.id).cloned()
+        {
+            let ety = self
+                .mb
+                .info
+                .expr_tys
+                .get(&expr.id)
+                .cloned()
+                .unwrap_or(Ty::Unit);
+            let mv = self.lower_const_ref(&const_key, &ety, None, line)?;
+            return self.mir_val_to_temp_place(mv, &ety, line);
+        }
         match &expr.kind {
             ExprKind::Ident(n) => {
                 let lv = self
@@ -3160,6 +3460,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     lid,
                     is_mut: false,
                 },
+                steps: Vec::new(),
+                final_lid: lid,
+                can_mut: false,
+            });
+        }
+        if let Some(ResolvedPathTarget::ConstRef(const_key)) =
+            self.mb.info.resolved_paths.get(&expr.id).cloned()
+        {
+            let mv = self.lower_const_ref(&const_key, &ety, None, line)?;
+            let (ptr, lid, is_mut) = self.expect_ptr(mv, line)?;
+            return Ok(DeferredPlace {
+                base: DeferredBase::RegPtr { ptr, lid, is_mut },
                 steps: Vec::new(),
                 final_lid: lid,
                 can_mut: false,
@@ -3633,8 +3945,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .map_err(|_| "failed to parse fixed-point literal".to_string())?;
                 Ok(self.emit_int_const(IntWidth::I64, raw as i128, line))
             }
-            ExprKind::Ident(_)
-            | ExprKind::SelfVal
+            ExprKind::Ident(_) => {
+                if let Some(ResolvedPathTarget::ConstRef(const_key)) =
+                    self.mb.info.resolved_paths.get(&expr.id).cloned()
+                {
+                    return self.lower_const_ref(&const_key, &expr_ty, dst_slot, line);
+                }
+                let loc = self.lower_place(expr, false)?;
+                self.load_from_place(loc, dst_slot, line)
+            }
+            ExprKind::SelfVal
             | ExprKind::StateField { .. }
             | ExprKind::EventField { .. } => {
                 let loc = self.lower_place(expr, false)?;
@@ -3713,10 +4033,31 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Await { call } => self.lower_await(call, &expr_ty, dst_slot, line),
             ExprKind::With(w) => self.lower_with(expr.id, w, dst_slot, line),
             ExprKind::Format { args } => self.lower_format_expr(expr.id, args, line),
-            ExprKind::Range { .. }
-            | ExprKind::EmbedBytes { .. }
-            | ExprKind::EmbedStr { .. } => {
-                Err("Step 3B expression lowering not yet enabled in Phase C".to_string())
+            ExprKind::EmbedBytes { .. } => {
+                let bytes = self
+                    .mb
+                    .info
+                    .embedded_bytes
+                    .get(&expr.id)
+                    .cloned()
+                    .ok_or_else(|| format!("missing embedded_bytes payload for expr #{}", expr.id))?;
+                self.lower_raw_u8_array(&bytes, &expr_ty, dst_slot, line)
+            }
+            ExprKind::EmbedStr { .. } => {
+                let s = self
+                    .mb
+                    .info
+                    .embedded_strs
+                    .get(&expr.id)
+                    .cloned()
+                    .ok_or_else(|| format!("missing embedded_str payload for expr #{}", expr.id))?;
+                let sid = self.mb.intern_str(&s);
+                let r = self.alloc_reg(RegTy::Str);
+                self.emit_ri(Opcode::ConstStr, 0, r, sid, line);
+                Ok(MirVal::Reg(r))
+            }
+            ExprKind::Range { .. } => {
+                Err("bare range expression must be consumed by .iter()".to_string())
             }
         }
     }
@@ -3826,29 +4167,31 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 .map(|(p, ty)| (p.name.clone(), ty))
                 .collect();
 
-            self.mb.pending_handlers.push_back(PendingHandlerMethod {
-                fn_id,
-                canonical_name: format!("{}::__with_{hid}_{}", self.name, mdesc.name),
-                file: self.file.clone(),
-                key_prefix: self.key_prefix.clone(),
-                module_kind: self.module_kind,
-                is_async: mdesc.is_async,
-                has_sret: mdesc.has_sret,
-                sret_layout_id: mdesc.sret_layout_id,
-                param_reg_tys: full_param_reg_tys,
-                ret_reg_ty: mdesc.ret_reg_ty,
-                ret_ty,
-                captures: captures.clone(),
-                params: named_params,
-                required_effects: outer_required_effects.clone(),
-                reads_states: if mdesc.is_async {
-                    Vec::new()
-                } else {
-                    self.reads_states.clone()
-                },
-                body: wm.body.clone(),
-                span_line: wm.span.line as u32,
-            });
+            self.mb
+                .pending_dynamic_fns
+                .push_back(PendingDynamicFn::Handler(Box::new(PendingHandlerMethod {
+                    fn_id,
+                    canonical_name: format!("{}::__with_{hid}_{}", self.name, mdesc.name),
+                    file: self.file.clone(),
+                    key_prefix: self.key_prefix.clone(),
+                    module_kind: self.module_kind,
+                    is_async: mdesc.is_async,
+                    has_sret: mdesc.has_sret,
+                    sret_layout_id: mdesc.sret_layout_id,
+                    param_reg_tys: full_param_reg_tys,
+                    ret_reg_ty: mdesc.ret_reg_ty,
+                    ret_ty,
+                    captures: captures.clone(),
+                    params: named_params,
+                    required_effects: outer_required_effects.clone(),
+                    reads_states: if mdesc.is_async {
+                        Vec::new()
+                    } else {
+                        self.reads_states.clone()
+                    },
+                    body: wm.body.clone(),
+                    span_line: wm.span.line as u32,
+                })));
         }
 
         self.mb.effect_handlers.push(EffectHandlerDesc {
@@ -5449,6 +5792,277 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
+    fn emit_const_pattern_cmp(
+        &mut self,
+        cty: &Ty,
+        hv: &jian_vm::vm::HostVal,
+        val: MirVal,
+        fail_patches: &mut Vec<usize>,
+        line: u32,
+    ) -> Result<(), String> {
+        match (cty.strip_refinement(), hv) {
+            (Ty::Bool, jian_vm::vm::HostVal::Bool(expected)) => {
+                let r = self.expect_reg(val)?;
+                let p = self.cur_pc();
+                if *expected {
+                    self.emit_br(Opcode::BrIfFalse, 0, r, 0, line);
+                } else {
+                    self.emit_br(Opcode::BrIfTrue, 0, r, 0, line);
+                }
+                fail_patches.push(p);
+                Ok(())
+            }
+            (Ty::Int { width, .. }, _) => {
+                let cval = match hv {
+                    jian_vm::vm::HostVal::I128(v) => *v,
+                    other => crate::const_eval::host_val_to_i128(other).unwrap_or(0),
+                };
+                let cv = self.emit_int_const(width, cval, line);
+                let ne = self.emit_int_cmp(width, CmpCond::Ne, val, cv, line)?;
+                let p = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, ne, 0, line);
+                fail_patches.push(p);
+                Ok(())
+            }
+            (Ty::Fixed { .. } | Ty::Bps { .. }, jian_vm::vm::HostVal::I64(cval)) => {
+                let cv = self.emit_int_const(IntWidth::I64, *cval as i128, line);
+                let ne = self.emit_int_cmp(IntWidth::I64, CmpCond::Ne, val, cv, line)?;
+                let p = self.cur_pc();
+                self.emit_br(Opcode::BrIfTrue, 0, ne, 0, line);
+                fail_patches.push(p);
+                Ok(())
+            }
+            _ => Err(format!("unsupported const pattern type '{cty}'")),
+        }
+    }
+
+    fn lower_const_ref(
+        &mut self,
+        const_key: &str,
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let cd = self
+            .mb
+            .info
+            .const_defs
+            .get(const_key)
+            .ok_or_else(|| format!("missing const definition '{const_key}'"))?;
+        let val = cd
+            .evaluated
+            .clone()
+            .ok_or_else(|| format!("const '{const_key}' has no evaluated value"))?;
+        self.emit_const_host_val(&val, expr_ty, dst_slot, line)
+    }
+
+    fn lower_raw_u8_array(
+        &mut self,
+        bytes: &[u8],
+        expr_ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let arr_lid = self.mb.lb.intern_ty(expr_ty)?;
+        let (dp, out_val) = self.resolve_target_ptr(dst_slot, arr_lid, line);
+        if bytes.len() > 64 {
+            let blob_fn_id = self.mb.get_or_register_embed_blob_fn(arr_lid, bytes);
+            let arg_base = self.alloc_reg(RegTy::MutPtr(arr_lid));
+            self.emit_rrr(Opcode::Mov, 0, arg_base, dp, 0, line);
+            self.emit_call(Opcode::Call, 0, arg_base, blob_fn_id, line);
+            return Ok(out_val);
+        }
+        let u8_lid = self.mb.lb.intern_ty(&Ty::u8())?;
+        self.emit_ri(Opcode::ZeroMem, 0, dp, bytes.len() as u32, line);
+        let idx_r = self.alloc_reg(RegTy::U64);
+        let val_r = self.alloc_reg(RegTy::U8);
+        let ep_r = self.alloc_reg(RegTy::MutPtr(u8_lid));
+        let mut last_b: Option<u8> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == 0 {
+                continue;
+            }
+            self.emit_ri(Opcode::ConstU32Zero, 0, idx_r, i as u32, line);
+            if last_b != Some(b) {
+                self.emit_ri(Opcode::ConstU32Zero, 0, val_r, b as u32, line);
+                last_b = Some(b);
+            }
+            self.emit_rrr(Opcode::ElemMutPtr, 0, ep_r, dp, idx_r, line);
+            self.emit_rrr(Opcode::StoreVal, 0, ep_r, val_r, 0, line);
+        }
+        Ok(out_val)
+    }
+
+    fn emit_const_host_val(
+        &mut self,
+        val: &jian_vm::vm::HostVal,
+        ty: &Ty,
+        dst_slot: Option<SlotTarget>,
+        line: u32,
+    ) -> Result<MirVal, String> {
+        use jian_vm::vm::HostVal;
+        let base = ty.strip_refinement();
+        match (&base, val) {
+            (Ty::Unit, HostVal::Unit) => Ok(MirVal::Unit),
+            (Ty::Bool, HostVal::Bool(b)) => {
+                let r = self.alloc_reg(RegTy::Bool);
+                self.emit_ri(Opcode::ConstBool, 0, r, u32::from(*b), line);
+                Ok(MirVal::Reg(r))
+            }
+            (Ty::Int { width, .. }, _) => {
+                let iv = crate::const_eval::host_val_to_i128(val)
+                    .ok_or_else(|| format!("const int value mismatch for {base}"))?;
+                Ok(self.emit_int_const(*width, iv, line))
+            }
+            (Ty::Fixed { .. } | Ty::Bps { .. }, HostVal::I64(raw)) => {
+                Ok(self.emit_int_const(IntWidth::I64, *raw as i128, line))
+            }
+            (Ty::Str, HostVal::Str(s)) => {
+                let sid = self.mb.intern_str(s);
+                let r = self.alloc_reg(RegTy::Str);
+                self.emit_ri(Opcode::ConstStr, 0, r, sid, line);
+                Ok(MirVal::Reg(r))
+            }
+            (Ty::FixedStr(_), HostVal::FixedStr(s)) => {
+                let opt_ty = Ty::Option(Box::new(base.clone()));
+                let opt_lid = self.mb.lb.intern_ty(&opt_ty)?;
+                let opt_slot = self.alloc_frame_slot(opt_lid);
+                let opt_ptr = self.alloc_reg(RegTy::MutPtr(opt_lid));
+                self.emit_ri(Opcode::FrameSlotPtr, 0, opt_ptr, opt_slot, line);
+                let sid = self.mb.intern_str(s);
+                let sr = self.alloc_reg(RegTy::Str);
+                self.emit_ri(Opcode::ConstStr, 0, sr, sid, line);
+                self.emit_rrr(Opcode::FixedStrFromStr, 0, opt_ptr, sr, 0, line);
+                self.load_variant_field_as_val(opt_ptr, 1, 0, &base, dst_slot, line)
+            }
+            (Ty::Array(elem_ty, _), HostVal::Array(elems)) => {
+                if matches!(elem_ty.strip_refinement(), Ty::Int { width: IntWidth::U8, .. }) {
+                    let mut raw_bytes = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        let HostVal::U8(b) = e else {
+                            return Err("expected U8 element in Array<U8, N> const".to_string());
+                        };
+                        raw_bytes.push(*b);
+                    }
+                    return self.lower_raw_u8_array(&raw_bytes, &base, dst_slot, line);
+                }
+                let arr_lid = self.mb.lb.intern_ty(&base)?;
+                let elem_lid = self.mb.lb.intern_ty(elem_ty)?;
+                let arr_sz = self.mb.lb.layouts[arr_lid as usize].size;
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, arr_lid, line);
+                self.emit_ri(Opcode::ZeroMem, 0, dp, arr_sz, line);
+                for (i, e) in elems.iter().enumerate() {
+                    let ev = self.emit_const_host_val(e, elem_ty, None, line)?;
+                    let idx_r = self.alloc_reg(RegTy::U64);
+                    self.emit_ri(Opcode::ConstU32Zero, 0, idx_r, i as u32, line);
+                    let ep = self.alloc_reg(RegTy::MutPtr(elem_lid));
+                    self.emit_rrr(Opcode::ElemMutPtr, 0, ep, dp, idx_r, line);
+                    self.copy_val_to_mem(ep, elem_lid, ev, line)?;
+                }
+                Ok(out_val)
+            }
+            (Ty::Struct(sk), HostVal::Record(fvals)) => {
+                let slid = self.mb.lb.intern_ty(&base)?;
+                let sz = self.mb.lb.layouts[slid as usize].size;
+                let field_tys: Vec<Ty> = self
+                    .mb
+                    .info
+                    .structs
+                    .get(sk)
+                    .map(|sd| sd.fields.iter().map(|(_, t)| t.clone()).collect())
+                    .ok_or_else(|| format!("missing struct def '{sk}' for const"))?;
+                let field_descs = self.mb.lb.layouts[slid as usize]
+                    .product_fields()
+                    .ok_or_else(|| format!("struct layout L{slid} missing fields"))?
+                    .to_vec();
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, slid, line);
+                self.emit_ri(Opcode::ZeroMem, 0, dp, sz, line);
+                for ((fd, fty), fv) in field_descs.iter().zip(field_tys.iter()).zip(fvals.iter()) {
+                    let mv = self.emit_const_host_val(fv, fty, None, line)?;
+                    self.store_product_field(dp, fd.offset, fd.layout_id, mv, line)?;
+                }
+                Ok(out_val)
+            }
+            (Ty::Option(inner), HostVal::Sum { tag, fields }) => {
+                let olid = self.mb.lb.intern_ty(&base)?;
+                let some_lid = match self.mb.lb.layouts[olid as usize].kind {
+                    LayoutKind::Option { some_layout, .. } => some_layout,
+                    _ => return Err("invalid Option layout for const".to_string()),
+                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
+                self.emit_ri(Opcode::InitVariant, 0, dp, u32::from(*tag), line);
+                if *tag == 1 {
+                    let fv = fields
+                        .first()
+                        .ok_or_else(|| "Option::Some const missing payload".to_string())?;
+                    let mv = self.emit_const_host_val(fv, inner, None, line)?;
+                    self.store_val_into_variant_field(dp, 1, 0, some_lid, mv, line)?;
+                }
+                Ok(out_val)
+            }
+            (Ty::Result(ok_ty, err_ty), HostVal::Sum { tag, fields }) => {
+                let rlid = self.mb.lb.intern_ty(&base)?;
+                let (ok_lid, err_lid) = match self.mb.lb.layouts[rlid as usize].kind {
+                    LayoutKind::Result {
+                        ok_layout,
+                        err_layout,
+                        ..
+                    } => (ok_layout, err_layout),
+                    _ => return Err("invalid Result layout for const".to_string()),
+                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, rlid, line);
+                self.emit_ri(Opcode::InitVariant, 0, dp, u32::from(*tag), line);
+                let (fty, flid) = if *tag == 0 {
+                    (ok_ty.as_ref(), ok_lid)
+                } else {
+                    (err_ty.as_ref(), err_lid)
+                };
+                let fv = fields
+                    .first()
+                    .ok_or_else(|| "Result const missing payload".to_string())?;
+                let mv = self.emit_const_host_val(fv, fty, None, line)?;
+                self.store_val_into_variant_field(dp, *tag, 0, flid, mv, line)?;
+                Ok(out_val)
+            }
+            (Ty::Enum(ek), HostVal::Sum { tag, fields }) => {
+                let elid = self.mb.lb.intern_ty(&base)?;
+                let vfield_tys: Vec<Ty> = self
+                    .mb
+                    .info
+                    .enums
+                    .get(ek)
+                    .and_then(|ed| ed.variants.get(*tag as usize))
+                    .map(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => Vec::new(),
+                        EnumVariantDefKind::Tuple(ts) => ts.clone(),
+                        EnumVariantDefKind::Struct(fs) => fs.iter().map(|(_, t)| t.clone()).collect(),
+                    })
+                    .ok_or_else(|| format!("enum '{ek}' missing variant #{tag} for const"))?;
+                let vfield_descs = match &self.mb.lb.layouts[elid as usize].kind {
+                    LayoutKind::Enum { variants, .. } => variants
+                        .get(*tag as usize)
+                        .ok_or_else(|| format!("enum layout L{elid} missing variant #{tag}"))?
+                        .fields
+                        .clone(),
+                    _ => return Err("invalid Enum layout for const".to_string()),
+                };
+                let (dp, out_val) = self.resolve_target_ptr(dst_slot, elid, line);
+                self.emit_ri(Opcode::InitVariant, 0, dp, u32::from(*tag), line);
+                for (fi, ((fd, fty), fv)) in vfield_descs
+                    .iter()
+                    .zip(vfield_tys.iter())
+                    .zip(fields.iter())
+                    .enumerate()
+                {
+                    let mv = self.emit_const_host_val(fv, fty, None, line)?;
+                    self.store_val_into_variant_field(dp, *tag, fi as u16, fd.layout_id, mv, line)?;
+                }
+                Ok(out_val)
+            }
+            _ => Err(format!("cannot lower const HostVal {val:?} as type '{base}'")),
+        }
+    }
+
     // ==================== 构造器、PathCall、数组与 Try (?) ====================
 
     fn lower_path_value(
@@ -5469,6 +6083,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
             self.emit_ri(Opcode::InitVariant, 0, dp, 0, line);
             return Ok(out_val);
+        }
+
+        if let Some(ResolvedPathTarget::ConstRef(const_key)) =
+            self.mb.info.resolved_paths.get(&expr_id).cloned()
+        {
+            return self.lower_const_ref(&const_key, expr_ty, dst_slot, line);
         }
 
         if let Some(ResolvedPathTarget::TypeBytesLen(target_ty)) =
@@ -6587,6 +7207,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             | PatternKind::ScalarRange { .. }
             | PatternKind::VariantUnit { .. } => {}
             PatternKind::Binding(n) => {
+                let pat_key = (self.file.clone(), pat.span.line, pat.span.col, pat.span.end_col);
+                if self.mb.info.resolved_pattern_consts.contains_key(&pat_key) {
+                    return;
+                }
                 if !out.iter().any(|(x, _)| x == n) {
                     out.push((n.clone(), base));
                 }
@@ -6745,6 +7369,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn eval_pattern_scalar_i128(&self, sb: &ScalarBound, base_ty: &Ty) -> (IntWidth, i128) {
+        if matches!(sb.kind, ScalarBoundKind::ConstPath(_)) {
+            let key = (self.file.clone(), sb.span.line, sb.span.col, sb.span.end_col);
+            if let Some((cty, hv)) = self.mb.info.resolved_pattern_consts.get(&key) {
+                let w = match cty.strip_refinement() {
+                    Ty::Int { width, .. } => width,
+                    _ => IntWidth::I64,
+                };
+                let iv = match hv {
+                    jian_vm::vm::HostVal::I128(v) => *v,
+                    jian_vm::vm::HostVal::I64(v) => *v as i128,
+                    other => crate::const_eval::host_val_to_i128(other).unwrap_or(0),
+                };
+                return (w, iv);
+            }
+        }
         match base_ty.strip_refinement() {
             Ty::Int { width, .. } => {
                 if let ScalarBoundKind::Int { raw, .. } = sb.kind {
@@ -6819,6 +7458,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         match &pat.kind {
             PatternKind::Wildcard => Ok(()),
             PatternKind::Binding(name) => {
+                let pat_key = (self.file.clone(), pat.span.line, pat.span.col, pat.span.end_col);
+                if let Some((cty, hv)) = self.mb.info.resolved_pattern_consts.get(&pat_key).cloned()
+                {
+                    return self.emit_const_pattern_cmp(&cty, &hv, val, fail_patches, line);
+                }
                 if let Some((_, lv)) = arm_binds.iter().find(|(n, _)| n == name) {
                     self.write_val_to_local_var(lv, val, line)?;
                 }
@@ -6860,6 +7504,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Ok(())
             }
             PatternKind::VariantUnit { path } => {
+                let pat_key = (self.file.clone(), pat.span.line, pat.span.col, pat.span.end_col);
+                if let Some((cty, hv)) = self.mb.info.resolved_pattern_consts.get(&pat_key).cloned()
+                {
+                    return self.emit_const_pattern_cmp(&cty, &hv, val, fail_patches, line);
+                }
                 let vname = path.last().map_or("", String::as_str);
                 // 特判 `Option<Slice<T>>::None`
                 if let Ty::Option(ref inner) = base {

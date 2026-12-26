@@ -335,53 +335,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_scalar_bound(&mut self) -> Result<ScalarBound, ()> {
-        let neg_span = if self.eat(&TokenKind::Minus) {
-            Some(self.tokens[self.pos - 1].span)
-        } else {
-            None
-        };
-        let tok = self.peek();
-        let neg = neg_span.is_some();
-        match tok.kind.clone() {
-            TokenKind::IntLit { raw, suffix } => {
-                let sp = self.advance().span;
-                let span = neg_span.map_or(sp, |ns| Span::new(ns.line, ns.col, sp.end_col));
-                Ok(ScalarBound {
-                    neg,
-                    kind: ScalarBoundKind::Int { raw, suffix },
-                    span,
-                })
-            }
-            TokenKind::DecLit {
-                int_part,
-                frac_part,
-                suffix,
-            } => {
-                let sp = self.advance().span;
-                let span = neg_span.map_or(sp, |ns| Span::new(ns.line, ns.col, sp.end_col));
-                Ok(ScalarBound {
-                    neg,
-                    kind: ScalarBoundKind::Dec {
-                        int_part,
-                        frac_part,
-                        suffix,
-                    },
-                    span,
-                })
-            }
-            _ => {
-                self.errors.push(
-                    Diagnostic::error_key(
-                        "E_PARSE_EXPECTED_INT",
-                        "E_PARSE_EXPECTED_INT.msg",
-                        &self.file,
-                        tok.span,
-                    )
-                    .with_expected_found("scalar bound", format!("{:?}", tok.kind)),
-                );
-                Err(())
-            }
-        }
+        self.parse_pattern_scalar_bound()
     }
 
     fn sync_top_level(&mut self) {

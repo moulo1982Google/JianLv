@@ -148,6 +148,23 @@ impl<H: HostHandler + ?Sized> HostHandler for &mut H {
     }
 }
 
+/// 常量求值沙盒专用空宿主：禁止任何运行时宿主效应回调（触碰即返回宿主错误）。
+#[derive(Default)]
+pub struct ConstNoopHost;
+
+impl HostHandler for ConstNoopHost {
+    fn call_effect(
+        &mut self,
+        effect_id: &str,
+        method: &str,
+        _args: &[HostVal],
+    ) -> Result<HostVal, String> {
+        Err(format!(
+            "const evaluation sandbox forbids host effect '{effect_id}.{method}'"
+        ))
+    }
+}
+
 /// 默认标准输出控制台宿主（实现 `Console.println` / `Console.print`）。
 #[derive(Default)]
 pub struct StdConsoleHost;
@@ -834,6 +851,17 @@ impl Vm {
             .call_with_tier1(fn_id, args, host, self.tier1.as_deref())
     }
 
+    /// 按 `FnId` 调用任意模块函数并始终以结构化 `HostVal` 形式解封聚合返回值（供编译期常量求值沙盒使用）。
+    pub fn call_structured(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+    ) -> Result<HostVal, VmTrapError> {
+        self.core
+            .call_structured_with_tier1(fn_id, args, host, self.tier1.as_deref())
+    }
+
     /// 冷路径受检零堆分配原始调用入口（严格校验非异步、无 `sret`、槽数与全形参 `RegTy` 安全不变量）。
     pub fn call_raw(
         &mut self,
@@ -1380,6 +1408,28 @@ impl VmCore {
         host: &mut dyn HostHandler,
         tier1: Option<&dyn Tier1Engine>,
     ) -> Result<HostVal, VmTrapError> {
+        self.call_with_tier1_mode(fn_id, args, host, tier1, false)
+    }
+
+    /// 按 `FnId` 调用任意模块函数并始终以结构化 `HostVal` 形式解封 `sret` 聚合返回。
+    pub(crate) fn call_structured_with_tier1(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
+    ) -> Result<HostVal, VmTrapError> {
+        self.call_with_tier1_mode(fn_id, args, host, tier1, true)
+    }
+
+    fn call_with_tier1_mode(
+        &mut self,
+        fn_id: u32,
+        args: &[VmArg<'_>],
+        host: &mut dyn HostHandler,
+        tier1: Option<&dyn Tier1Engine>,
+        force_structured: bool,
+    ) -> Result<HostVal, VmTrapError> {
         let (pslots, has_sret, sret_lid, ret_rt) = {
             let m = self.module.module();
             let f = m.functions.get(fn_id as usize).ok_or_else(|| {
@@ -1596,8 +1646,12 @@ impl VmCore {
             Ok(raw_ret) => {
                 if let Some((off, sz)) = sret_stack_info {
                     let bytes = self.stack_mem[off..off + sz].to_vec();
-                    self.unmarshal_layout_to_host_val(sret_lid, &bytes)
-                        .map_err(|t| VmTrapError::new(t, Vec::new()))
+                    let unmarshaled = if force_structured {
+                        self.unmarshal_layout_structured(sret_lid, &bytes)
+                    } else {
+                        self.unmarshal_layout_to_host_val(sret_lid, &bytes)
+                    };
+                    unmarshaled.map_err(|t| VmTrapError::new(t, Vec::new()))
                 } else {
                     self.unmarshal_scalar_ret(ret_rt, raw_ret)
                         .map_err(|t| VmTrapError::new(t, Vec::new()))

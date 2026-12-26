@@ -49,6 +49,48 @@ pub fn compute_single_file_cache_key(file: &str, src_bytes: &[u8]) -> String {
     h.finalize_hex()
 }
 
+/// 计算单文件源码（含所有 `embed_bytes` / `embed_str` 原始资产指纹）的缓存键；
+/// 若任意嵌入资产缺失、越权或超限则返回 `None` 以跳过缓存并由编译器直出精准诊断。
+pub fn compute_single_file_cache_key_with_embeds(
+    file: &str,
+    src_str: &str,
+    base_dir: Option<&Path>,
+) -> Option<String> {
+    let lits = crate::embed::scan_embed_literals(file, src_str);
+    if lits.is_empty() {
+        return Some(compute_single_file_cache_key(file, src_str.as_bytes()));
+    }
+    let mut mod_total = 0usize;
+    let mut asset_hashes: std::collections::BTreeMap<String, [u8; 32]> =
+        std::collections::BTreeMap::new();
+    for lit in lits {
+        let callee = if lit.is_str { "embed_str" } else { "embed_bytes" };
+        let (norm_rel, _, bytes) = crate::embed::resolve_and_read_embed(
+            base_dir,
+            callee,
+            &lit.raw_path,
+            lit.is_str,
+            &mut mod_total,
+            file,
+            lit.span,
+        )
+        .ok()?;
+        asset_hashes
+            .entry(norm_rel)
+            .or_insert_with(|| sha256_bytes(&bytes));
+    }
+    let mut h = Sha256::new();
+    h.update(CACHE_DOMAIN_SINGLE);
+    feed_str(&mut h, file);
+    h.update(&sha256_bytes(src_str.as_bytes()));
+    h.update(&(asset_hashes.len() as u64).to_le_bytes());
+    for (rel, digest) in asset_hashes {
+        feed_str(&mut h, &rel);
+        h.update(&digest);
+    }
+    Some(h.finalize_hex())
+}
+
 /// 计算已解析多包/工作区包图的全依赖内容寻址缓存键。
 pub fn compute_project_cache_key(
     graph: &ResolvedGraph,
@@ -126,6 +168,15 @@ pub fn compute_project_cache_key(
             feed_str(&mut h, &m.rel_path);
             feed_str(&mut h, &m.display_path);
             h.update(&sha256_bytes(m.source.as_bytes()));
+        }
+
+        // 包内全部静态嵌入资产按规范相对路径排序并纳入原始字节 SHA-256（闭环 Major-01）
+        let mut embeds: Vec<_> = pkg.embedded_assets.iter().collect();
+        embeds.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        h.update(&(embeds.len() as u64).to_le_bytes());
+        for ea in embeds {
+            feed_str(&mut h, &ea.rel_path);
+            feed_str(&mut h, &ea.sha256);
         }
     }
 

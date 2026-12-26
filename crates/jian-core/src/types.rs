@@ -368,6 +368,13 @@ impl Ty {
         }
     }
 
+    pub const fn u8() -> Self {
+        Self::Int {
+            width: IntWidth::U8,
+            range: None,
+        }
+    }
+
     pub const fn u64() -> Self {
         Self::Int {
             width: IntWidth::U64,
@@ -1702,6 +1709,120 @@ pub struct FormatPlan {
     pub args: Vec<FormatArgMode>,
 }
 
+/// 顶层常量静态定义与沙盒求值产物。
+#[derive(Clone, Debug)]
+pub struct ConstDef {
+    pub canonical_key: String,
+    pub name: String,
+    pub mod_id: usize,
+    pub vis: Visibility,
+    pub ty: Ty,
+    pub evaluated: Option<jian_vm::vm::HostVal>,
+}
+
+/// 将结构化 `HostVal` 按确定性小端编码写入字节流（供 `export_abi_hash` V3 纳入 `pub const` 值指纹）。
+pub fn encode_host_val_canonical(val: &jian_vm::vm::HostVal, out: &mut Vec<u8>) {
+    use jian_vm::vm::HostVal;
+    match val {
+        HostVal::Unit => out.push(0),
+        HostVal::Bool(b) => {
+            out.push(1);
+            out.push(u8::from(*b));
+        }
+        HostVal::I8(v) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::I16(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::I32(v) => {
+            out.push(4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::I64(v) => {
+            out.push(5);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::I128(v) => {
+            out.push(6);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::U8(v) => {
+            out.push(7);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::U16(v) => {
+            out.push(8);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::U32(v) => {
+            out.push(9);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::U64(v) => {
+            out.push(10);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        HostVal::Str(s) => {
+            out.push(11);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        HostVal::FixedStr(s) => {
+            out.push(12);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        HostVal::Bytes(b) => {
+            out.push(13);
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        HostVal::SliceBytes {
+            elem_stride,
+            len,
+            data,
+        } => {
+            out.push(14);
+            out.extend_from_slice(&(*elem_stride as u64).to_le_bytes());
+            out.extend_from_slice(&(*len as u64).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        HostVal::Record(fields) => {
+            out.push(15);
+            out.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+            for f in fields {
+                encode_host_val_canonical(f, out);
+            }
+        }
+        HostVal::Sum { tag, fields } => {
+            out.push(16);
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+            for f in fields {
+                encode_host_val_canonical(f, out);
+            }
+        }
+        HostVal::Array(elems) => {
+            out.push(17);
+            out.extend_from_slice(&(elems.len() as u64).to_le_bytes());
+            for e in elems {
+                encode_host_val_canonical(e, out);
+            }
+        }
+        HostVal::RingBuf(elems) => {
+            out.push(18);
+            out.extend_from_slice(&(elems.len() as u64).to_le_bytes());
+            for e in elems {
+                encode_host_val_canonical(e, out);
+            }
+        }
+    }
+}
+
 /// 静态检查收集的完整语义表，供 `codegen` 零歧义消费。
 #[derive(Clone, Debug, Default)]
 pub struct TypeInfo {
@@ -1768,6 +1889,16 @@ pub struct TypeInfo {
     pub format_plans: HashMap<usize, FormatPlan>,
     /// Step 3B：数组重复 `[init; CAP]` 经静态解析后的常量容量表（按 `expr.id` 索引）。
     pub resolved_const_caps: HashMap<usize, usize>,
+    /// Step 3B：顶层 `const` 静态定义与沙盒求值结果表（按规范常量键索引）。
+    pub const_defs: HashMap<String, ConstDef>,
+    /// Step 3B：顶层 `const fn` 规范函数键集合。
+    pub const_fns: HashSet<String>,
+    /// Step 3B：`embed_bytes("...")` 按 `expr.id` 缓存的原始字节流。
+    pub embedded_bytes: HashMap<usize, Vec<u8>>,
+    /// Step 3B：`embed_str("...")` 按 `expr.id` 缓存的原始 UTF-8 字符串（不篡改 LF/CRLF）。
+    pub embedded_strs: HashMap<usize, String>,
+    /// Step 3B：`match` 模式中解析出的常量值表（按 `(file, line, col, len)` 精确定位，支持 `CONST`/`-CONST`/`alias::CONST`）。
+    pub resolved_pattern_consts: HashMap<(String, usize, usize, usize), (Ty, jian_vm::vm::HostVal)>,
 }
 
 impl TypeInfo {

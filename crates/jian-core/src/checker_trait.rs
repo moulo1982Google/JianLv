@@ -1459,6 +1459,7 @@ impl Checker {
             in_pure_predicate: true,
             in_contract: true,
             in_sm_guard: false,
+            in_const_ctx: false,
             is_async_fn: false,
             in_slice_for_loop: false,
             has_temp_view_in_expr: false,
@@ -1528,6 +1529,7 @@ impl Checker {
             in_pure_predicate: false,
             in_contract: false,
             in_sm_guard: false,
+            in_const_ctx: false,
             is_async_fn: false,
             in_slice_for_loop: false,
             has_temp_view_in_expr: false,
@@ -2048,73 +2050,90 @@ impl Checker {
     /// 阶段 1b-2b：在类型字段全部就绪后、用户 `impl` 之前校验 `@derive(...)` 递归准入矩阵并注册派生 `ImplDef`。
     pub(crate) fn collect_module_derives(&mut self, mod_id: usize, prog: &Program) {
         for item in &prog.items {
-            let (name, target_ty, derives, is_sm, is_empty_enum) = match item {
-                Item::Struct(s) => {
-                    let key = self.scope.canonicalize_local(&s.name);
-                    (&s.name, Ty::Struct(key), &s.derives, false, false)
+            self.collect_single_type_derives(mod_id, item);
+        }
+    }
+
+    /// 针对单个类型声明校验并注册其 `@derive(...)`（支持统一拓扑 DAG 提前按需触发，重复调用幂等跳过）。
+    pub(crate) fn collect_single_type_derives(&mut self, mod_id: usize, item: &Item) {
+        let (name, target_ty, derives, is_sm, is_empty_enum) = match item {
+            Item::Struct(s) => {
+                let key = self.scope.canonicalize_local(&s.name);
+                if self.derived_type_defs.contains(&key) {
+                    return;
                 }
-                Item::StateBlock(sb) => {
-                    let key = self.scope.canonicalize_local(&sb.name);
-                    (&sb.name, Ty::StateBlock(key), &sb.derives, false, false)
-                }
-                Item::Enum(e) => {
-                    let key = self.scope.canonicalize_local(&e.name);
-                    let empty = self
-                        .info
-                        .enums
-                        .get(&key)
-                        .is_some_and(|ed| ed.variants.is_empty());
-                    (&e.name, Ty::Enum(key), &e.derives, false, empty)
-                }
-                Item::StateMachine(sm) => {
-                    let key = self.scope.canonicalize_local(&sm.name);
-                    (&sm.name, Ty::StateMachine(key), &sm.derives, true, false)
-                }
-                _ => continue,
-            };
-            if derives.is_empty() {
-                continue;
+                (&s.name, Ty::Struct(key), &s.derives, false, false)
             }
-            let target_key = target_ty.target_type_key();
-            let disp_target = name.clone();
-            let mut processed = HashSet::new();
-            for attr in derives {
-                for di in &attr.items {
-                    if !DERIVE_WHITELIST.contains(&di.name.as_str())
-                        || !processed.insert(di.name.clone())
-                    {
-                        continue;
-                    }
-                    let ok = match di.name.as_str() {
-                        "Eq" => self.validate_derive_eq(&disp_target, &target_ty, di.span),
-                        "Clone" => {
-                            self.validate_derive_clone(&disp_target, &target_ty, is_sm, di.span)
-                        }
-                        "Debug" => true,
-                        "Bytes" => self.validate_derive_bytes(
-                            &disp_target,
-                            &target_ty,
-                            is_sm,
-                            is_empty_enum,
-                            di.span,
-                        ),
-                        "Json" => self.validate_derive_json(
-                            &disp_target,
-                            &target_ty,
-                            is_sm,
-                            is_empty_enum,
-                            di.span,
-                        ),
-                        _ => false,
-                    };
-                    if !ok {
-                        if let Some(set) = self.info.derived_traits.get_mut(&target_key) {
-                            set.remove(&di.name);
-                        }
-                        continue;
-                    }
-                    self.register_derived_impl(&di.name, &target_ty, mod_id);
+            Item::StateBlock(sb) => {
+                let key = self.scope.canonicalize_local(&sb.name);
+                if self.derived_type_defs.contains(&key) {
+                    return;
                 }
+                (&sb.name, Ty::StateBlock(key), &sb.derives, false, false)
+            }
+            Item::Enum(e) => {
+                let key = self.scope.canonicalize_local(&e.name);
+                if self.derived_type_defs.contains(&key) {
+                    return;
+                }
+                let empty = self
+                    .info
+                    .enums
+                    .get(&key)
+                    .is_some_and(|ed| ed.variants.is_empty());
+                (&e.name, Ty::Enum(key), &e.derives, false, empty)
+            }
+            Item::StateMachine(sm) => {
+                let key = self.scope.canonicalize_local(&sm.name);
+                if self.derived_type_defs.contains(&key) {
+                    return;
+                }
+                (&sm.name, Ty::StateMachine(key), &sm.derives, true, false)
+            }
+            _ => return,
+        };
+        if derives.is_empty() {
+            return;
+        }
+        let target_key = target_ty.target_type_key();
+        let disp_target = name.clone();
+        let mut processed = HashSet::new();
+        for attr in derives {
+            for di in &attr.items {
+                if !DERIVE_WHITELIST.contains(&di.name.as_str())
+                    || !processed.insert(di.name.clone())
+                {
+                    continue;
+                }
+                let ok = match di.name.as_str() {
+                    "Eq" => self.validate_derive_eq(&disp_target, &target_ty, di.span),
+                    "Clone" => {
+                        self.validate_derive_clone(&disp_target, &target_ty, is_sm, di.span)
+                    }
+                    "Debug" => true,
+                    "Bytes" => self.validate_derive_bytes(
+                        &disp_target,
+                        &target_ty,
+                        is_sm,
+                        is_empty_enum,
+                        di.span,
+                    ),
+                    "Json" => self.validate_derive_json(
+                        &disp_target,
+                        &target_ty,
+                        is_sm,
+                        is_empty_enum,
+                        di.span,
+                    ),
+                    _ => false,
+                };
+                if !ok {
+                    if let Some(set) = self.info.derived_traits.get_mut(&target_key) {
+                        set.remove(&di.name);
+                    }
+                    continue;
+                }
+                self.register_derived_impl(&di.name, &target_ty, mod_id);
             }
         }
     }
@@ -2672,18 +2691,43 @@ impl Checker {
                     };
                     wire.max(1) as u128
                 } else {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_INVALID_CAPACITY",
-                            "E_INVALID_CAPACITY.msg",
-                            &self.file,
-                            csp,
-                        )
-                        .with_arg("kind", kind)
-                        .with_arg("cap", cap.to_string())
-                        .with_arg("max", max_cap.to_string()),
-                    );
-                    return None;
+                    let before = self.diags.len();
+                    if let Some((const_key, SymKind::Const)) = self.resolve_symbol_head(segs, *sp) {
+                        if self.failed_const_nodes.contains(&const_key) {
+                            return None;
+                        }
+                        if let Some(v) = self.extract_const_cap_u128(&const_key) {
+                            v
+                        } else {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_INVALID_CAPACITY",
+                                    "E_INVALID_CAPACITY.msg",
+                                    &self.file,
+                                    csp,
+                                )
+                                .with_arg("kind", kind)
+                                .with_arg("cap", cap.to_string())
+                                .with_arg("max", max_cap.to_string()),
+                            );
+                            return None;
+                        }
+                    } else {
+                        if self.diags.len() == before {
+                            self.diags.push(
+                                Diagnostic::error_key(
+                                    "E_INVALID_CAPACITY",
+                                    "E_INVALID_CAPACITY.msg",
+                                    &self.file,
+                                    csp,
+                                )
+                                .with_arg("kind", kind)
+                                .with_arg("cap", cap.to_string())
+                                .with_arg("max", max_cap.to_string()),
+                            );
+                        }
+                        return None;
+                    }
                 }
             }
         };
@@ -2720,8 +2764,17 @@ impl Checker {
             // 支持 `FixedStr<8>::BYTES_LEN` / `Array<I64, 4>::BYTES_LEN` / `Option<I64>::BYTES_LEN` 等泛型内置类型
             match head[0].as_str() {
                 "FixedStr" => match type_args {
-                    [PathArg::ConstCap(c)] => {
-                        let n = self.resolve_const_cap(c, "FixedStr", crate::types::MAX_FIXED_STR_CAP)?;
+                    [arg0] => {
+                        let Some(c) = self.path_arg_as_const_cap(arg0) else {
+                            self.emit_invalid_path_type_args(
+                                "FixedStr",
+                                "FixedStr<N>",
+                                type_args.len(),
+                                span,
+                            );
+                            return Some(None);
+                        };
+                        let n = self.resolve_const_cap(&c, "FixedStr", crate::types::MAX_FIXED_STR_CAP)?;
                         Ty::FixedStr(n)
                     }
                     _ => {
@@ -2730,9 +2783,18 @@ impl Checker {
                     }
                 },
                 "Array" => match type_args {
-                    [PathArg::Type(t), PathArg::ConstCap(c)] => {
+                    [PathArg::Type(t), cap_arg] => {
+                        let Some(c) = self.path_arg_as_const_cap(cap_arg) else {
+                            self.emit_invalid_path_type_args(
+                                "Array",
+                                "Array<T, N>",
+                                type_args.len(),
+                                span,
+                            );
+                            return Some(None);
+                        };
                         let et = self.resolve_type(t, span, true)?;
-                        let n = self.resolve_const_cap(c, "Array", crate::types::MAX_CONTAINER_CAP)?;
+                        let n = self.resolve_const_cap(&c, "Array", crate::types::MAX_CONTAINER_CAP)?;
                         Ty::Array(Box::new(et), n)
                     }
                     _ => {
@@ -2741,9 +2803,18 @@ impl Checker {
                     }
                 },
                 "RingBuf" => match type_args {
-                    [PathArg::Type(t), PathArg::ConstCap(c)] => {
+                    [PathArg::Type(t), cap_arg] => {
+                        let Some(c) = self.path_arg_as_const_cap(cap_arg) else {
+                            self.emit_invalid_path_type_args(
+                                "RingBuf",
+                                "RingBuf<T, N>",
+                                type_args.len(),
+                                span,
+                            );
+                            return Some(None);
+                        };
                         let et = self.resolve_type(t, span, true)?;
-                        let n = self.resolve_const_cap(c, "RingBuf", crate::types::MAX_CONTAINER_CAP)?;
+                        let n = self.resolve_const_cap(&c, "RingBuf", crate::types::MAX_CONTAINER_CAP)?;
                         Ty::RingBuf(Box::new(et), n)
                     }
                     _ => {
@@ -3782,6 +3853,20 @@ impl Checker {
             }
         };
 
+        // 0. 常量上下文禁止调用用户 `impl` 方法（仅允许内置 `@derive` / 纯内置操作）
+        if ctx.in_const_ctx && matches!(resolved_target, ResolvedMethodTarget::ImplMethod { .. }) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_CONST_CALL_NON_CONST",
+                    "E_CONST_CALL_NON_CONST.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("callee", format!("{}::{method_name}", self.display_key(&trait_key))),
+            );
+        }
+
         // 1. 若方法要求 `mut self` 且调用前未按可变左值检查，强制核验左值可变性、别名冲突与精化不变性（闭环 Critical-04）
         if receiver_kind == ReceiverKind::MutSelf {
             if let Some((recv_expr, rty, already_checked_mut)) = recv {
@@ -3921,6 +4006,19 @@ impl Checker {
         env: &HashMap<String, VarEntry>,
         ctx: &CheckCtx<'_>,
     ) -> Option<(Ty, SliceRoots)> {
+        if ctx.in_const_ctx {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_CONST_CALL_NON_CONST",
+                    "E_CONST_CALL_NON_CONST.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("callee", callee_disp),
+            );
+            return None;
+        }
         let gdef = self.info.generic_fns.get(fn_key)?.clone();
         if args.len() != gdef.param_tys.len() {
             self.diags.push(
@@ -4463,6 +4561,7 @@ impl Checker {
         arg: &Expr,
         expected_params: &[Ty],
         method: &str,
+        ctx: &CheckCtx<'_>,
     ) -> Option<(String, Ty)> {
         let segs: Vec<String> = match &arg.kind {
             ExprKind::Ident(n) => vec![n.clone()],
@@ -4491,6 +4590,19 @@ impl Checker {
             }
             return None;
         };
+        if ctx.in_const_ctx && !self.info.const_fns.contains(&fn_key) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_CONST_CALL_NON_CONST",
+                    "E_CONST_CALL_NON_CONST.msg",
+                    &self.file,
+                    arg.span,
+                )
+                .with_arg("context", &ctx.fn_name)
+                .with_arg("callee", &disp),
+            );
+            return None;
+        }
         let is_async = self.info.fn_async.contains(&fn_key);
         let reads_non_empty = self
             .info
@@ -4637,7 +4749,7 @@ impl Checker {
                     return None;
                 }
                 let (pred_fn, pred_ret) =
-                    self.resolve_iter_callback_fn(&args[0], std::slice::from_ref(&item_ty), "filter")?;
+                    self.resolve_iter_callback_fn(&args[0], std::slice::from_ref(&item_ty), "filter", args_ctx)?;
                 if pred_ret != Ty::Bool {
                     self.diags.push(
                         Diagnostic::error_key(
@@ -4694,7 +4806,7 @@ impl Checker {
                     return None;
                 }
                 let (map_fn, out_ty) =
-                    self.resolve_iter_callback_fn(&args[0], std::slice::from_ref(&item_ty), "map")?;
+                    self.resolve_iter_callback_fn(&args[0], std::slice::from_ref(&item_ty), "map", args_ctx)?;
                 self.check_no_view_escape(&out_ty, args[0].span);
                 let new_pipe = IterPipeKind::Map {
                     inner: Box::new(pipe),
@@ -4886,7 +4998,7 @@ impl Checker {
                     return None;
                 }
                 let (pred_fn, pred_ret) =
-                    self.resolve_iter_callback_fn(&args[0], std::slice::from_ref(&item_ty), method)?;
+                    self.resolve_iter_callback_fn(&args[0], std::slice::from_ref(&item_ty), method, args_ctx)?;
                 if pred_ret != Ty::Bool {
                     self.diags.push(
                         Diagnostic::error_key(
@@ -4924,7 +5036,7 @@ impl Checker {
                 let (init_ty, _) = self.check_expr(&args[0], env, args_ctx, None)?;
                 let acc_ty = init_ty.strip_refinement();
                 let (fold_fn, fold_ret) =
-                    self.resolve_iter_callback_fn(&args[1], &[acc_ty.clone(), item_ty], "fold")?;
+                    self.resolve_iter_callback_fn(&args[1], &[acc_ty.clone(), item_ty], "fold", args_ctx)?;
                 if fold_ret.strip_refinement() != acc_ty {
                     self.diags.push(
                         Diagnostic::error_key(
