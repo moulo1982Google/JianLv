@@ -3552,6 +3552,14 @@ impl<'a> Verifier<'a> {
             );
             return;
         };
+        // 零大小字段（如 `Unit`）可能与紧邻非空字段共享同一偏移，优先按 `(offset, leaf_rt)` 精确匹配
+        if fields.iter().any(|x| {
+            x.offset == off24
+                && RegTy::from_leaf_layout_kind(&self.m.layouts[x.layout_id as usize].kind)
+                    == Some(exp_rt)
+        }) {
+            return;
+        }
         let Some(fd) = fields.iter().find(|x| x.offset == off24) else {
             self.err_inst(
                 "E_JBC_OFFSET_OOB",
@@ -3562,14 +3570,12 @@ impl<'a> Verifier<'a> {
             return;
         };
         let fl_rt = RegTy::from_leaf_layout_kind(&self.m.layouts[fd.layout_id as usize].kind);
-        if fl_rt != Some(exp_rt) {
-            self.err_inst(
-                "E_JBC_TYPE_MISMATCH",
-                &f.name,
-                pc,
-                format!("{op:?} field '{}' type {fl_rt:?} != expected {exp_rt:?}", fd.name),
-            );
-        }
+        self.err_inst(
+            "E_JBC_TYPE_MISMATCH",
+            &f.name,
+            pc,
+            format!("{op:?} field '{}' type {fl_rt:?} != expected {exp_rt:?}", fd.name),
+        );
     }
 
     fn expect_mut_opt_matching(

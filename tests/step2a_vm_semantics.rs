@@ -795,8 +795,8 @@ fn main() -> I64 uses [Broker] {
             }] = args
             {
                 let mut sum = 0i64;
-                for c in data.chunks_exact(8) {
-                    sum += i64::from_le_bytes(c.try_into().unwrap());
+                for c in data.as_chunks::<8>().0 {
+                    sum += i64::from_le_bytes(*c);
                 }
                 Ok(HostVal::I64(sum))
             } else {
