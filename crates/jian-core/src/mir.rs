@@ -9,9 +9,9 @@
 //! - 局部窥孔优化将 `Cmp* + BrIf*` 融合为 `JmpIf*`，所有产物 100% 通过 `jbc_verify`。
 
 use crate::ast::{
-    BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, IfNode, Item, MatchArm, ModuleKind,
-    Pattern, PatternKind, Program, ScalarBound, ScalarBoundKind, StateMachineDecl, Stmt,
-    TransitionRule, UnaryOp,
+    BinaryOp, Block, ConstCap, ElseBranch, Expr, ExprKind, FnDecl, IfNode, Item, MatchArm,
+    ModuleKind, Pattern, PatternKind, Program, ScalarBound, ScalarBoundKind, StateMachineDecl,
+    Stmt, TransitionRule, UnaryOp,
 };
 use crate::jbc::{
     dec_br, dec_call, dec_op_raw, dec_ptr_off, dec_ptr_var, dec_ri, dec_rrr, enc_br, enc_call,
@@ -3301,7 +3301,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Try { expr: inner } => self.lower_try(inner, &expr_ty, dst_slot, line),
             ExprKind::Unary { op, expr: inner } => self.lower_unary(*op, inner, line),
             ExprKind::Binary { op, left, right } => self.lower_binary(*op, left, right, line),
-            ExprKind::FnCall { callee, args } => {
+            ExprKind::FnCall { callee, args, .. } => {
                 let fn_key = match self.mb.info.resolved_paths.get(&expr.id) {
                     Some(ResolvedPathTarget::FnCall(k)) => k.clone(),
                     _ => format!("{}{callee}", self.key_prefix),
@@ -3329,8 +3329,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.lower_struct_lit(expr.id, name, fields, &expr_ty, dst_slot, line)
             }
             ExprKind::ArrayLit { elems } => self.lower_array_lit(elems, &expr_ty, dst_slot, line),
-            ExprKind::ArrayRepeat { init, count, .. } => {
-                self.lower_array_repeat(init, *count as u32, &expr_ty, dst_slot, line)
+            ExprKind::ArrayRepeat { init, count } => {
+                let n = match count {
+                    ConstCap::Lit(n, _) => *n as u32,
+                    ConstCap::Path(..) => {
+                        return Err("unresolved const capacity in array repeat".to_string());
+                    }
+                };
+                self.lower_array_repeat(init, n, &expr_ty, dst_slot, line)
             }
             ExprKind::If(node) => self.lower_if(node, Some(&expr_ty), dst_slot),
             ExprKind::Match { scrutinee, arms } => {
@@ -3339,6 +3345,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Block(blk) => self.lower_block(blk, dst_slot),
             ExprKind::Await { call } => self.lower_await(call, &expr_ty, dst_slot, line),
             ExprKind::With(w) => self.lower_with(expr.id, w, dst_slot, line),
+            ExprKind::SelfVal
+            | ExprKind::Range { .. }
+            | ExprKind::EmbedBytes { .. }
+            | ExprKind::EmbedStr { .. }
+            | ExprKind::Format { .. } => {
+                Err("Step 3B expression lowering not yet enabled in Phase A-2".to_string())
+            }
         }
     }
 
@@ -3531,7 +3544,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         line: u32,
     ) -> Result<MirVal, String> {
         match &call.kind {
-            ExprKind::FnCall { callee, args } => {
+            ExprKind::FnCall { callee, args, .. } => {
                 let fn_key = match self.mb.info.resolved_paths.get(&call.id) {
                     Some(ResolvedPathTarget::FnCall(k)) => k.clone(),
                     _ => format!("{}{callee}", self.key_prefix),
@@ -6322,6 +6335,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         frac_part,
                         ..
                     } => parse_fixed_scaled_i64(sb.neg, int_part, frac_part, scale).unwrap_or(0),
+                    ScalarBoundKind::ConstPath(_) => 0,
                 };
                 (IntWidth::I64, raw_i64 as i128)
             }

@@ -596,16 +596,16 @@ fn f() -> I32 uses [] {
 #[test]
 fn t3_16_rustc_deny_warnings_codegen_traps_e2e() {
     let src = r#"
-struct Order { type: U8, ref: I32, self: I32, super: I32, crate: I32 }
+struct Order { loop: U8, ref: I32, where: I32, super: I32, crate: I32 }
 
 fn test_traps(x: U8<0..=5>, o: Order) -> I32 uses [] {
-    let mut unused_mut_var: I32 = o.ref + o.self + o.super + o.crate;
+    let mut unused_mut_var: I32 = o.ref + o.where + o.super + o.crate;
     let m: I32 = match x {
         0_u8..=5_u8 => 1,
         6_u8 => 2,
     };
     if m == 1 {
-        return unused_mut_var + I32::from(o.type);
+        return unused_mut_var + I32::from(o.loop);
     } else {
         return 0;
     }
@@ -614,7 +614,7 @@ fn test_traps(x: U8<0..=5>, o: Order) -> I32 uses [] {
 }
 
 fn main() -> Int uses [] {
-    let o: Order = Order { type: 1, ref: 2, self: 3, super: 4, crate: 5 };
+    let o: Order = Order { loop: 1, ref: 2, where: 3, super: 4, crate: 5 };
     let x: U8<0..=5> = 3;
     if test_traps(x, o) == 15 {
         return 0;

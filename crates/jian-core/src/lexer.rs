@@ -1,8 +1,9 @@
-//! 简律 (Jian) Step 1B 词法分析器。
+//! 简律 (Jian) 词法分析器（Step 3B 升级）。
 //!
-//! 支持 33 个硬保留关键字、上下文敏感词（`scale`/`suffix`/`pkg`/`reads` 保持为标识符）、
+//! 支持 41 个硬保留关键字、上下文敏感词（`scale`/`suffix`/`pkg`/`reads`/`derive` 保持为标识符）、
+//! `@` 属性引导符、非嵌套 `/* ... */` 块注释、自动剥离 UTF-8 BOM、
 //! 严格下划线数字状态机 `DIGIT ("_" DIGIT)*`、`u128` 无符号整数字面量、
-//! 强制后缀定点十进制字面量与裸浮点静态拦截。
+//! 强制后缀定点十进制字面量与裸浮点静态拦截，以及供 `jian fmt` 使用的 `tokenize_with_trivia`。
 
 use crate::diag::{Diagnostic, Span};
 
@@ -52,6 +53,13 @@ pub enum TokenKind {
     Await,
     With,
 
+    // Step 3B 新增 5 个硬保留关键字
+    Trait,
+    Impl,
+    Const,
+    Type,
+    SelfVal,
+
     // 标识符、通配符与字面量
     Ident(String),
     Underscore,
@@ -99,6 +107,7 @@ pub enum TokenKind {
     AndAnd,
     OrOr,
     Pipe,
+    At,
 
     Eof,
 }
@@ -107,6 +116,45 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+}
+
+/// 注释种类（供 `jian fmt` 保真排空）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentKind {
+    Line,
+    Block,
+}
+
+/// 携带原始字节偏移与空行上下文的注释节点。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentToken {
+    pub kind: CommentKind,
+    pub text: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub line: usize,
+    pub end_line: usize,
+    pub col: usize,
+    pub blank_lines_before: usize,
+    pub inline_after_prev_code: bool,
+}
+
+/// 携带原始源码切片与字节偏移的代码 Token（保留数字下划线、后缀与字符串原始转义）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RichToken {
+    pub token: Token,
+    pub raw: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub blank_lines_before: usize,
+}
+
+/// 保留完整注释与原始字面量切片的词法流（仅 `jian fmt` 使用，不干扰主编译热路径）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriviaStream {
+    pub had_bom: bool,
+    pub tokens: Vec<RichToken>,
+    pub comments: Vec<CommentToken>,
 }
 
 /// 扫描一段符合 `DIGIT ("_" DIGIT)*` 的纯数字串，遇到 `_` 后接字母时停在 `_` 之前。
@@ -176,12 +224,113 @@ pub fn tokenize(file: &str, src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
 /// 容错词法扫描：即使存在局部词法错误也返回已扫描 Token 流，供 LSP 恢复补全与大纲。
 pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let (tokens, _trivia, errors) = scan_tokens_internal(file, src, false);
+    (tokens, errors)
+}
+
+/// 保留全部注释与原始 Token 切片的词法扫描，供 `jian fmt` 无损保真格式化使用。
+pub fn tokenize_with_trivia(file: &str, src: &str) -> Result<TriviaStream, Vec<Diagnostic>> {
+    let (_tokens, trivia, errors) = scan_tokens_internal(file, src, true);
+    if errors.is_empty() {
+        Ok(trivia.expect("trivia stream collected"))
+    } else {
+        Err(errors)
+    }
+}
+
+struct LexSink<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    rich_tokens: Option<Vec<RichToken>>,
+    comments: Option<Vec<CommentToken>>,
+    newlines_since_prev: usize,
+    seen_any: bool,
+    last_code_line: usize,
+}
+
+impl<'a> LexSink<'a> {
+    fn new(src: &'a str, collect_trivia: bool) -> Self {
+        Self {
+            src,
+            tokens: Vec::new(),
+            rich_tokens: if collect_trivia { Some(Vec::new()) } else { None },
+            comments: if collect_trivia { Some(Vec::new()) } else { None },
+            newlines_since_prev: 0,
+            seen_any: false,
+            last_code_line: 0,
+        }
+    }
+
+    fn on_newline(&mut self) {
+        self.newlines_since_prev += 1;
+    }
+
+    fn push_tok(&mut self, tok: Token, start_i: usize, end_i: usize) {
+        if let Some(ref mut rt) = self.rich_tokens {
+            rt.push(RichToken {
+                token: tok.clone(),
+                raw: self.src[start_i..end_i].to_string(),
+                byte_start: start_i,
+                byte_end: end_i,
+                blank_lines_before: if self.seen_any {
+                    self.newlines_since_prev.saturating_sub(1)
+                } else {
+                    0
+                },
+            });
+            self.last_code_line = tok.span.line;
+            self.newlines_since_prev = 0;
+            self.seen_any = true;
+        }
+        self.tokens.push(tok);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_comment(
+        &mut self,
+        kind: CommentKind,
+        text: String,
+        byte_start: usize,
+        byte_end: usize,
+        line: usize,
+        end_line: usize,
+        col: usize,
+    ) {
+        if let Some(ref mut cmts) = self.comments {
+            cmts.push(CommentToken {
+                kind,
+                text,
+                byte_start,
+                byte_end,
+                line,
+                end_line,
+                col,
+                blank_lines_before: if self.seen_any {
+                    self.newlines_since_prev.saturating_sub(1)
+                } else {
+                    0
+                },
+                inline_after_prev_code: self.last_code_line == line,
+            });
+            self.newlines_since_prev = 0;
+            self.seen_any = true;
+        }
+    }
+}
+
+fn scan_tokens_internal(
+    file: &str,
+    src: &str,
+    collect_trivia: bool,
+) -> (Vec<Token>, Option<TriviaStream>, Vec<Diagnostic>) {
     let bytes = src.as_bytes();
     let len = bytes.len();
-    let mut i = 0usize;
+    // 自动剥离文件开头单个 UTF-8 BOM（EF BB BF），保持首行首列位置为 (1, 1)
+    let had_bom = src.starts_with('\u{FEFF}');
+    let mut i = if had_bom { '\u{FEFF}'.len_utf8() } else { 0usize };
     let mut line = 1usize;
     let mut col = 1usize;
-    let mut tokens = Vec::new();
+    let mut sink = LexSink::new(src, collect_trivia);
     let mut errors = Vec::new();
 
     while i < len {
@@ -195,14 +344,75 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 i += 1;
                 line += 1;
                 col = 1;
+                sink.on_newline();
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                let start_i = i;
+                let start_line = line;
+                let start_col = col;
                 while i < len && bytes[i] != b'\n' {
-                    i += 1;
+                    let ch = src[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                     col += 1;
+                }
+                if collect_trivia {
+                    let raw_text = src[start_i..i].trim_end_matches('\r');
+                    sink.push_comment(
+                        CommentKind::Line,
+                        raw_text.to_string(),
+                        start_i,
+                        start_i + raw_text.len(),
+                        start_line,
+                        start_line,
+                        start_col,
+                    );
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                let start_i = i;
+                let start_line = line;
+                let start_col = col;
+                i += 2;
+                col += 2;
+                let mut closed = false;
+                while i < len {
+                    if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        col += 2;
+                        closed = true;
+                        break;
+                    }
+                    let ch = src[i..].chars().next().unwrap();
+                    if ch == '\n' {
+                        i += 1;
+                        line += 1;
+                        col = 1;
+                    } else {
+                        i += ch.len_utf8();
+                        col += 1;
+                    }
+                }
+                if !closed {
+                    errors.push(Diagnostic::error_key(
+                        "E_LEX_UNTERMINATED_COMMENT",
+                        "E_LEX_UNTERMINATED_COMMENT.msg",
+                        file,
+                        Span::new(start_line, start_col, start_col + 2),
+                    ));
+                } else if collect_trivia {
+                    sink.push_comment(
+                        CommentKind::Block,
+                        src[start_i..i].replace("\r\n", "\n"),
+                        start_i,
+                        i,
+                        start_line,
+                        line,
+                        start_col,
+                    );
                 }
             }
             b'"' => {
+                let start_i = i;
                 let start_col = col;
                 i += 1;
                 col += 1;
@@ -258,10 +468,14 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         Span::new(line, start_col, col),
                     ));
                 } else {
-                    tokens.push(Token {
-                        kind: TokenKind::StrLit(s),
-                        span: Span::new(line, start_col, col),
-                    });
+                    sink.push_tok(
+                        Token {
+                            kind: TokenKind::StrLit(s),
+                            span: Span::new(line, start_col, col),
+                        },
+                        start_i,
+                        i,
+                    );
                 }
             }
             b'0'..=b'9' => {
@@ -355,14 +569,18 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 let span = Span::new(line, start_col, col);
                 if let Some(fp) = frac_part {
                     match suffix {
-                        Some(suf) => tokens.push(Token {
-                            kind: TokenKind::DecLit {
-                                int_part,
-                                frac_part: fp,
-                                suffix: suf,
+                        Some(suf) => sink.push_tok(
+                            Token {
+                                kind: TokenKind::DecLit {
+                                    int_part,
+                                    frac_part: fp,
+                                    suffix: suf,
+                                },
+                                span,
                             },
-                            span,
-                        }),
+                            start_i,
+                            i,
+                        ),
                         None => errors.push(
                             Diagnostic::error_key(
                                 "E_LEX_FLOAT_FORBIDDEN",
@@ -376,10 +594,14 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     }
                 } else {
                     match int_part.parse::<u128>() {
-                        Ok(v) => tokens.push(Token {
-                            kind: TokenKind::IntLit { raw: v, suffix },
-                            span,
-                        }),
+                        Ok(v) => sink.push_tok(
+                            Token {
+                                kind: TokenKind::IntLit { raw: v, suffix },
+                                span,
+                            },
+                            start_i,
+                            i,
+                        ),
                         Err(_) => errors.push(
                             Diagnostic::error_key(
                                 "E_LEX_INT_OVERFLOW",
@@ -438,99 +660,163 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "async" => TokenKind::Async,
                     "await" => TokenKind::Await,
                     "with" => TokenKind::With,
+                    "trait" => TokenKind::Trait,
+                    "impl" => TokenKind::Impl,
+                    "const" => TokenKind::Const,
+                    "type" => TokenKind::Type,
+                    "self" => TokenKind::SelfVal,
                     _ => TokenKind::Ident(word.to_string()),
                 };
-                tokens.push(Token {
-                    kind,
-                    span: Span::new(line, start_col, col),
-                });
+                sink.push_tok(
+                    Token {
+                        kind,
+                        span: Span::new(line, start_col, col),
+                    },
+                    start_i,
+                    i,
+                );
             }
             b'.' if i + 2 < len && bytes[i + 1] == b'.' && bytes[i + 2] == b'=' => {
-                tokens.push(Token {
-                    kind: TokenKind::DotDotEq,
-                    span: Span::new(line, col, col + 3),
-                });
+                let start_i = i;
                 i += 3;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::DotDotEq,
+                        span: Span::new(line, col, col + 3),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 3;
             }
             b'.' if i + 1 < len && bytes[i + 1] == b'.' => {
-                tokens.push(Token {
-                    kind: TokenKind::DotDot,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::DotDot,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b':' if i + 1 < len && bytes[i + 1] == b':' => {
-                tokens.push(Token {
-                    kind: TokenKind::ColonColon,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::ColonColon,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'-' if i + 1 < len && bytes[i + 1] == b'>' => {
-                tokens.push(Token {
-                    kind: TokenKind::Arrow,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::Arrow,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'=' if i + 1 < len && bytes[i + 1] == b'>' => {
-                tokens.push(Token {
-                    kind: TokenKind::FatArrow,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::FatArrow,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'=' if i + 1 < len && bytes[i + 1] == b'=' => {
-                tokens.push(Token {
-                    kind: TokenKind::EqEq,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::EqEq,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'!' if i + 1 < len && bytes[i + 1] == b'=' => {
-                tokens.push(Token {
-                    kind: TokenKind::BangEq,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::BangEq,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'<' if i + 1 < len && bytes[i + 1] == b'=' => {
-                tokens.push(Token {
-                    kind: TokenKind::Le,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::Le,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'>' if i + 1 < len && bytes[i + 1] == b'=' => {
-                tokens.push(Token {
-                    kind: TokenKind::Ge,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::Ge,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'&' if i + 1 < len && bytes[i + 1] == b'&' => {
-                tokens.push(Token {
-                    kind: TokenKind::AndAnd,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::AndAnd,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             b'|' if i + 1 < len && bytes[i + 1] == b'|' => {
-                tokens.push(Token {
-                    kind: TokenKind::OrOr,
-                    span: Span::new(line, col, col + 2),
-                });
+                let start_i = i;
                 i += 2;
+                sink.push_tok(
+                    Token {
+                        kind: TokenKind::OrOr,
+                        span: Span::new(line, col, col + 2),
+                    },
+                    start_i,
+                    i,
+                );
                 col += 2;
             }
             _ => {
@@ -556,14 +842,20 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     b'<' => Some(TokenKind::Lt),
                     b'>' => Some(TokenKind::Gt),
                     b'|' => Some(TokenKind::Pipe),
+                    b'@' => Some(TokenKind::At),
                     _ => None,
                 };
                 if let Some(kind) = single {
-                    tokens.push(Token {
-                        kind,
-                        span: Span::new(line, col, col + 1),
-                    });
+                    let start_i = i;
                     i += 1;
+                    sink.push_tok(
+                        Token {
+                            kind,
+                            span: Span::new(line, col, col + 1),
+                        },
+                        start_i,
+                        i,
+                    );
                     col += 1;
                 } else {
                     let ch = src[i..].chars().next().unwrap();
@@ -583,10 +875,24 @@ pub fn tokenize_lossy(file: &str, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         }
     }
 
-    tokens.push(Token {
-        kind: TokenKind::Eof,
-        span: Span::new(line, col, col),
-    });
+    sink.push_tok(
+        Token {
+            kind: TokenKind::Eof,
+            span: Span::new(line, col, col),
+        },
+        len,
+        len,
+    );
 
-    (tokens, errors)
+    let trivia = if collect_trivia {
+        Some(TriviaStream {
+            had_bom,
+            tokens: sink.rich_tokens.unwrap_or_default(),
+            comments: sink.comments.unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+
+    (sink.tokens, trivia, errors)
 }

@@ -787,11 +787,23 @@ fn collect_var_ids_in_expr_impl<const INCLUDE_ASSIGN_ROOTS: bool>(
             }
             collect_var_ids_in_block_impl::<INCLUDE_ASSIGN_ROOTS>(&w.body, visible, out);
         }
+        ExprKind::Range { start, end, .. } => {
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(start, visible, out);
+            collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(end, visible, out);
+        }
+        ExprKind::EmbedBytes { args }
+        | ExprKind::EmbedStr { args }
+        | ExprKind::Format { args } => {
+            for a in args {
+                collect_var_ids_in_expr_impl::<INCLUDE_ASSIGN_ROOTS>(a, visible, out);
+            }
+        }
         ExprKind::UnitLit
         | ExprKind::IntLit { .. }
         | ExprKind::DecLit { .. }
         | ExprKind::BoolLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::SelfVal
         | ExprKind::StateField { .. }
         | ExprKind::EventField { .. }
         | ExprKind::PathValue { .. } => {}
@@ -1219,11 +1231,25 @@ fn scan_rebind_expr(
             }
             scan_rebind_block(&w.body, visible, locals, outer_slice_vids, rebinds, out_sources);
         }
+        ExprKind::Range { start, end, .. } => {
+            let mut sink = HashSet::new();
+            scan_rebind_expr(start, visible, locals, outer_slice_vids, rebinds, &mut sink);
+            scan_rebind_expr(end, visible, locals, outer_slice_vids, rebinds, &mut sink);
+        }
+        ExprKind::EmbedBytes { args }
+        | ExprKind::EmbedStr { args }
+        | ExprKind::Format { args } => {
+            for a in args {
+                let mut sink = HashSet::new();
+                scan_rebind_expr(a, visible, locals, outer_slice_vids, rebinds, &mut sink);
+            }
+        }
         ExprKind::UnitLit
         | ExprKind::IntLit { .. }
         | ExprKind::DecLit { .. }
         | ExprKind::BoolLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::SelfVal
         | ExprKind::StateField { .. }
         | ExprKind::EventField { .. }
         | ExprKind::PathValue { .. } => {}

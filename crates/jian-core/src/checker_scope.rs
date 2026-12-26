@@ -16,6 +16,8 @@ pub enum SymKind {
     StateMachine,
     Effect,
     Fn,
+    Const,
+    Trait,
 }
 
 /// 全局顶层项归属与可见性元数据。

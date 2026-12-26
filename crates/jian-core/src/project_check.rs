@@ -254,6 +254,9 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
         let is_multi = graph.has_multi_bucket_names.contains(&pkg.name);
 
         for item in &pm.program.items {
+            if matches!(item, Item::Impl(_)) {
+                continue;
+            }
             let (iname, ispan) = item_name_and_span(item);
             let ivis = item_vis(item);
             let ikind = item_sym_kind(item);
@@ -309,6 +312,7 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
                     );
                     None
                 }
+                Item::Const(_) | Item::Trait(_) | Item::Impl(_) => None,
                 Item::Effect(_) => {
                     info.effect_rust_names.insert(
                         canonical_key.clone(),
@@ -666,6 +670,9 @@ fn item_name_and_span(item: &Item) -> (&str, Span) {
         Item::StateMachine(sm) => (&sm.name, sm.span),
         Item::Effect(e) => (&e.name, e.span),
         Item::Fn(f) => (&f.name, f.span),
+        Item::Const(c) => (&c.name, c.span),
+        Item::Trait(t) => (&t.name, t.span),
+        Item::Impl(im) => (&im.label, im.span),
     }
 }
 
@@ -678,6 +685,9 @@ fn item_vis(item: &Item) -> Visibility {
         Item::StateMachine(sm) => sm.vis,
         Item::Effect(e) => e.vis,
         Item::Fn(f) => f.vis,
+        Item::Const(c) => c.vis,
+        Item::Trait(t) => t.vis,
+        Item::Impl(_) => Visibility::Private,
     }
 }
 
@@ -690,6 +700,9 @@ fn item_sym_kind(item: &Item) -> SymKind {
         Item::StateMachine(_) => SymKind::StateMachine,
         Item::Effect(_) => SymKind::Effect,
         Item::Fn(_) => SymKind::Fn,
+        Item::Const(_) => SymKind::Const,
+        Item::Trait(_) => SymKind::Trait,
+        Item::Impl(_) => SymKind::Trait,
     }
 }
 

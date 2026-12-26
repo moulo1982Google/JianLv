@@ -70,6 +70,91 @@ fn check_prog_rust_backend(
     }
     for item in &prog.items {
         match item {
+            Item::Trait(t) => {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        t.span,
+                    )
+                    .with_arg("feature", "trait"),
+                );
+            }
+            Item::Impl(im) => {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        im.span,
+                    )
+                    .with_arg("feature", "impl"),
+                );
+            }
+            Item::Const(c) => {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        c.span,
+                    )
+                    .with_arg("feature", "const"),
+                );
+            }
+            Item::Struct(s) => {
+                if !s.derives.is_empty() {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            s.derives[0].span,
+                        )
+                        .with_arg("feature", "@derive"),
+                    );
+                }
+            }
+            Item::StateBlock(sb) => {
+                if !sb.derives.is_empty() {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            sb.derives[0].span,
+                        )
+                        .with_arg("feature", "@derive"),
+                    );
+                }
+            }
+            Item::Enum(e) => {
+                if !e.derives.is_empty() {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            e.derives[0].span,
+                        )
+                        .with_arg("feature", "@derive"),
+                    );
+                }
+            }
+            Item::StateMachine(sm) => {
+                if !sm.derives.is_empty() {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            sm.derives[0].span,
+                        )
+                        .with_arg("feature", "@derive"),
+                    );
+                }
+            }
             Item::Effect(e) => {
                 for m in &e.methods {
                     if m.is_async {
@@ -86,6 +171,28 @@ fn check_prog_rust_backend(
                 }
             }
             Item::Fn(f) => {
+                if f.is_const {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            f.span,
+                        )
+                        .with_arg("feature", "const fn"),
+                    );
+                }
+                if !f.type_params.is_empty() {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            f.span,
+                        )
+                        .with_arg("feature", "generic fn"),
+                    );
+                }
                 if f.is_async {
                     diags.push(
                         Diagnostic::error_key(
@@ -105,7 +212,7 @@ fn check_prog_rust_backend(
                 }
                 scan_stmts_rust_backend(file, &f.body, info, diags);
             }
-            _ => {}
+            Item::Unit(_) => {}
         }
     }
 }
@@ -239,10 +346,107 @@ fn scan_expr_rust_backend(
             scan_expr_rust_backend(file, base, info, diags);
             scan_expr_rust_backend(file, index, info, diags);
         }
-        ExprKind::FnCall { args, .. } | ExprKind::PathCall { args, .. } => {
+        ExprKind::FnCall {
+            type_args, args, ..
+        } => {
+            if !type_args.is_empty() {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        expr.span,
+                    )
+                    .with_arg("feature", "generic call"),
+                );
+            }
             for a in args {
                 scan_expr_rust_backend(file, a, info, diags);
             }
+        }
+        ExprKind::PathCall {
+            turbofish, args, ..
+        } => {
+            if !turbofish.is_empty() {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        expr.span,
+                    )
+                    .with_arg("feature", "generic call"),
+                );
+            }
+            for a in args {
+                scan_expr_rust_backend(file, a, info, diags);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "range iterator"),
+            );
+            scan_expr_rust_backend(file, start, info, diags);
+            scan_expr_rust_backend(file, end, info, diags);
+        }
+        ExprKind::EmbedBytes { args } => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "embed_bytes"),
+            );
+            for a in args {
+                scan_expr_rust_backend(file, a, info, diags);
+            }
+        }
+        ExprKind::EmbedStr { args } => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "embed_str"),
+            );
+            for a in args {
+                scan_expr_rust_backend(file, a, info, diags);
+            }
+        }
+        ExprKind::Format { args } => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "format"),
+            );
+            for a in args {
+                scan_expr_rust_backend(file, a, info, diags);
+            }
+        }
+        ExprKind::SelfVal => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", "self"),
+            );
         }
         ExprKind::PathStruct { fields, .. } | ExprKind::StructLit { fields, .. } => {
             for (_, e, _) in fields {
@@ -902,7 +1106,7 @@ impl std::ops::Neg for {rname} {{
                 Item::Effect(e) => self.emit_effect(e),
                 Item::Fn(f) => self.emit_fn(f),
                 Item::StateMachine(sm) => self.emit_state_machine(sm),
-                Item::Unit(_) => {}
+                Item::Unit(_) | Item::Const(_) | Item::Trait(_) | Item::Impl(_) => {}
             }
         }
     }
@@ -1528,6 +1732,7 @@ impl std::ops::Neg for {rname} {{
                         frac_part,
                         ..
                     } => parse_fixed_scaled_i64(sb.neg, int_part, frac_part, scale).unwrap_or(0),
+                    ScalarBoundKind::ConstPath(_) => 0,
                 };
                 Self::format_pat_int_const(IntWidth::I64, raw_i64 as i128)
             }
@@ -1868,7 +2073,7 @@ impl std::ops::Neg for {rname} {{
             ExprKind::Try { expr: inner } => {
                 format!("({})?", self.emit_expr(inner))
             }
-            ExprKind::FnCall { callee, args } => {
+            ExprKind::FnCall { callee, args, .. } => {
                 let fn_key = match self.info.resolved_paths.get(&expr.id) {
                     Some(ResolvedPathTarget::FnCall(k)) => k.as_str(),
                     _ => callee.as_str(),
@@ -2155,13 +2360,17 @@ impl std::ops::Neg for {rname} {{
                 let es: Vec<String> = elems.iter().map(|e| self.emit_expr(e)).collect();
                 format!("[{}]", es.join(", "))
             }
-            ExprKind::ArrayRepeat { init, count, .. } => {
+            ExprKind::ArrayRepeat { init, count } => {
                 let init_code = self.emit_expr(init);
-                if *count == 1 {
+                let n = match count {
+                    ConstCap::Lit(n, _) => *n,
+                    ConstCap::Path(..) => 1,
+                };
+                if n == 1 {
                     format!("[{init_code}]")
                 } else {
                     format!(
-                        "{{ let __jian_init = {init_code}; std::array::from_fn::<_, {count}, _>(|_| __jian_init.clone()) }}"
+                        "{{ let __jian_init = {init_code}; std::array::from_fn::<_, {n}, _>(|_| __jian_init.clone()) }}"
                     )
                 }
             }
@@ -2286,8 +2495,14 @@ impl std::ops::Neg for {rname} {{
             ExprKind::If(node) => self.emit_if_node(node, 1, true),
             ExprKind::Match { scrutinee, arms } => self.emit_match(expr.id, scrutinee, arms, 1),
             ExprKind::Block(blk) => self.emit_block_expr(blk, 1),
-            ExprKind::Await { .. } | ExprKind::With(_) => {
-                "unreachable!(\"Step 2B async/with is unsupported in Rust backend\")".to_string()
+            ExprKind::Await { .. }
+            | ExprKind::With(_)
+            | ExprKind::SelfVal
+            | ExprKind::Range { .. }
+            | ExprKind::EmbedBytes { .. }
+            | ExprKind::EmbedStr { .. }
+            | ExprKind::Format { .. } => {
+                "unreachable!(\"Step 2B/3B feature is unsupported in Rust backend\")".to_string()
             }
         }
     }

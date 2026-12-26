@@ -1158,7 +1158,7 @@ impl Checker {
                         }
                     }
                 }
-                Item::Unit(_) => {}
+                Item::Unit(_) | Item::Const(_) | Item::Trait(_) | Item::Impl(_) => {}
             }
         }
     }
@@ -1569,7 +1569,7 @@ impl Checker {
                 }
                 Some(val)
             }
-            ScalarBoundKind::Dec { .. } => {
+            ScalarBoundKind::Dec { .. } | ScalarBoundKind::ConstPath(_) => {
                 self.diags.push(
                     Diagnostic::error_key(
                         "E_TYPE_MISMATCH",
@@ -1644,6 +1644,20 @@ impl Checker {
                     }
                 }
             },
+            ScalarBoundKind::ConstPath(_) => {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_TYPE_MISMATCH",
+                        "E_TYPE_MISMATCH.assign.msg",
+                        &self.file,
+                        bound.span,
+                    )
+                    .with_arg("context", "fixed bound")
+                    .with_arg("expected", self.display_key(&unit.name))
+                    .with_arg("found", bound.to_string()),
+                );
+                None
+            }
             ScalarBoundKind::Dec {
                 int_part,
                 frac_part,
@@ -1896,27 +1910,45 @@ impl Checker {
                 let et = self.resolve_type(err, fallback_span, check_size)?;
                 Ty::Result(Box::new(ot), Box::new(et))
             }
-            TypeRef::Array(elem, cap, csp) => {
-                if *cap == 0 || *cap > MAX_CONTAINER_CAP as u128 {
+            TypeRef::Array(elem, cap) => {
+                let csp = cap.span();
+                let cap_val = match cap {
+                    ConstCap::Lit(n, _) => *n,
+                    ConstCap::Path(..) => {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_CAPACITY",
+                                "E_INVALID_CAPACITY.msg",
+                                &self.file,
+                                csp,
+                            )
+                            .with_arg("kind", "Array")
+                            .with_arg("cap", cap.to_string())
+                            .with_arg("max", MAX_CONTAINER_CAP.to_string()),
+                        );
+                        return None;
+                    }
+                };
+                if cap_val == 0 || cap_val > MAX_CONTAINER_CAP as u128 {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_INVALID_CAPACITY",
                             "E_INVALID_CAPACITY.msg",
                             &self.file,
-                            *csp,
+                            csp,
                         )
                         .with_arg("kind", "Array")
-                        .with_arg("cap", cap.to_string())
+                        .with_arg("cap", cap_val.to_string())
                         .with_arg("max", MAX_CONTAINER_CAP.to_string()),
                     );
                     return None;
                 }
-                let et = self.resolve_type(elem, *csp, check_size)?;
-                self.check_no_view_escape(&et, *csp);
+                let et = self.resolve_type(elem, csp, check_size)?;
+                self.check_no_view_escape(&et, csp);
                 if check_size {
-                    self.check_container_elem_not_linear(&et, *csp);
+                    self.check_container_elem_not_linear(&et, csp);
                 }
-                Ty::Array(Box::new(et), *cap as usize)
+                Ty::Array(Box::new(et), cap_val as usize)
             }
             TypeRef::Slice(elem) => {
                 let et = self.resolve_type(elem, fallback_span, check_size)?;
@@ -1926,44 +1958,80 @@ impl Checker {
                 }
                 Ty::Slice(Box::new(et))
             }
-            TypeRef::FixedStr(cap, csp) => {
-                if *cap == 0 || *cap > MAX_FIXED_STR_CAP as u128 {
+            TypeRef::FixedStr(cap) => {
+                let csp = cap.span();
+                let cap_val = match cap {
+                    ConstCap::Lit(n, _) => *n,
+                    ConstCap::Path(..) => {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_CAPACITY",
+                                "E_INVALID_CAPACITY.msg",
+                                &self.file,
+                                csp,
+                            )
+                            .with_arg("kind", "FixedStr")
+                            .with_arg("cap", cap.to_string())
+                            .with_arg("max", MAX_FIXED_STR_CAP.to_string()),
+                        );
+                        return None;
+                    }
+                };
+                if cap_val == 0 || cap_val > MAX_FIXED_STR_CAP as u128 {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_INVALID_CAPACITY",
                             "E_INVALID_CAPACITY.msg",
                             &self.file,
-                            *csp,
+                            csp,
                         )
                         .with_arg("kind", "FixedStr")
-                        .with_arg("cap", cap.to_string())
+                        .with_arg("cap", cap_val.to_string())
                         .with_arg("max", MAX_FIXED_STR_CAP.to_string()),
                     );
                     return None;
                 }
-                Ty::FixedStr(*cap as usize)
+                Ty::FixedStr(cap_val as usize)
             }
-            TypeRef::RingBuf(elem, cap, csp) => {
-                if *cap == 0 || *cap > MAX_CONTAINER_CAP as u128 {
+            TypeRef::RingBuf(elem, cap) => {
+                let csp = cap.span();
+                let cap_val = match cap {
+                    ConstCap::Lit(n, _) => *n,
+                    ConstCap::Path(..) => {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_CAPACITY",
+                                "E_INVALID_CAPACITY.msg",
+                                &self.file,
+                                csp,
+                            )
+                            .with_arg("kind", "RingBuf")
+                            .with_arg("cap", cap.to_string())
+                            .with_arg("max", MAX_CONTAINER_CAP.to_string()),
+                        );
+                        return None;
+                    }
+                };
+                if cap_val == 0 || cap_val > MAX_CONTAINER_CAP as u128 {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_INVALID_CAPACITY",
                             "E_INVALID_CAPACITY.msg",
                             &self.file,
-                            *csp,
+                            csp,
                         )
                         .with_arg("kind", "RingBuf")
-                        .with_arg("cap", cap.to_string())
+                        .with_arg("cap", cap_val.to_string())
                         .with_arg("max", MAX_CONTAINER_CAP.to_string()),
                     );
                     return None;
                 }
-                let et = self.resolve_type(elem, *csp, check_size)?;
-                self.check_no_view_escape(&et, *csp);
+                let et = self.resolve_type(elem, csp, check_size)?;
+                self.check_no_view_escape(&et, csp);
                 if check_size {
-                    self.check_container_elem_not_linear(&et, *csp);
+                    self.check_container_elem_not_linear(&et, csp);
                 }
-                Ty::RingBuf(Box::new(et), *cap as usize)
+                Ty::RingBuf(Box::new(et), cap_val as usize)
             }
             TypeRef::StateView(inner, sp) => {
                 let it = self.resolve_type(inner, *sp, false)?;
@@ -4262,7 +4330,7 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::FnCall { callee, args } => {
+            ExprKind::FnCall { callee, args, .. } => {
                 let before_diags = self.diags.len();
                 if let Some((fn_key, SymKind::Fn)) =
                     self.resolve_symbol_head(std::slice::from_ref(callee), expr.span)
@@ -4296,6 +4364,7 @@ impl Checker {
                 path,
                 type_args,
                 args,
+                ..
             } => self.check_path_call(expr.id, path, type_args, args, expr.span, env, ctx, expected),
             ExprKind::PathStruct {
                 path,
@@ -4346,21 +4415,35 @@ impl Checker {
                 self.check_stack_size(&arr_ty, expr.span);
                 Some((arr_ty, vec![]))
             }
-            ExprKind::ArrayRepeat {
-                init,
-                count,
-                count_span,
-            } => {
-                if *count == 0 || *count > MAX_CONTAINER_CAP as u128 {
+            ExprKind::ArrayRepeat { init, count } => {
+                let count_span = count.span();
+                let count_val = match count {
+                    ConstCap::Lit(n, _) => *n,
+                    ConstCap::Path(..) => {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_CAPACITY",
+                                "E_INVALID_CAPACITY.msg",
+                                &self.file,
+                                count_span,
+                            )
+                            .with_arg("kind", "Array")
+                            .with_arg("cap", count.to_string())
+                            .with_arg("max", MAX_CONTAINER_CAP.to_string()),
+                        );
+                        return None;
+                    }
+                };
+                if count_val == 0 || count_val > MAX_CONTAINER_CAP as u128 {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_INVALID_CAPACITY",
                             "E_INVALID_CAPACITY.msg",
                             &self.file,
-                            *count_span,
+                            count_span,
                         )
                         .with_arg("kind", "Array")
-                        .with_arg("cap", count.to_string())
+                        .with_arg("cap", count_val.to_string())
                         .with_arg("max", MAX_CONTAINER_CAP.to_string()),
                     );
                     return None;
@@ -4377,7 +4460,7 @@ impl Checker {
                 self.check_no_view_escape(&final_et, expr.span);
                 self.check_container_elem_not_linear(&final_et, expr.span);
                 self.check_hotfix_no_direct_state_value(&final_et, expr.span);
-                if *count >= 2 && final_et.ownership_kind(self.tables()).is_move() {
+                if count_val >= 2 && final_et.ownership_kind(self.tables()).is_move() {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_MOVE_IN_ARRAY_REPEAT",
@@ -4388,7 +4471,7 @@ impl Checker {
                         .with_arg("ty", self.fmt_ty(&final_et)),
                     );
                 }
-                let arr_ty = Ty::Array(Box::new(final_et), *count as usize);
+                let arr_ty = Ty::Array(Box::new(final_et), count_val as usize);
                 self.check_stack_size(&arr_ty, expr.span);
                 Some((arr_ty, vec![]))
             }
@@ -4613,6 +4696,19 @@ impl Checker {
                 self.check_expr(call, env, &call_ctx, expected)
             }
             ExprKind::With(w) => self.check_with_expr(expr.id, w, expr.span, env, ctx, expected),
+            ExprKind::Range { .. } => {
+                self.diags.push(Diagnostic::error_key(
+                    "E_RANGE_REQUIRES_ITER",
+                    "E_RANGE_REQUIRES_ITER.msg",
+                    &self.file,
+                    expr.span,
+                ));
+                None
+            }
+            ExprKind::SelfVal
+            | ExprKind::EmbedBytes { .. }
+            | ExprKind::EmbedStr { .. }
+            | ExprKind::Format { .. } => None,
         };
 
         if let Some((ref ty, _)) = res {
@@ -6118,7 +6214,7 @@ impl Checker {
         if path.len() == 2 && path[0] == "FixedStr" {
             let cap_opt = if !type_args.is_empty() {
                 match type_args {
-                    [PathArg::ConstInt(n, csp)] => {
+                    [PathArg::ConstCap(ConstCap::Lit(n, csp))] => {
                         if *n == 0 || *n > MAX_FIXED_STR_CAP as u128 {
                             self.diags.push(
                                 Diagnostic::error_key(
@@ -6225,7 +6321,7 @@ impl Checker {
         if path.len() == 2 && path[0] == "RingBuf" && member == "new" {
             let (elem_ty, cap) = if !type_args.is_empty() {
                 match type_args {
-                    [PathArg::Type(tr), PathArg::ConstInt(n, csp)] => {
+                    [PathArg::Type(tr), PathArg::ConstCap(ConstCap::Lit(n, csp))] => {
                         if *n == 0 || *n > MAX_CONTAINER_CAP as u128 {
                             self.diags.push(
                                 Diagnostic::error_key(

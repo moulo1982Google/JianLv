@@ -455,6 +455,84 @@ impl<'a> LspServer<'a> {
                         range
                     ));
                 }
+                Item::Const(c) => {
+                    let range = span_to_lsp_range(c.span, src);
+                    let detail = format!("const: {}", c.ty);
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":{},\"kind\":14,\"range\":{},\"selectionRange\":{}}}",
+                        json_quote(&c.name),
+                        json_quote(&detail),
+                        range,
+                        range
+                    ));
+                }
+                Item::Trait(t) => {
+                    let range = span_to_lsp_range(t.span, src);
+                    let mut children = String::from("[");
+                    let mut first = true;
+                    for a in &t.assoc_types {
+                        if !first {
+                            children.push(',');
+                        }
+                        first = false;
+                        let arange = span_to_lsp_range(a.span, src);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":\"type\",\"kind\":26,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&a.name),
+                            arange,
+                            arange
+                        ));
+                    }
+                    for m in &t.methods {
+                        if !first {
+                            children.push(',');
+                        }
+                        first = false;
+                        let mrange = span_to_lsp_range(m.span, src);
+                        let mdetail = format!("-> {}", m.ret_ty);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":{},\"kind\":6,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&m.name),
+                            json_quote(&mdetail),
+                            mrange,
+                            mrange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"trait\",\"kind\":11,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&t.name),
+                        range,
+                        range,
+                        children
+                    ));
+                }
+                Item::Impl(im) => {
+                    let range = span_to_lsp_range(im.span, src);
+                    let mut children = String::from("[");
+                    for (mi, m) in im.methods.iter().enumerate() {
+                        if mi > 0 {
+                            children.push(',');
+                        }
+                        let mrange = span_to_lsp_range(m.span, src);
+                        let mdetail = format!("-> {}", m.ret_ty);
+                        children.push_str(&format!(
+                            "{{\"name\":{},\"detail\":{},\"kind\":6,\"range\":{},\"selectionRange\":{}}}",
+                            json_quote(&m.name),
+                            json_quote(&mdetail),
+                            mrange,
+                            mrange
+                        ));
+                    }
+                    children.push(']');
+                    buf.push_str(&format!(
+                        "{{\"name\":{},\"detail\":\"impl\",\"kind\":5,\"range\":{},\"selectionRange\":{},\"children\":{}}}",
+                        json_quote(&im.label),
+                        range,
+                        range,
+                        children
+                    ));
+                }
             }
         }
         buf.push(']');
@@ -712,6 +790,17 @@ impl<'a> LspServer<'a> {
                         ));
                     }
                 }
+                Item::Const(c) => {
+                    if seen_labels.insert(c.name.clone()) {
+                        dynamic_items.push((c.name.clone(), 21, format!("const {}", c.ty)));
+                    }
+                }
+                Item::Trait(t) => {
+                    if seen_labels.insert(t.name.clone()) {
+                        dynamic_items.push((t.name.clone(), 8, "trait".to_string()));
+                    }
+                }
+                Item::Impl(_) => {}
             }
         }
         // 工程模式下将当前模块已导入的模块别名与可见符号一并纳入顶层补全
@@ -1041,6 +1130,13 @@ fn lookup_program_hover(
             Item::Unit(u) if u.name == word => {
                 return Some(format!("```jian\nunit {} = Fixed<scale = {}>;\n```", u.name, u.scale));
             }
+            Item::Const(c) if c.name == word => {
+                return Some(format!("```jian\nconst {}: {};\n```", c.name, c.ty));
+            }
+            Item::Trait(t) if t.name == word => {
+                let ms: Vec<&str> = t.methods.iter().map(|m| m.name.as_str()).collect();
+                return Some(format!("```jian\ntrait {} {{ {} }}\n```", t.name, ms.join(", ")));
+            }
             Item::Fn(f) if f.name == word => {
                 let mut md = format!("```jian\n{}\n```", format_fn_signature(f));
                 if !f.requires.is_empty() || !f.ensures.is_empty() {
@@ -1138,6 +1234,8 @@ fn lookup_program_definition(
             Item::StateBlock(sb) if sb.name == word => return Some(sb.span),
             Item::Enum(e) if e.name == word => return Some(e.span),
             Item::Unit(u) if u.name == word => return Some(u.span),
+            Item::Const(c) if c.name == word => return Some(c.span),
+            Item::Trait(t) if t.name == word => return Some(t.span),
             Item::Fn(f) if f.name == word => return Some(f.span),
             Item::Effect(e) if e.name == word => return Some(e.span),
             Item::StateMachine(sm) => {

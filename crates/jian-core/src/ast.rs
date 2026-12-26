@@ -1,4 +1,4 @@
-//! 简律 (Jian) Step 1B 抽象语法树 (AST) 定义。
+//! 简律 (Jian) 抽象语法树 (AST) 定义（Step 3B 升级）。
 
 use crate::diag::Span;
 use std::fmt;
@@ -58,6 +58,45 @@ pub struct ImportGroupItem {
     pub is_wildcard: bool,
 }
 
+/// `@derive(...)` 中的单个白名单条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeriveItem {
+    pub name: String,
+    pub span: Span,
+}
+
+/// 顶层类型声明前的 `@derive(Eq, Clone, ...)` 属性节点。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeriveAttr {
+    pub items: Vec<DeriveItem>,
+    pub span: Span,
+}
+
+/// 容器容量与数组重复计数节点：支持无后缀整数字面量或 1~3 段常量路径
+/// （如 `CAP`、`alias::CAP`、`Header::BYTES_LEN`、`alias::Header::BYTES_LEN`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstCap {
+    Lit(u128, Span),
+    Path(Vec<String>, Span),
+}
+
+impl ConstCap {
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Lit(_, sp) | Self::Path(_, sp) => *sp,
+        }
+    }
+}
+
+impl fmt::Display for ConstCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lit(n, _) => write!(f, "{n}"),
+            Self::Path(segs, _) => write!(f, "{}", segs.join("::")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Effect(EffectDecl),
@@ -67,6 +106,9 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     Unit(UnitDecl),
+    Const(ConstDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
 }
 
 impl Item {
@@ -79,6 +121,9 @@ impl Item {
             Self::Struct(d) => d.vis,
             Self::Enum(d) => d.vis,
             Self::Unit(d) => d.vis,
+            Self::Const(d) => d.vis,
+            Self::Trait(d) => d.vis,
+            Self::Impl(_) => Visibility::Private,
         }
     }
 
@@ -91,6 +136,9 @@ impl Item {
             Self::Struct(d) => &d.name,
             Self::Enum(d) => &d.name,
             Self::Unit(d) => &d.name,
+            Self::Const(d) => &d.name,
+            Self::Trait(d) => &d.name,
+            Self::Impl(d) => &d.label,
         }
     }
 
@@ -103,6 +151,9 @@ impl Item {
             Self::Struct(d) => d.span,
             Self::Enum(d) => d.span,
             Self::Unit(d) => d.span,
+            Self::Const(d) => d.span,
+            Self::Trait(d) => d.span,
+            Self::Impl(d) => d.span,
         }
     }
 }
@@ -127,6 +178,7 @@ pub struct EffectMethod {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateBlockDecl {
     pub vis: Visibility,
+    pub derives: Vec<DeriveAttr>,
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -135,6 +187,7 @@ pub struct StateBlockDecl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDecl {
     pub vis: Visibility,
+    pub derives: Vec<DeriveAttr>,
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -143,6 +196,7 @@ pub struct StructDecl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumDecl {
     pub vis: Visibility,
+    pub derives: Vec<DeriveAttr>,
     pub name: String,
     pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
@@ -172,6 +226,114 @@ pub struct UnitDecl {
     pub span: Span,
 }
 
+/// 顶层常量声明：`const NAME: Type = expr;`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub ty: TypeRef,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// 特征关联类型约束：`Item = I64`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssocTypeConstraint {
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+/// 单个特征约束：`Path` 或 `Path<Assoc = Ty>`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitBound {
+    pub trait_path: Vec<String>,
+    pub assoc: Option<AssocTypeConstraint>,
+    pub span: Span,
+}
+
+/// 受限泛型函数的类型参数：`T: TraitBound`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeParam {
+    pub name: String,
+    pub bound: TraitBound,
+    pub span: Span,
+}
+
+/// 特征方法接收者模式：无 `self`（关联函数）、只读 `self` 或可变 `mut self`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiverKind {
+    None,
+    RefSelf,
+    MutSelf,
+}
+
+/// 特征关联类型声明：`type Item;`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitAssocTypeDecl {
+    pub name: String,
+    pub span: Span,
+}
+
+/// 特征方法签名声明。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitMethodSig {
+    pub name: String,
+    pub receiver: ReceiverKind,
+    pub receiver_span: Option<Span>,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeRef,
+    pub reads: Vec<(Vec<String>, Span)>,
+    pub effects: Vec<(Vec<String>, Span)>,
+    pub span: Span,
+}
+
+/// 顶层特征声明：`trait Name { ... }`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub assoc_types: Vec<TraitAssocTypeDecl>,
+    pub methods: Vec<TraitMethodSig>,
+    pub span: Span,
+}
+
+/// `impl` 中的关联类型绑定：`type Item = I64;`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplAssocTypeBind {
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+/// `impl` 中的方法实现体。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplMethodDef {
+    pub name: String,
+    pub receiver: ReceiverKind,
+    pub receiver_span: Option<Span>,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeRef,
+    pub reads: Vec<(Vec<String>, Span)>,
+    pub effects: Vec<(Vec<String>, Span)>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// 顶层特征实现块：`impl Trait for Type { ... }`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplDecl {
+    pub trait_path: Vec<String>,
+    pub trait_span: Span,
+    pub target_ty: TypeRef,
+    pub assoc_types: Vec<ImplAssocTypeBind>,
+    pub methods: Vec<ImplMethodDef>,
+    pub label: String,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
@@ -198,6 +360,8 @@ pub enum ScalarBoundKind {
         frac_part: String,
         suffix: String,
     },
+    /// `match` 常量模式原子（单段 `CONST` 或两段 `alias::CONST`，可配前导 `-`）。
+    ConstPath(Vec<String>),
 }
 
 impl fmt::Display for ScalarBound {
@@ -218,6 +382,7 @@ impl fmt::Display for ScalarBound {
                 frac_part,
                 suffix,
             } => write!(f, "{int_part}.{frac_part}_{suffix}"),
+            ScalarBoundKind::ConstPath(segs) => write!(f, "{}", segs.join("::")),
         }
     }
 }
@@ -241,10 +406,10 @@ pub enum TypeRef {
     },
     Option(Box<TypeRef>),
     Result(Box<TypeRef>, Box<TypeRef>),
-    Array(Box<TypeRef>, u128, Span),
+    Array(Box<TypeRef>, ConstCap),
     Slice(Box<TypeRef>),
-    FixedStr(u128, Span),
-    RingBuf(Box<TypeRef>, u128, Span),
+    FixedStr(ConstCap),
+    RingBuf(Box<TypeRef>, ConstCap),
     StateView(Box<TypeRef>, Span),
 }
 
@@ -253,10 +418,8 @@ impl TypeRef {
         match self {
             Self::Named { span, .. }
             | Self::Qualified { span, .. }
-            | Self::Array(_, _, span)
-            | Self::FixedStr(_, span)
-            | Self::RingBuf(_, _, span)
             | Self::StateView(_, span) => Some(*span),
+            Self::Array(_, cap) | Self::FixedStr(cap) | Self::RingBuf(_, cap) => Some(cap.span()),
             Self::Option(inner) | Self::Slice(inner) => inner.span_opt(),
             Self::Result(ok, _) => ok.span_opt(),
             Self::Unit | Self::Bool | Self::Str => None,
@@ -290,27 +453,29 @@ impl fmt::Display for TypeRef {
             }
             Self::Option(inner) => write!(f, "Option<{inner}>"),
             Self::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
-            Self::Array(elem, cap, _) => write!(f, "Array<{elem}, {cap}>"),
+            Self::Array(elem, cap) => write!(f, "Array<{elem}, {cap}>"),
             Self::Slice(elem) => write!(f, "Slice<{elem}>"),
-            Self::FixedStr(cap, _) => write!(f, "FixedStr<{cap}>"),
-            Self::RingBuf(elem, cap, _) => write!(f, "RingBuf<{elem}, {cap}>"),
+            Self::FixedStr(cap) => write!(f, "FixedStr<{cap}>"),
+            Self::RingBuf(elem, cap) => write!(f, "RingBuf<{elem}, {cap}>"),
             Self::StateView(inner, _) => write!(f, "StateView<{inner}>"),
         }
     }
 }
 
-/// 路径泛型/常量参数，例如 `FixedStr<8>::from_str`、`RingBuf<I32, 3>::new`、`Option<alias::Order>::None`。
+/// 路径泛型/常量参数，例如 `FixedStr<8>::from_str`、`RingBuf<I32, CAP>::new`、`Option<alias::Order>::None`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathArg {
     Type(TypeRef),
-    ConstInt(u128, Span),
+    ConstCap(ConstCap),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnDecl {
     pub vis: Visibility,
+    pub is_const: bool,
     pub is_async: bool,
     pub name: String,
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret_ty: TypeRef,
     pub reads: Vec<(Vec<String>, Span)>,
@@ -479,6 +644,8 @@ pub enum ExprKind {
     BoolLit(bool),
     StrLit(String),
     Ident(String),
+    /// `impl` 方法体内的 `self` 接收者表达式。
+    SelfVal,
     StateField {
         field: String,
     },
@@ -503,17 +670,19 @@ pub enum ExprKind {
     },
     FnCall {
         callee: String,
+        type_args: Vec<TypeRef>,
         args: Vec<Expr>,
     },
-    /// 2~4 段限定值路径（含可选首段内置泛型参数），如 `Option<alias::Order>::None`、`alias::Enum::Var`。
+    /// 2~4 段限定值路径（含可选首段内置泛型参数），如 `Option<alias::Order>::None`、`alias::Enum::Var`、`Header::BYTES_LEN`。
     PathValue {
         path: Vec<String>,
         type_args: Vec<PathArg>,
     },
-    /// 2~4 段限定调用路径，如 `FixedStr<8>::from_str(...)`、`alias::calc(...)`、`alias::Enum::Var(...)`。
+    /// 2~4 段限定调用路径，如 `FixedStr<8>::from_str(...)`、`alias::calc::<T>(...)`、`Trait::method(...)`。
     PathCall {
         path: Vec<String>,
         type_args: Vec<PathArg>,
+        turbofish: Vec<TypeRef>,
         args: Vec<Expr>,
     },
     /// 2~4 段限定结构体/变体/状态机构造，如 `alias::Point { .. }`、`Order::Pending { .. }`、`alias::Order::Event::Fill { .. }`。
@@ -531,8 +700,25 @@ pub enum ExprKind {
     },
     ArrayRepeat {
         init: Box<Expr>,
-        count: u128,
-        count_span: Span,
+        count: ConstCap,
+    },
+    /// 受控括号区间主表达式 `(start..end)` / `(start..=end)`（静态要求紧接 `.iter()`）。
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
+    /// 编译期二进制资产嵌入 `embed_bytes("rel/path")`。
+    EmbedBytes {
+        args: Vec<Expr>,
+    },
+    /// 编译期 UTF-8 文本资产嵌入 `embed_str("rel/path")`。
+    EmbedStr {
+        args: Vec<Expr>,
+    },
+    /// 内建类型安全格式化原语 `format("...", args...)`。
+    Format {
+        args: Vec<Expr>,
     },
     Unary {
         op: UnaryOp,
@@ -603,6 +789,7 @@ impl BinaryOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateMachineDecl {
     pub vis: Visibility,
+    pub derives: Vec<DeriveAttr>,
     pub name: String,
     pub span: Span,
     pub states: Vec<StateDecl>,

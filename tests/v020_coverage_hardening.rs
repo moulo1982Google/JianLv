@@ -2,8 +2,8 @@
 //! 聚焦覆盖 `ast` / `types` / `checker_pat` / `manifest` / `pkg` / `checker` 的真实边界与诊断分支。
 
 use jian::ast::{
-    BinaryOp, EffectDecl, EnumDecl, FnDecl, Item, ModuleKind, ScalarBound, ScalarBoundKind,
-    StateBlockDecl, StateMachineDecl, StructDecl, TypeRef, UnitDecl, Visibility,
+    BinaryOp, ConstCap, EffectDecl, EnumDecl, FnDecl, Item, ModuleKind, ScalarBound,
+    ScalarBoundKind, StateBlockDecl, StateMachineDecl, StructDecl, TypeRef, UnitDecl, Visibility,
 };
 use jian::diag::{Diagnostic, Span};
 use jian::manifest::{parse_manifest, CompatBucket, LockFile, PkgKind, PkgLayer};
@@ -60,8 +60,10 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
         }),
         Item::Fn(FnDecl {
             vis: Visibility::Private,
+            is_const: false,
             is_async: false,
             name: "f".to_string(),
+            type_params: vec![],
             params: vec![],
             ret_ty: TypeRef::Unit,
             effects: vec![],
@@ -73,6 +75,7 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
         }),
         Item::StateMachine(StateMachineDecl {
             vis: Visibility::PubPkg,
+            derives: vec![],
             name: "Sm".to_string(),
             states: vec![],
             events: vec![],
@@ -81,18 +84,21 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
         }),
         Item::Struct(StructDecl {
             vis: Visibility::Pub,
+            derives: vec![],
             name: "St".to_string(),
             fields: vec![],
             span: sp,
         }),
         Item::StateBlock(StateBlockDecl {
             vis: Visibility::Pub,
+            derives: vec![],
             name: "Sb".to_string(),
             fields: vec![],
             span: sp,
         }),
         Item::Enum(EnumDecl {
             vis: Visibility::Private,
+            derives: vec![],
             name: "En".to_string(),
             variants: vec![],
             span: sp,
@@ -162,16 +168,19 @@ fn cov_01_ast_and_types_display_and_edge_helpers() {
         "Result<Unit, Str>"
     );
     assert_eq!(
-        TypeRef::Array(Box::new(TypeRef::Bool), 4, sp).to_string(),
+        TypeRef::Array(Box::new(TypeRef::Bool), ConstCap::Lit(4, sp)).to_string(),
         "Array<Bool, 4>"
     );
     assert_eq!(
         TypeRef::Slice(Box::new(TypeRef::Str)).to_string(),
         "Slice<Str>"
     );
-    assert_eq!(TypeRef::FixedStr(8, sp).to_string(), "FixedStr<8>");
     assert_eq!(
-        TypeRef::RingBuf(Box::new(TypeRef::Bool), 2, sp).to_string(),
+        TypeRef::FixedStr(ConstCap::Lit(8, sp)).to_string(),
+        "FixedStr<8>"
+    );
+    assert_eq!(
+        TypeRef::RingBuf(Box::new(TypeRef::Bool), ConstCap::Lit(2, sp)).to_string(),
         "RingBuf<Bool, 2>"
     );
     assert_eq!(

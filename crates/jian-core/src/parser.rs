@@ -10,6 +10,8 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
 
+type IdentPathList = Vec<(Vec<String>, Span)>;
+
 pub fn parse(file: &str, tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
     let (prog, errors) = parse_lossy(file, tokens);
     if errors.is_empty() {
@@ -203,7 +205,7 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// 解析严格无后缀非负整数字面量（用于 `scale`、容器容量 `N`、`[init; N]`）。
+    /// 解析严格无后缀非负整数字面量（用于 `unit` `scale`）。
     fn parse_bare_uint(&mut self) -> Result<(u128, Span), ()> {
         let tok = self.peek();
         if let TokenKind::IntLit { raw, suffix: None } = tok.kind {
@@ -221,6 +223,114 @@ impl<'a> Parser<'a> {
                 .with_expected_found("unsuffixed integer", format!("{:?}", tok.kind)),
             );
             Err(())
+        }
+    }
+
+    /// 解析容器容量或数组重复计数：支持无后缀整数字面量或 1~3 段常量路径（如 `CAP`、`alias::CAP`、`T::BYTES_LEN`）。
+    fn parse_const_cap(&mut self) -> Result<ConstCap, ()> {
+        let tok = self.peek();
+        if let TokenKind::IntLit { raw, suffix: None } = tok.kind {
+            let sp = tok.span;
+            self.advance();
+            return Ok(ConstCap::Lit(raw, sp));
+        }
+        if matches!(tok.kind, TokenKind::Ident(_)) {
+            let (segs, sp) = self.parse_ident_path("const capacity")?;
+            if segs.len() > 3 {
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_PARSE_EXPECTED_INT",
+                        "E_PARSE_EXPECTED_INT.msg",
+                        &self.file,
+                        sp,
+                    )
+                    .with_expected_found("unsuffixed integer or 1..=3 segment const path", segs.join("::")),
+                );
+                return Err(());
+            }
+            return Ok(ConstCap::Path(segs, sp));
+        }
+        self.errors.push(
+            Diagnostic::error_key(
+                "E_PARSE_EXPECTED_INT",
+                "E_PARSE_EXPECTED_INT.msg",
+                &self.file,
+                tok.span,
+            )
+            .with_expected_found("unsuffixed integer or const path", format!("{:?}", tok.kind)),
+        );
+        Err(())
+    }
+
+    /// 解析 `match` 常量模式原子：支持字面量或 1~2 段常量路径，并可选前导 `-`。
+    fn parse_pattern_scalar_bound(&mut self) -> Result<ScalarBound, ()> {
+        let neg_span = if self.eat(&TokenKind::Minus) {
+            Some(self.tokens[self.pos - 1].span)
+        } else {
+            None
+        };
+        let tok = self.peek();
+        let neg = neg_span.is_some();
+        match tok.kind.clone() {
+            TokenKind::IntLit { raw, suffix } => {
+                let sp = self.advance().span;
+                let span = neg_span.map_or(sp, |ns| Span::new(ns.line, ns.col, sp.end_col));
+                Ok(ScalarBound {
+                    neg,
+                    kind: ScalarBoundKind::Int { raw, suffix },
+                    span,
+                })
+            }
+            TokenKind::DecLit {
+                int_part,
+                frac_part,
+                suffix,
+            } => {
+                let sp = self.advance().span;
+                let span = neg_span.map_or(sp, |ns| Span::new(ns.line, ns.col, sp.end_col));
+                Ok(ScalarBound {
+                    neg,
+                    kind: ScalarBoundKind::Dec {
+                        int_part,
+                        frac_part,
+                        suffix,
+                    },
+                    span,
+                })
+            }
+            TokenKind::Ident(_) => {
+                let (segs, sp) = self.parse_ident_path("const pattern")?;
+                if segs.len() > 2 {
+                    self.errors.push(
+                        Diagnostic::error_key(
+                            "E_PARSE_PATTERN",
+                            "E_PARSE_PATTERN.msg",
+                            &self.file,
+                            sp,
+                        )
+                        .with_expected_found("1..=2 segment const path", segs.join("::")),
+                    );
+                    return Err(());
+                }
+                let span = neg_span.map_or(sp, |ns| Span::new(ns.line, ns.col, sp.end_col));
+                Ok(ScalarBound {
+                    neg,
+                    kind: ScalarBoundKind::ConstPath(segs),
+                    span,
+                })
+            }
+            _ => {
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_PARSE_EXPECTED_INT",
+                        "E_PARSE_EXPECTED_INT.msg",
+                        &self.file,
+                        tok.span,
+                    )
+                    .with_expected_found("scalar or const bound", format!("{:?}", tok.kind)),
+                );
+                Err(())
+            }
         }
     }
 
@@ -277,12 +387,16 @@ impl<'a> Parser<'a> {
     fn sync_top_level(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Pub
+            TokenKind::At
+                | TokenKind::Pub
                 | TokenKind::Import
                 | TokenKind::Hotfix
                 | TokenKind::Effect
                 | TokenKind::Async
+                | TokenKind::Const
                 | TokenKind::Fn
+                | TokenKind::Trait
+                | TokenKind::Impl
                 | TokenKind::State
                 | TokenKind::Struct
                 | TokenKind::Enum
@@ -291,6 +405,61 @@ impl<'a> Parser<'a> {
         ) {
             self.advance();
         }
+    }
+
+    fn parse_derives(&mut self) -> Result<Vec<DeriveAttr>, ()> {
+        let mut attrs = Vec::new();
+        while self.check(&TokenKind::At) {
+            let at_sp = self.advance().span;
+            let (attr_name, name_sp) = self.expect_ident("attribute name (`derive`)")?;
+            if attr_name != "derive" {
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_DERIVE_UNKNOWN",
+                        "E_DERIVE_UNKNOWN.msg",
+                        &self.file,
+                        name_sp,
+                    )
+                    .with_arg("name", attr_name),
+                );
+                if self.eat(&TokenKind::LParen) {
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        self.advance();
+                    }
+                    let _ = self.eat(&TokenKind::RParen);
+                }
+                continue;
+            }
+            self.expect(&TokenKind::LParen, "`(` after `@derive`")?;
+            let mut items = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                let (dname, dsp) = self.expect_ident("derive item name")?;
+                items.push(DeriveItem {
+                    name: dname,
+                    span: dsp,
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let rp_sp = self.expect(&TokenKind::RParen, "`)` after `@derive(...)`")?;
+            if items.is_empty() {
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_PARSE_EXPECTED",
+                        "E_PARSE_EXPECTED.msg",
+                        &self.file,
+                        Span::new(at_sp.line, at_sp.col, rp_sp.end_col),
+                    )
+                    .with_arg("expected", "at least one derive item inside `@derive(...)`"),
+                );
+            }
+            attrs.push(DeriveAttr {
+                items,
+                span: Span::new(at_sp.line, at_sp.col, rp_sp.end_col),
+            });
+        }
+        Ok(attrs)
     }
 
     fn parse_visibility(&mut self) -> Result<(Visibility, Option<Span>), ()> {
@@ -457,6 +626,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // 可选顶层属性列表 `@derive(...)`
+            let derives = match self.parse_derives() {
+                Ok(d) => d,
+                Err(()) => {
+                    self.sync_top_level();
+                    continue;
+                }
+            };
+
             // 可选可见性修饰符 `pub` / `pub(pkg)`
             let (vis, vis_span) = match self.parse_visibility() {
                 Ok(v) => v,
@@ -467,6 +645,7 @@ impl<'a> Parser<'a> {
             };
             if let Some(vsp) = vis_span {
                 let bad_vis_target = self.check(&TokenKind::Import)
+                    || self.check(&TokenKind::Impl)
                     || (self.check(&TokenKind::State) && self.peek_at(1).kind == TokenKind::Module)
                     || (self.check(&TokenKind::Hotfix)
                         && self.peek_at(1).kind == TokenKind::Module);
@@ -477,8 +656,21 @@ impl<'a> Parser<'a> {
                         &self.file,
                         vsp,
                     ));
-                    continue;
+                    if !self.check(&TokenKind::Impl) {
+                        continue;
+                    }
                 }
+            }
+
+            let can_derive = matches!(self.peek().kind, TokenKind::Struct | TokenKind::Enum)
+                || (self.check(&TokenKind::State) && self.peek_at(1).kind != TokenKind::Module);
+            if !derives.is_empty() && !can_derive {
+                self.errors.push(Diagnostic::error_key(
+                    "E_DERIVE_INVALID_TARGET",
+                    "E_DERIVE_INVALID_TARGET.msg",
+                    &self.file,
+                    derives[0].span,
+                ));
             }
 
             seen_any_decl = true;
@@ -488,25 +680,57 @@ impl<'a> Parser<'a> {
                     Ok(e) => items.push(Item::Effect(e)),
                     Err(()) => self.sync_top_level(),
                 },
+                TokenKind::Const => {
+                    if matches!(self.peek_at(1).kind, TokenKind::Fn | TokenKind::Async) {
+                        let c_span = self.advance().span;
+                        let a_span = if self.check(&TokenKind::Async) {
+                            Some(self.advance().span)
+                        } else {
+                            None
+                        };
+                        match self.parse_fn(vis, Some(c_span), a_span) {
+                            Ok(f) => items.push(Item::Fn(f)),
+                            Err(()) => self.sync_top_level(),
+                        }
+                    } else {
+                        match self.parse_const_decl(vis) {
+                            Ok(c) => items.push(Item::Const(c)),
+                            Err(()) => self.sync_top_level(),
+                        }
+                    }
+                }
                 TokenKind::Async => {
                     let a_span = self.advance().span;
-                    match self.parse_fn(vis, Some(a_span)) {
+                    let c_span = if self.check(&TokenKind::Const) {
+                        Some(self.advance().span)
+                    } else {
+                        None
+                    };
+                    match self.parse_fn(vis, c_span, Some(a_span)) {
                         Ok(f) => items.push(Item::Fn(f)),
                         Err(()) => self.sync_top_level(),
                     }
                 }
-                TokenKind::Fn => match self.parse_fn(vis, None) {
+                TokenKind::Fn => match self.parse_fn(vis, None, None) {
                     Ok(f) => items.push(Item::Fn(f)),
+                    Err(()) => self.sync_top_level(),
+                },
+                TokenKind::Trait => match self.parse_trait(vis) {
+                    Ok(t) => items.push(Item::Trait(t)),
+                    Err(()) => self.sync_top_level(),
+                },
+                TokenKind::Impl => match self.parse_impl() {
+                    Ok(im) => items.push(Item::Impl(im)),
                     Err(()) => self.sync_top_level(),
                 },
                 TokenKind::State => {
                     if self.peek_at(1).kind == TokenKind::Machine {
-                        match self.parse_state_machine(vis) {
+                        match self.parse_state_machine(vis, derives) {
                             Ok(sm) => items.push(Item::StateMachine(sm)),
                             Err(()) => self.sync_top_level(),
                         }
                     } else if matches!(self.peek_at(1).kind, TokenKind::Ident(_)) {
-                        match self.parse_state_block(vis) {
+                        match self.parse_state_block(vis, derives) {
                             Ok(sb) => items.push(Item::StateBlock(sb)),
                             Err(()) => self.sync_top_level(),
                         }
@@ -528,11 +752,11 @@ impl<'a> Parser<'a> {
                         self.sync_top_level();
                     }
                 }
-                TokenKind::Struct => match self.parse_struct(vis) {
+                TokenKind::Struct => match self.parse_struct(vis, derives) {
                     Ok(s) => items.push(Item::Struct(s)),
                     Err(()) => self.sync_top_level(),
                 },
-                TokenKind::Enum => match self.parse_enum(vis) {
+                TokenKind::Enum => match self.parse_enum(vis, derives) {
                     Ok(e) => items.push(Item::Enum(e)),
                     Err(()) => self.sync_top_level(),
                 },
@@ -550,7 +774,7 @@ impl<'a> Parser<'a> {
                             tok.span,
                         )
                         .with_expected_found(
-                            "effect | fn | state | struct | enum | unit",
+                            "effect | fn | const | trait | impl | state | struct | enum | unit",
                             format!("{:?}", tok.kind),
                         ),
                     );
@@ -567,31 +791,41 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_state_block(&mut self, vis: Visibility) -> Result<StateBlockDecl, ()> {
+    fn parse_state_block(
+        &mut self,
+        vis: Visibility,
+        derives: Vec<DeriveAttr>,
+    ) -> Result<StateBlockDecl, ()> {
         let start = self.expect(&TokenKind::State, "`state`")?;
         let (name, _) = self.expect_ident("state block name")?;
         let fields = self.parse_field_block(true)?;
         Ok(StateBlockDecl {
             vis,
+            derives,
             name,
             fields,
             span: start,
         })
     }
 
-    fn parse_struct(&mut self, vis: Visibility) -> Result<StructDecl, ()> {
+    fn parse_struct(
+        &mut self,
+        vis: Visibility,
+        derives: Vec<DeriveAttr>,
+    ) -> Result<StructDecl, ()> {
         let start = self.expect(&TokenKind::Struct, "`struct`")?;
         let (name, _) = self.expect_ident("struct name")?;
         let fields = self.parse_field_block(true)?;
         Ok(StructDecl {
             vis,
+            derives,
             name,
             fields,
             span: start,
         })
     }
 
-    fn parse_enum(&mut self, vis: Visibility) -> Result<EnumDecl, ()> {
+    fn parse_enum(&mut self, vis: Visibility, derives: Vec<DeriveAttr>) -> Result<EnumDecl, ()> {
         let start = self.expect(&TokenKind::Enum, "`enum`")?;
         let (name, _) = self.expect_ident("enum name")?;
         self.expect(&TokenKind::LBrace, "`{`")?;
@@ -649,8 +883,410 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(EnumDecl {
             vis,
+            derives,
             name,
             variants,
+            span: start,
+        })
+    }
+
+    fn parse_const_decl(&mut self, vis: Visibility) -> Result<ConstDecl, ()> {
+        let start = self.expect(&TokenKind::Const, "`const`")?;
+        let (name, _) = self.expect_ident("const name")?;
+        self.expect(&TokenKind::Colon, "`:` after const name")?;
+        let ty = self.parse_type()?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.parse_expr_with(true)?;
+        self.expect(&TokenKind::Semi, "`;`")?;
+        Ok(ConstDecl {
+            vis,
+            name,
+            ty,
+            value,
+            span: start,
+        })
+    }
+
+    fn parse_method_params(&mut self) -> Result<(ReceiverKind, Option<Span>, Vec<Param>), ()> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut receiver = ReceiverKind::None;
+        let mut receiver_span = None;
+        if self.check(&TokenKind::SelfVal) {
+            let sp = self.advance().span;
+            receiver = ReceiverKind::RefSelf;
+            receiver_span = Some(sp);
+            let _ = self.eat(&TokenKind::Comma);
+        } else if self.check(&TokenKind::Mut) && self.peek_at(1).kind == TokenKind::SelfVal {
+            let msp = self.advance().span;
+            let ssp = self.advance().span;
+            receiver = ReceiverKind::MutSelf;
+            receiver_span = Some(Span::new(msp.line, msp.col, ssp.end_col));
+            let _ = self.eat(&TokenKind::Comma);
+        }
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let (name, span) = self.expect_ident("parameter name")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let ty = self.parse_type()?;
+            params.push(Param { name, ty, span });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok((receiver, receiver_span, params))
+    }
+
+    fn parse_reads_and_uses(
+        &mut self,
+        fn_name: &str,
+    ) -> Result<(IdentPathList, IdentPathList), ()> {
+        let mut reads = Vec::new();
+        if self.eat_context_word("reads") {
+            self.expect(&TokenKind::LBracket, "`[` after `reads`")?;
+            while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+                let (path, psp) = self.parse_ident_path("state name in reads")?;
+                reads.push((path, psp));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBracket, "`]`")?;
+        }
+
+        if !self.eat(&TokenKind::Uses) {
+            let tok = self.peek();
+            self.errors.push(
+                Diagnostic::error_key(
+                    "E_PARSE_MISSING_USES",
+                    "E_PARSE_MISSING_USES.msg",
+                    &self.file,
+                    tok.span,
+                )
+                .with_arg("name", fn_name)
+                .with_symbol(fn_name)
+                .with_hint_key("E_PARSE_MISSING_USES.hint"),
+            );
+            return Err(());
+        }
+        self.expect(&TokenKind::LBracket, "`[`")?;
+        let mut effects = Vec::new();
+        while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+            let (eff_path, esp) = self.parse_ident_path("effect name")?;
+            effects.push((eff_path, esp));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "`]`")?;
+
+        // 单一规范顺序约束：`reads [...]` 不得置于 `uses [...]` 之后
+        if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "reads") {
+            let rsp = self.peek().span;
+            self.errors.push(
+                Diagnostic::error_key("E_PARSE_EXPECTED", "E_PARSE_EXPECTED.msg", &self.file, rsp)
+                    .with_arg("expected", "`reads [...]` before `uses [...]`"),
+            );
+            self.advance();
+            if self.eat(&TokenKind::LBracket) {
+                while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+                    self.advance();
+                }
+                let _ = self.eat(&TokenKind::RBracket);
+            }
+        }
+        Ok((reads, effects))
+    }
+
+    fn parse_trait(&mut self, vis: Visibility) -> Result<TraitDecl, ()> {
+        let start = self.expect(&TokenKind::Trait, "`trait`")?;
+        let (name, _) = self.expect_ident("trait name")?;
+        if self.check(&TokenKind::Colon) || self.check(&TokenKind::Lt) {
+            let bad_sp = self.peek().span;
+            let detail = if self.check(&TokenKind::Colon) {
+                "trait inheritance (`trait B: A`) is forbidden"
+            } else {
+                "generic traits (`trait Foo<T>`) are forbidden"
+            };
+            self.errors.push(
+                Diagnostic::error_key(
+                    "E_TRAIT_SYNTAX_FORBIDDEN",
+                    "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                    &self.file,
+                    bad_sp,
+                )
+                .with_arg("detail", detail)
+                .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+            );
+            while !self.check(&TokenKind::LBrace) && !self.check(&TokenKind::Eof) {
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut assoc_types = Vec::new();
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.check(&TokenKind::Pub) {
+                let (_, vsp) = self.parse_visibility()?;
+                if let Some(sp) = vsp {
+                    self.errors.push(Diagnostic::error_key(
+                        "E_PARSE_INVALID_VISIBILITY",
+                        "E_PARSE_INVALID_VISIBILITY.msg",
+                        &self.file,
+                        sp,
+                    ));
+                }
+            }
+            if self.check(&TokenKind::Type) {
+                let tsp = self.advance().span;
+                let (aname, _) = self.expect_ident("associated type name")?;
+                if self.check(&TokenKind::Lt) {
+                    let gsp = self.peek().span;
+                    self.errors.push(
+                        Diagnostic::error_key(
+                            "E_TRAIT_SYNTAX_FORBIDDEN",
+                            "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                            &self.file,
+                            gsp,
+                        )
+                        .with_arg("detail", "generic associated types (GAT) are forbidden")
+                        .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                    );
+                    while !self.check(&TokenKind::Semi) && !self.check(&TokenKind::Eof) {
+                        self.advance();
+                    }
+                }
+                self.expect(&TokenKind::Semi, "`;`")?;
+                assoc_types.push(TraitAssocTypeDecl {
+                    name: aname,
+                    span: tsp,
+                });
+                continue;
+            }
+            while matches!(self.peek().kind, TokenKind::Async | TokenKind::Const) {
+                let q = if self.check(&TokenKind::Async) {
+                    "async"
+                } else {
+                    "const"
+                };
+                let qsp = self.advance().span;
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_TRAIT_METHOD_QUALIFIER_FORBIDDEN",
+                        "E_TRAIT_METHOD_QUALIFIER_FORBIDDEN.msg",
+                        &self.file,
+                        qsp,
+                    )
+                    .with_arg("qualifier", q),
+                );
+            }
+            let m_span = self.expect(&TokenKind::Fn, "`fn` or `type` inside trait")?;
+            let (m_name, _) = self.expect_ident("trait method name")?;
+            if self.check(&TokenKind::Lt) {
+                let gsp = self.peek().span;
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_TRAIT_SYNTAX_FORBIDDEN",
+                        "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                        &self.file,
+                        gsp,
+                    )
+                    .with_arg("detail", "generic trait methods (`fn m<T>`) are forbidden")
+                    .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                );
+                while !self.check(&TokenKind::LParen) && !self.check(&TokenKind::Eof) {
+                    self.advance();
+                }
+            }
+            let (receiver, receiver_span, params) = self.parse_method_params()?;
+            self.expect(&TokenKind::Arrow, "`->`")?;
+            let ret_ty = self.parse_type()?;
+            let (reads, effects) = self.parse_reads_and_uses(&m_name)?;
+            self.expect(&TokenKind::Semi, "`;`")?;
+            methods.push(TraitMethodSig {
+                name: m_name,
+                receiver,
+                receiver_span,
+                params,
+                ret_ty,
+                reads,
+                effects,
+                span: m_span,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(TraitDecl {
+            vis,
+            name,
+            assoc_types,
+            methods,
+            span: start,
+        })
+    }
+
+    fn parse_impl(&mut self) -> Result<ImplDecl, ()> {
+        let start = self.expect(&TokenKind::Impl, "`impl`")?;
+        if self.check(&TokenKind::Lt) {
+            let gsp = self.peek().span;
+            self.errors.push(
+                Diagnostic::error_key(
+                    "E_TRAIT_SYNTAX_FORBIDDEN",
+                    "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                    &self.file,
+                    gsp,
+                )
+                .with_arg("detail", "generic impl blocks (`impl<T>`) are forbidden")
+                .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+            );
+            return Err(());
+        }
+        let (trait_path, trait_span) = self.parse_ident_path("trait path")?;
+        if self.check(&TokenKind::LBrace) {
+            self.errors.push(Diagnostic::error_key(
+                "E_IMPL_REQUIRES_TRAIT",
+                "E_IMPL_REQUIRES_TRAIT.msg",
+                &self.file,
+                start,
+            ));
+            // 跳过整个固有 impl 块以便继续恢复后续顶层项
+            let mut depth = 0usize;
+            while !self.check(&TokenKind::Eof) {
+                if self.eat(&TokenKind::LBrace) {
+                    depth += 1;
+                } else if self.eat(&TokenKind::RBrace) {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    self.advance();
+                }
+            }
+            return Err(());
+        }
+        self.expect(&TokenKind::For, "`for` in `impl Trait for Type`")?;
+        let target_ty = self.parse_type()?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut assoc_types = Vec::new();
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.check(&TokenKind::Pub) {
+                let (_, vsp) = self.parse_visibility()?;
+                if let Some(sp) = vsp {
+                    self.errors.push(Diagnostic::error_key(
+                        "E_PARSE_INVALID_VISIBILITY",
+                        "E_PARSE_INVALID_VISIBILITY.msg",
+                        &self.file,
+                        sp,
+                    ));
+                }
+            }
+            if self.check(&TokenKind::Type) {
+                let tsp = self.advance().span;
+                let (aname, _) = self.expect_ident("associated type name")?;
+                if self.check(&TokenKind::Lt) {
+                    let gsp = self.peek().span;
+                    self.errors.push(
+                        Diagnostic::error_key(
+                            "E_TRAIT_SYNTAX_FORBIDDEN",
+                            "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                            &self.file,
+                            gsp,
+                        )
+                        .with_arg("detail", "generic associated types (GAT) are forbidden")
+                        .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                    );
+                    while !self.check(&TokenKind::Eq)
+                        && !self.check(&TokenKind::Semi)
+                        && !self.check(&TokenKind::Eof)
+                    {
+                        self.advance();
+                    }
+                }
+                self.expect(&TokenKind::Eq, "`=`")?;
+                let ty = self.parse_type()?;
+                self.expect(&TokenKind::Semi, "`;`")?;
+                assoc_types.push(ImplAssocTypeBind {
+                    name: aname,
+                    ty,
+                    span: tsp,
+                });
+                continue;
+            }
+            while matches!(self.peek().kind, TokenKind::Async | TokenKind::Const) {
+                let q = if self.check(&TokenKind::Async) {
+                    "async"
+                } else {
+                    "const"
+                };
+                let qsp = self.advance().span;
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_TRAIT_METHOD_QUALIFIER_FORBIDDEN",
+                        "E_TRAIT_METHOD_QUALIFIER_FORBIDDEN.msg",
+                        &self.file,
+                        qsp,
+                    )
+                    .with_arg("qualifier", q),
+                );
+            }
+            let m_span = self.expect(&TokenKind::Fn, "`fn` or `type` inside impl")?;
+            let (m_name, _) = self.expect_ident("impl method name")?;
+            if self.check(&TokenKind::Lt) {
+                let gsp = self.peek().span;
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_TRAIT_SYNTAX_FORBIDDEN",
+                        "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                        &self.file,
+                        gsp,
+                    )
+                    .with_arg("detail", "generic impl methods (`fn m<T>`) are forbidden")
+                    .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                );
+                while !self.check(&TokenKind::LParen) && !self.check(&TokenKind::Eof) {
+                    self.advance();
+                }
+            }
+            let (receiver, receiver_span, params) = self.parse_method_params()?;
+            self.expect(&TokenKind::Arrow, "`->`")?;
+            let ret_ty = self.parse_type()?;
+            let (reads, effects) = self.parse_reads_and_uses(&m_name)?;
+            let mut requires = Vec::new();
+            let mut ensures = Vec::new();
+            loop {
+                if self.eat(&TokenKind::Requires) {
+                    requires.push(self.parse_expr_with(false)?);
+                } else if self.eat(&TokenKind::Ensures) {
+                    ensures.push(self.parse_expr_with(false)?);
+                } else {
+                    break;
+                }
+            }
+            let body = self.parse_fn_block()?;
+            methods.push(ImplMethodDef {
+                name: m_name,
+                receiver,
+                receiver_span,
+                params,
+                ret_ty,
+                reads,
+                effects,
+                requires,
+                ensures,
+                body,
+                span: m_span,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        let label = format!("impl {} for {}", trait_path.join("::"), target_ty);
+        Ok(ImplDecl {
+            trait_path,
+            trait_span,
+            target_ty,
+            assoc_types,
+            methods,
+            label,
             span: start,
         })
     }
@@ -770,9 +1406,9 @@ impl<'a> Parser<'a> {
                     self.expect(&TokenKind::Lt, "`<` after `Array`")?;
                     let elem = self.parse_type()?;
                     self.expect(&TokenKind::Comma, "`,` in `Array<T, N>`")?;
-                    let (cap, csp) = self.parse_bare_uint()?;
+                    let cap = self.parse_const_cap()?;
                     self.expect(&TokenKind::Gt, "`>` after `Array<T, N>`")?;
-                    return Ok(TypeRef::Array(Box::new(elem), cap, csp));
+                    return Ok(TypeRef::Array(Box::new(elem), cap));
                 }
                 "Slice" => {
                     self.expect(&TokenKind::Lt, "`<` after `Slice`")?;
@@ -782,17 +1418,17 @@ impl<'a> Parser<'a> {
                 }
                 "FixedStr" => {
                     self.expect(&TokenKind::Lt, "`<` after `FixedStr`")?;
-                    let (cap, csp) = self.parse_bare_uint()?;
+                    let cap = self.parse_const_cap()?;
                     self.expect(&TokenKind::Gt, "`>` after `FixedStr<N>`")?;
-                    return Ok(TypeRef::FixedStr(cap, csp));
+                    return Ok(TypeRef::FixedStr(cap));
                 }
                 "RingBuf" => {
                     self.expect(&TokenKind::Lt, "`<` after `RingBuf`")?;
                     let elem = self.parse_type()?;
                     self.expect(&TokenKind::Comma, "`,` in `RingBuf<T, N>`")?;
-                    let (cap, csp) = self.parse_bare_uint()?;
+                    let cap = self.parse_const_cap()?;
                     self.expect(&TokenKind::Gt, "`>` after `RingBuf<T, N>`")?;
-                    return Ok(TypeRef::RingBuf(Box::new(elem), cap, csp));
+                    return Ok(TypeRef::RingBuf(Box::new(elem), cap));
                 }
                 "StateView" => {
                     self.expect(&TokenKind::Lt, "`<` after `StateView`")?;
@@ -852,67 +1488,119 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_fn(&mut self, vis: Visibility, async_span: Option<Span>) -> Result<FnDecl, ()> {
-        let fn_span = self.expect(&TokenKind::Fn, "`fn`")?;
-        let start = async_span.unwrap_or(fn_span);
-        let (name, _) = self.expect_ident("function name")?;
-        let params = self.parse_params()?;
-        self.expect(&TokenKind::Arrow, "`->`")?;
-        let ret_ty = self.parse_type()?;
-
-        let mut reads = Vec::new();
-        if self.eat_context_word("reads") {
-            self.expect(&TokenKind::LBracket, "`[` after `reads`")?;
-            while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
-                let (path, psp) = self.parse_ident_path("state name in reads")?;
-                reads.push((path, psp));
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
+    fn parse_type_param_list(&mut self) -> Result<Vec<TypeParam>, ()> {
+        let mut type_params = Vec::new();
+        if !self.eat(&TokenKind::Lt) {
+            return Ok(type_params);
+        }
+        while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
+            let (tp_name, tp_sp) = self.expect_ident("type parameter name")?;
+            if !self.eat(&TokenKind::Colon) {
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_TRAIT_SYNTAX_FORBIDDEN",
+                        "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                        &self.file,
+                        tp_sp,
+                    )
+                    .with_arg(
+                        "detail",
+                        "unbounded type parameter; every type parameter requires a single trait bound `<T: Trait>`",
+                    )
+                    .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                );
+                return Err(());
             }
-            self.expect(&TokenKind::RBracket, "`]`")?;
-        }
-
-        if !self.eat(&TokenKind::Uses) {
-            let tok = self.peek();
-            self.errors.push(
-                Diagnostic::error_key(
-                    "E_PARSE_MISSING_USES",
-                    "E_PARSE_MISSING_USES.msg",
-                    &self.file,
-                    tok.span,
-                )
-                .with_arg("name", &name)
-                .with_symbol(&name)
-                .with_hint_key("E_PARSE_MISSING_USES.hint"),
-            );
-            return Err(());
-        }
-        self.expect(&TokenKind::LBracket, "`[`")?;
-        let mut effects = Vec::new();
-        while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
-            let (eff_path, esp) = self.parse_ident_path("effect name")?;
-            effects.push((eff_path, esp));
+            let (trait_path, bound_sp) = self.parse_ident_path("trait bound")?;
+            let assoc = if self.eat(&TokenKind::Lt) {
+                let (aname, asp) = self.expect_ident("associated type name")?;
+                self.expect(&TokenKind::Eq, "`=` in associated type constraint")?;
+                let aty = self.parse_type()?;
+                if self.check(&TokenKind::Comma) {
+                    let csp = self.peek().span;
+                    self.errors.push(
+                        Diagnostic::error_key(
+                            "E_TRAIT_SYNTAX_FORBIDDEN",
+                            "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                            &self.file,
+                            csp,
+                        )
+                        .with_arg(
+                            "detail",
+                            "at most one associated type equality constraint `<Assoc = Type>` is allowed",
+                        )
+                        .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                    );
+                    return Err(());
+                }
+                let gsp = self.expect(&TokenKind::Gt, "`>`")?;
+                Some(AssocTypeConstraint {
+                    name: aname,
+                    ty: aty,
+                    span: Span::new(asp.line, asp.col, gsp.end_col),
+                })
+            } else {
+                None
+            };
+            if self.check(&TokenKind::Plus) {
+                let psp = self.peek().span;
+                self.errors.push(
+                    Diagnostic::error_key(
+                        "E_TRAIT_SYNTAX_FORBIDDEN",
+                        "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                        &self.file,
+                        psp,
+                    )
+                    .with_arg("detail", "multiple trait bounds (`T: A + B`) are forbidden")
+                    .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
+                );
+                return Err(());
+            }
+            type_params.push(TypeParam {
+                name: tp_name,
+                bound: TraitBound {
+                    trait_path,
+                    assoc,
+                    span: bound_sp,
+                },
+                span: tp_sp,
+            });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RBracket, "`]`")?;
+        self.expect(&TokenKind::Gt, "`>`")?;
+        Ok(type_params)
+    }
 
-        // 单一规范顺序约束：`reads [...]` 不得置于 `uses [...]` 之后
-        if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "reads") {
-            let rsp = self.peek().span;
+    fn parse_fn(
+        &mut self,
+        vis: Visibility,
+        const_span: Option<Span>,
+        async_span: Option<Span>,
+    ) -> Result<FnDecl, ()> {
+        let fn_span = self.expect(&TokenKind::Fn, "`fn`")?;
+        let start = const_span.or(async_span).unwrap_or(fn_span);
+        let (name, _) = self.expect_ident("function name")?;
+        let type_params = self.parse_type_param_list()?;
+        let params = self.parse_params()?;
+        self.expect(&TokenKind::Arrow, "`->`")?;
+        let ret_ty = self.parse_type()?;
+        let (reads, effects) = self.parse_reads_and_uses(&name)?;
+
+        if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "where") {
+            let wsp = self.peek().span;
             self.errors.push(
-                Diagnostic::error_key("E_PARSE_EXPECTED", "E_PARSE_EXPECTED.msg", &self.file, rsp)
-                    .with_arg("expected", "`reads [...]` before `uses [...]`"),
+                Diagnostic::error_key(
+                    "E_TRAIT_SYNTAX_FORBIDDEN",
+                    "E_TRAIT_SYNTAX_FORBIDDEN.msg",
+                    &self.file,
+                    wsp,
+                )
+                .with_arg("detail", "`where` clauses are forbidden")
+                .with_hint_key("E_TRAIT_SYNTAX_FORBIDDEN.hint"),
             );
-            self.advance();
-            if self.eat(&TokenKind::LBracket) {
-                while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
-                    self.advance();
-                }
-                let _ = self.eat(&TokenKind::RBracket);
-            }
+            return Err(());
         }
 
         let mut requires = Vec::new();
@@ -931,8 +1619,10 @@ impl<'a> Parser<'a> {
         let body = self.parse_fn_block()?;
         Ok(FnDecl {
             vis,
+            is_const: const_span.is_some(),
             is_async: async_span.is_some(),
             name,
+            type_params,
             params,
             ret_ty,
             reads,
@@ -1105,7 +1795,7 @@ impl<'a> Parser<'a> {
 
     fn is_assign_target(expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Ident(_) => true,
+            ExprKind::Ident(_) | ExprKind::SelfVal => true,
             ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
                 Self::is_assign_target(base)
             }
@@ -1356,10 +2046,10 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Minus | TokenKind::IntLit { .. } | TokenKind::DecLit { .. } => {
-                let start = self.parse_scalar_bound()?;
+                let start = self.parse_pattern_scalar_bound()?;
                 let sp = start.span;
                 if self.eat(&TokenKind::DotDotEq) {
-                    let end = self.parse_scalar_bound()?;
+                    let end = self.parse_pattern_scalar_bound()?;
                     let full_sp = Span::new(sp.line, sp.col, end.span.end_col);
                     Ok(Pattern {
                         kind: PatternKind::ScalarRange { start, end },
@@ -1382,6 +2072,31 @@ impl<'a> Parser<'a> {
                     path.push(seg);
                 }
                 let full_sp = Span::new(span.line, span.col, end_col);
+                if self.eat(&TokenKind::DotDotEq) {
+                    if path.len() > 2 {
+                        self.errors.push(
+                            Diagnostic::error_key(
+                                "E_PARSE_PATTERN",
+                                "E_PARSE_PATTERN.msg",
+                                &self.file,
+                                full_sp,
+                            )
+                            .with_expected_found("1..=2 segment const path", path.join("::")),
+                        );
+                        return Err(());
+                    }
+                    let start = ScalarBound {
+                        neg: false,
+                        kind: ScalarBoundKind::ConstPath(path),
+                        span: full_sp,
+                    };
+                    let end = self.parse_pattern_scalar_bound()?;
+                    let rng_sp = Span::new(full_sp.line, full_sp.col, end.span.end_col);
+                    return Ok(Pattern {
+                        kind: PatternKind::ScalarRange { start, end },
+                        span: rng_sp,
+                    });
+                }
                 if path.len() > 4 {
                     self.errors.push(
                         Diagnostic::error_key(
@@ -1514,7 +2229,11 @@ impl<'a> Parser<'a> {
         Ok((fields, has_rest))
     }
 
-    fn parse_state_machine(&mut self, vis: Visibility) -> Result<StateMachineDecl, ()> {
+    fn parse_state_machine(
+        &mut self,
+        vis: Visibility,
+        derives: Vec<DeriveAttr>,
+    ) -> Result<StateMachineDecl, ()> {
         let start = self.expect(&TokenKind::State, "`state`")?;
         self.expect(&TokenKind::Machine, "`machine`")?;
         let (name, _) = self.expect_ident("state machine name")?;
@@ -1600,6 +2319,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(StateMachineDecl {
             vis,
+            derives,
             name,
             span: start,
             states,
@@ -1861,8 +2581,8 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    /// 受限前瞻：仅当 `< PathArg, ... >` 后紧跟 `::` 时才提交泛型路径实参，
-    /// 否则无副作用回退游标，把 `<` 留给外层比较运算符。
+    /// 受限前瞻：仅对内置泛型名尝试解析 `< PathArg, ... >` 且后紧跟 `::` 时才提交，
+    /// 否则无副作用回退游标，把 `<` 留给外层比较运算符，彻底保护 `outer(a < b, c > (d + 1))`。
     fn try_parse_path_type_args(&mut self) -> Option<Vec<PathArg>> {
         if !self.check(&TokenKind::Lt) {
             return None;
@@ -1877,7 +2597,7 @@ impl<'a> Parser<'a> {
         while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
             if let TokenKind::IntLit { raw, suffix: None } = self.peek().kind {
                 let sp = self.advance().span;
-                args.push(PathArg::ConstInt(raw, sp));
+                args.push(PathArg::ConstCap(ConstCap::Lit(raw, sp)));
             } else if let Ok(ty) = self.parse_type() {
                 args.push(PathArg::Type(ty));
             } else {
@@ -1898,6 +2618,27 @@ impl<'a> Parser<'a> {
         self.errors.truncate(saved_err_len);
         self.next_id = saved_id;
         None
+    }
+
+    /// 解析零歧义 Turbofish 类型实参列表 `::<T, U>`（进入前已消费 `::` 且当前 token 为 `<`）。
+    fn parse_turbofish_type_args(&mut self) -> Result<Vec<TypeRef>, ()> {
+        self.expect(&TokenKind::Lt, "`<` in Turbofish `::<...>`")?;
+        let mut tys = Vec::new();
+        while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
+            tys.push(self.parse_type()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let gsp = self.expect(&TokenKind::Gt, "`>` after Turbofish type arguments")?;
+        if tys.is_empty() {
+            self.errors.push(
+                Diagnostic::error_key("E_PARSE_EXPECTED", "E_PARSE_EXPECTED.msg", &self.file, gsp)
+                    .with_arg("expected", "at least one type argument in `::<...>`"),
+            );
+            return Err(());
+        }
+        Ok(tys)
     }
 
     fn parse_primary(&mut self, allow_struct_lit: bool) -> Result<Expr, ()> {
@@ -1942,6 +2683,10 @@ impl<'a> Parser<'a> {
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::With => self.parse_with_expr(),
             TokenKind::Await => self.parse_await_expr(),
+            TokenKind::SelfVal => {
+                let span = self.advance().span;
+                Ok(self.mk_expr(ExprKind::SelfVal, span))
+            }
             TokenKind::State | TokenKind::Event => {
                 let is_state = tok.kind == TokenKind::State;
                 let span = self.advance().span;
@@ -1960,22 +2705,39 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 let span = self.advance().span;
-                // 1. 泛型路径 `Builtin<Args>::member` 或 2~4 段限定路径 `a::b::c::d`
+                // 1. `<PathArgs>::` 受限前瞻（严格要求 `>` 后紧跟 `::`，绝不劫持 `outer(a < b, c > (d + 1))`）
                 let type_args = self.try_parse_path_type_args().unwrap_or_default();
                 if self.eat(&TokenKind::ColonColon) {
+                    // 1a. 单段 Turbofish 显式泛型调用 `foo::<T>(args)`
+                    if type_args.is_empty() && self.check(&TokenKind::Lt) {
+                        let turbo_tys = self.parse_turbofish_type_args()?;
+                        let args = self.parse_call_args()?;
+                        return Ok(self.mk_expr(
+                            ExprKind::FnCall {
+                                callee: name,
+                                type_args: turbo_tys,
+                                args,
+                            },
+                            span,
+                        ));
+                    }
                     let mut path = vec![name];
                     let (member, msp) = self.expect_ident("associated item or variant name")?;
                     let mut end_col = msp.end_col;
                     path.push(member);
+                    let mut turbofish = Vec::new();
                     let mut mid_generic_err = false;
-                    while self.eat(&TokenKind::ColonColon) || self.try_parse_path_type_args().is_some() {
-                        if !matches!(self.tokens[self.pos - 1].kind, TokenKind::ColonColon) {
-                            mid_generic_err = true;
-                            let _ = self.eat(&TokenKind::ColonColon);
+                    while self.eat(&TokenKind::ColonColon) {
+                        if self.check(&TokenKind::Lt) {
+                            turbofish = self.parse_turbofish_type_args()?;
+                            break;
                         }
                         let (seg, ssp) = self.expect_ident("qualified path segment")?;
                         end_col = ssp.end_col;
                         path.push(seg);
+                        if self.try_parse_path_type_args().is_some() {
+                            mid_generic_err = true;
+                        }
                     }
                     let sp = Span::new(span.line, span.col, end_col);
                     if mid_generic_err || (!type_args.is_empty() && path.len() != 2) {
@@ -2001,12 +2763,13 @@ impl<'a> Parser<'a> {
                         );
                         return Err(());
                     }
-                    if self.check(&TokenKind::LParen) {
+                    if !turbofish.is_empty() || self.check(&TokenKind::LParen) {
                         let args = self.parse_call_args()?;
                         return Ok(self.mk_expr(
                             ExprKind::PathCall {
                                 path,
                                 type_args,
+                                turbofish,
                                 args,
                             },
                             sp,
@@ -2035,10 +2798,22 @@ impl<'a> Parser<'a> {
                     return Ok(self.mk_expr(ExprKind::StructLit { name, fields }, span));
                 }
 
-                // 3. 普通函数调用
+                // 3. 内建原语调用或普通函数调用
                 if self.check(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
-                    return Ok(self.mk_expr(ExprKind::FnCall { callee: name, args }, span));
+                    return match name.as_str() {
+                        "embed_bytes" => Ok(self.mk_expr(ExprKind::EmbedBytes { args }, span)),
+                        "embed_str" => Ok(self.mk_expr(ExprKind::EmbedStr { args }, span)),
+                        "format" => Ok(self.mk_expr(ExprKind::Format { args }, span)),
+                        _ => Ok(self.mk_expr(
+                            ExprKind::FnCall {
+                                callee: name,
+                                type_args: Vec::new(),
+                                args,
+                            },
+                            span,
+                        )),
+                    };
                 }
 
                 Ok(self.mk_expr(ExprKind::Ident(name), span))
@@ -2053,6 +2828,30 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let inner = self.parse_expr_with(true)?;
+                if self.eat(&TokenKind::DotDot) {
+                    let end_expr = self.parse_expr_with(true)?;
+                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                    return Ok(self.mk_expr(
+                        ExprKind::Range {
+                            start: Box::new(inner),
+                            end: Box::new(end_expr),
+                            inclusive: false,
+                        },
+                        Span::new(start.line, start.col, rp.end_col),
+                    ));
+                }
+                if self.eat(&TokenKind::DotDotEq) {
+                    let end_expr = self.parse_expr_with(true)?;
+                    let rp = self.expect(&TokenKind::RParen, "`)`")?;
+                    return Ok(self.mk_expr(
+                        ExprKind::Range {
+                            start: Box::new(inner),
+                            end: Box::new(end_expr),
+                            inclusive: true,
+                        },
+                        Span::new(start.line, start.col, rp.end_col),
+                    ));
+                }
                 self.expect(&TokenKind::RParen, "`)`")?;
                 Ok(inner)
             }
@@ -2067,13 +2866,12 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.parse_expr_with(true)?;
                 if self.eat(&TokenKind::Semi) {
-                    let (count, count_span) = self.parse_bare_uint()?;
+                    let count = self.parse_const_cap()?;
                     let end = self.expect(&TokenKind::RBracket, "`]`")?;
                     return Ok(self.mk_expr(
                         ExprKind::ArrayRepeat {
                             init: Box::new(first),
                             count,
-                            count_span,
                         },
                         Span::new(start.line, start.col, end.end_col),
                     ));
@@ -2174,6 +2972,7 @@ impl<'a> Parser<'a> {
                 self.mk_expr(
                     ExprKind::FnCall {
                         callee: path.into_iter().next().unwrap(),
+                        type_args: Vec::new(),
                         args,
                     },
                     call_span,
@@ -2183,6 +2982,7 @@ impl<'a> Parser<'a> {
                     ExprKind::PathCall {
                         path,
                         type_args: Vec::new(),
+                        turbofish: Vec::new(),
                         args,
                     },
                     call_span,

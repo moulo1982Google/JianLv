@@ -629,6 +629,7 @@ impl<'a> LayoutBuilder<'a> {
                         }
                     }
                 }
+                Item::Const(_) | Item::Trait(_) | Item::Impl(_) => {}
             }
         }
 
