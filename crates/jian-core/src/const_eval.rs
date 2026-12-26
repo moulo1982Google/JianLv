@@ -204,6 +204,7 @@ impl Checker {
                                     SymKind::StateBlock => Some(format!("State:{key}")),
                                     SymKind::Enum => Some(format!("Enum:{key}")),
                                     SymKind::StateMachine => Some(format!("SM:{key}")),
+                                    SymKind::Unit => Some(format!("Fixed:{key}")),
                                     _ => None,
                                 };
                                 if let Some(tk) = tkey {
@@ -1026,6 +1027,9 @@ impl Checker {
                     }
                     if self.info.state_machines.contains_key(name) {
                         return Some((name.clone(), SymKind::StateMachine));
+                    }
+                    if self.info.units.contains_key(name) {
+                        return Some((name.clone(), SymKind::Unit));
                     }
                     if self.info.const_fns.contains(name) || self.info.fn_sigs.contains_key(name) {
                         return Some((name.clone(), SymKind::Fn));

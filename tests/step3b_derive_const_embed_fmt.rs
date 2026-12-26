@@ -2584,4 +2584,92 @@ fn demo() -> I64 uses [] {
     assert_eq!(scanned.len(), 1);
     assert_eq!(scanned[0].raw_path, "real.txt");
     assert!(scanned[0].is_str);
+
+    // 9. [Critical-R2-01] `impl` 目标类型严禁在容器内嵌标量精化（如 Array<I64<1..=10>, 1> / RingBuf<I64<1..=10>, 2>）
+    let impl_refined_array = r#"
+trait Peek {
+    fn get(self) -> I64<1..=10> uses [];
+}
+impl Peek for Array<I64<1..=10>, 1> {
+    fn get(self) -> I64<1..=10> uses [] { return self[0]; }
+}
+fn main() -> I64 uses [] {
+    let bad: Array<I64, 1> = [999];
+    let forged: I64<1..=10> = bad.get();
+    return forged;
+}
+"#;
+    assert_err(impl_refined_array, "E_IMPL_INVALID_TARGET");
+
+    let impl_refined_ringbuf = r#"
+trait HasLen {
+    fn tag(self) -> I64 uses [];
+}
+impl HasLen for RingBuf<I64<1..=10>, 2> {
+    fn tag(self) -> I64 uses [] { return 1; }
+}
+"#;
+    assert_err(impl_refined_ringbuf, "E_IMPL_INVALID_TARGET");
+
+    // 10. [Major-R2-01] 泛型关联类型等式 `tp.assoc_eq` 必须精确匹配精化区间，严禁剥离精化静默放行
+    let assoc_eq_unrefined = r#"
+trait Witness {
+    type Proof;
+    fn ok(self) -> Bool uses [];
+}
+struct Bad { v: I64 }
+impl Witness for Bad {
+    type Proof = I64;
+    fn ok(self) -> Bool uses [] { return true; }
+}
+fn require_pos<T: Witness<Proof = I64<1..=10>>>(w: T) -> Bool uses [] {
+    return w.ok();
+}
+fn main() -> I64 uses [] {
+    let b: Bad = Bad { v: 1 };
+    if require_pos(b) { return 1; }
+    return 0;
+}
+"#;
+    assert_err(assoc_eq_unrefined, "E_TYPE_MISMATCH");
+
+    let assoc_eq_disjoint = r#"
+trait Witness {
+    type Proof;
+    fn ok(self) -> Bool uses [];
+}
+struct High { v: I64 }
+impl Witness for High {
+    type Proof = I64<100..=200>;
+    fn ok(self) -> Bool uses [] { return true; }
+}
+fn require_pos<T: Witness<Proof = I64<1..=10>>>(w: T) -> Bool uses [] {
+    return w.ok();
+}
+fn main() -> I64 uses [] {
+    let h: High = High { v: 1 };
+    if require_pos(h) { return 1; }
+    return 0;
+}
+"#;
+    assert_err(assoc_eq_disjoint, "E_TYPE_MISMATCH");
+
+    // 11. [Minor-R2-01] 自定义 `unit` 定点数手写 `impl Debug` 在 `const` 阶段须精准报 `E_CONST_CALL_NON_CONST`
+    let const_unit_custom_debug = r#"
+unit MyFixed = Fixed<scale = 4> suffix mf;
+impl Debug for MyFixed {
+    fn debug_str(self) -> Str uses [] { return "custom"; }
+}
+const MSG: Str = format("{}", 1.2500_mf);
+fn main() -> I64 uses [] {
+    if !MSG.eq("") { return 1; }
+    return 0;
+}
+"#;
+    let out_ucd = check_source("const_unit_custom_debug.jian", const_unit_custom_debug);
+    assert!(
+        out_ucd.diagnostics.iter().any(|d| d.code == "E_CONST_CALL_NON_CONST"),
+        "expected E_CONST_CALL_NON_CONST for custom unit impl Debug in const, got:\n{}",
+        fmt_diags(&out_ucd.diagnostics)
+    );
 }

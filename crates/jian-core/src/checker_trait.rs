@@ -606,9 +606,9 @@ impl Checker {
         }
     }
 
-    /// 校验目标类型是否允许编写用户自定义 `impl`（闭环 `Critical-04`）。
+    /// 校验目标类型是否允许编写用户自定义 `impl`（闭环 `Critical-04` / `Critical-R2-01`）。
     fn validate_impl_target_ty(&mut self, ty: &Ty, span: Span) -> bool {
-        if ty.is_refined() {
+        if ty.contains_inline_refinement() {
             self.diags.push(
                 Diagnostic::error_key(
                     "E_IMPL_INVALID_TARGET",
@@ -619,7 +619,7 @@ impl Checker {
                 .with_arg("target", self.fmt_ty(ty))
                 .with_arg(
                     "detail",
-                    "top-level refinement ranges are forbidden on `impl` target types",
+                    "refinement ranges (top-level or inside containers) are forbidden on `impl` target types",
                 ),
             );
             return false;
@@ -4189,9 +4189,7 @@ impl Checker {
             }
             if let Some((ref aname, ref exp_assoc_ty)) = tp.assoc_eq {
                 let got_assoc = self.lookup_trait_assoc_ty(&tp.bound_trait, &cty, aname);
-                if got_assoc.as_ref().map(Ty::strip_refinement)
-                    != Some(exp_assoc_ty.strip_refinement())
-                {
+                if got_assoc.as_ref() != Some(exp_assoc_ty) {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_TYPE_MISMATCH",
