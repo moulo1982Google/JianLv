@@ -1404,6 +1404,7 @@ impl Checker {
         }
 
         for (p, ty) in m.params.iter().zip(minfo.params.iter()) {
+            self.check_not_shadowing_const(&p.name, p.span);
             let vid = self.alloc_var_id();
             let roots = if let Some(vk) = self.type_view_kind(ty) {
                 let r = vec![(vid, p.name.clone(), 0)];
@@ -1567,6 +1568,10 @@ impl Checker {
 
     /// 判断具体类型 `ty` 是否满足指定 `trait_key`（覆盖用户 `impl`、派生登记、拥有型迭代器与内置类型自动满足）。
     pub(crate) fn type_implements_trait(&self, trait_key: &str, ty: &Ty) -> bool {
+        // 顶层或容器直接内嵌的精化标量无 `FieldDesc::refinement` 校验槽，严禁满足 `Bytes` / `Json`
+        if matches!(trait_key, "Bytes" | "Json") && ty.contains_inline_refinement() {
+            return false;
+        }
         let base = ty.strip_refinement();
         if let Ty::TypeParam { bound_trait, .. } = &base {
             return bound_trait == trait_key;
@@ -1587,12 +1592,15 @@ impl Checker {
             }
         }
         // 3. 内置类型自动满足五大基础契约（`Eq`/`Clone`/`Debug`/`Bytes`/`Json`）
-        self.builtin_type_auto_satisfies(trait_key, &base)
+        self.builtin_type_auto_satisfies(trait_key, ty)
     }
 
     /// 递归检查内置标量与合格内置容器是否自动满足基础派生契约。
     pub(crate) fn builtin_type_auto_satisfies(&self, trait_key: &str, base: &Ty) -> bool {
         if !matches!(trait_key, "Eq" | "Clone" | "Debug" | "Bytes" | "Json") {
+            return false;
+        }
+        if matches!(trait_key, "Bytes" | "Json") && base.contains_inline_refinement() {
             return false;
         }
         match base {
@@ -1704,6 +1712,9 @@ impl Checker {
             Ty::StateView(skey) => (Ty::StateBlock(skey.clone()), true),
             other => (other.clone(), false),
         };
+        // 点号方法只含 `self` / `mut self`（绝不含静态构造 `from_json`/`from_bytes`），
+        // 对已存在的合法精化值（含整数字面量 `42_i64` 的单例精化）执行只读 `to_json`/`to_bytes` 序列化 100% 健全。
+        let eff_for_builtin_method = eff_ty.strip_refinement_deep();
 
         // 1. 泛型参数 `T: Trait`：直接从约束特征签名提取方法
         if let Ty::TypeParam {
@@ -1804,7 +1815,7 @@ impl Checker {
                 }
             }
             // 内置自动满足的契约方法（如 `x.eq(y)` / `x.debug_str()` / `x.to_json()` / `x.to_bytes()`）
-            if self.builtin_type_auto_satisfies(tk, &eff_ty) {
+            if self.builtin_type_auto_satisfies(tk, &eff_for_builtin_method) {
                 if let Some(td) = self.info.traits.get(tk) {
                     if let Some(msig) = td.methods.get(method) {
                         if msig.receiver == ReceiverKind::None {
@@ -2997,8 +3008,21 @@ impl Checker {
                 other => other.clone(),
             };
             let tkey = eff_ty.target_type_key();
-            if let Some(im) = self.info.impls.get(&("Debug".to_string(), tkey)).cloned() {
+            if let Some(im) = self.info.impls.get(&("Debug".to_string(), tkey.clone())).cloned() {
                 if !im.is_derived {
+                    if ctx.in_const_ctx {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_CONST_CALL_NON_CONST",
+                                "E_CONST_CALL_NON_CONST.msg",
+                                &self.file,
+                                arg.span,
+                            )
+                            .with_arg("context", &ctx.fn_name)
+                            .with_arg("callee", "Debug::debug_str"),
+                        );
+                        continue;
+                    }
                     if let Some(mi) = im.methods.get("debug_str") {
                         // 校验用户自定义 `impl Debug::debug_str` 的 reads/uses 约束
                         for ek in &mi.effects {
@@ -3030,6 +3054,20 @@ impl Checker {
                     }
                 }
                 arg_modes.push(FormatArgMode::LayoutDisplay(eff_ty));
+                continue;
+            }
+            // 阶段 1b-0（const 拓扑求值）早于 `collect_module_impls`，命中预扫手写 `impl Debug` 时精准报 `E_CONST_CALL_NON_CONST`
+            if ctx.in_const_ctx && self.custom_debug_targets.contains(&tkey) {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_CONST_CALL_NON_CONST",
+                        "E_CONST_CALL_NON_CONST.msg",
+                        &self.file,
+                        arg.span,
+                    )
+                    .with_arg("context", &ctx.fn_name)
+                    .with_arg("callee", "Debug::debug_str"),
+                );
                 continue;
             }
             if self.type_implements_trait("Debug", &eff_ty) {
@@ -3289,11 +3327,11 @@ impl Checker {
                 );
                 return Some(None);
             };
-            // 对 `from_bytes` / `from_json` 的 `Result<Target, Str>` 自动拆外层 `Result` 找目标类型
+            // 对 `from_bytes` / `from_json` 的 `Result<Target, Str>` 自动拆外层 `Result` 找目标类型（保留原始精化供编解码守卫校验）
             let target_ty = if matches!(method, "from_bytes" | "from_json") {
                 match &exp_ty {
-                    Ty::Result(ok, _) => (**ok).strip_refinement(),
-                    other => other.strip_refinement(),
+                    Ty::Result(ok, _) => (**ok).clone(),
+                    other => other.clone(),
                 }
             } else {
                 exp_ty.strip_refinement()
@@ -3323,7 +3361,7 @@ impl Checker {
             let is_place = Self::is_place_expr(recv_expr);
             if is_place {
                 if let Some(orig) = self.peek_place_ty(recv_expr, env, ctx) {
-                    if orig.is_refined() {
+                    if orig.contains_inline_refinement() {
                         self.diags.push(
                             Diagnostic::error_key(
                                 "E_TYPE_MISMATCH",
@@ -3332,7 +3370,7 @@ impl Checker {
                                 recv_expr.span,
                             )
                             .with_arg("context", format!("{method} (mut self refinement invariance)"))
-                            .with_arg("expected", self.fmt_ty(&orig.strip_refinement()))
+                            .with_arg("expected", self.fmt_ty(&orig.strip_refinement_deep()))
                             .with_arg("found", self.fmt_ty(&orig)),
                         );
                         return Some(None);
@@ -3398,7 +3436,7 @@ impl Checker {
                     return true;
                 }
             }
-            if self.builtin_type_auto_satisfies(tk, &base)
+            if self.builtin_type_auto_satisfies(tk, target_ty)
                 && self
                     .info
                     .traits
@@ -3457,7 +3495,7 @@ impl Checker {
                     continue;
                 }
             }
-            if self.builtin_type_auto_satisfies(&tk, &base) {
+            if self.builtin_type_auto_satisfies(&tk, target_ty) {
                 if let Some(td) = self.info.traits.get(&tk) {
                     if let Some(msig) = td.methods.get(method) {
                         let empty_tp = HashMap::new();
@@ -3568,7 +3606,7 @@ impl Checker {
         let (rty, checked_mut) = if receiver_kind == ReceiverKind::MutSelf {
             if Self::is_place_expr(recv_expr) {
                 if let Some(orig) = self.peek_place_ty(recv_expr, env, ctx) {
-                    if orig.is_refined() {
+                    if orig.contains_inline_refinement() {
                         self.diags.push(
                             Diagnostic::error_key(
                                 "E_TYPE_MISMATCH",
@@ -3577,7 +3615,7 @@ impl Checker {
                                 recv_expr.span,
                             )
                             .with_arg("context", "mut self refinement invariance")
-                            .with_arg("expected", self.fmt_ty(&orig.strip_refinement()))
+                            .with_arg("expected", self.fmt_ty(&orig.strip_refinement_deep()))
                             .with_arg("found", self.fmt_ty(&orig)),
                         );
                         return None;
@@ -3630,6 +3668,10 @@ impl Checker {
         let (eff_ty, via_state_view) = match &base {
             Ty::StateView(skey) => (Ty::StateBlock(skey.clone()), true),
             other => (other.clone(), false),
+        };
+        let eff_raw = match rty {
+            Ty::StateView(skey) => Ty::StateBlock(skey.clone()),
+            other => other.clone(),
         };
         if let Ty::TypeParam {
             name,
@@ -3710,7 +3752,13 @@ impl Checker {
                 });
             }
         }
-        if self.builtin_type_auto_satisfies(trait_key, &eff_ty) {
+        // 反序列化静态构造 `from_bytes` / `from_json` 严禁在含内嵌精化类型上执行；只读序列化允许基于去精化基型调用
+        let builtin_check_ty = if matches!(method, "from_bytes" | "from_json") {
+            &eff_raw
+        } else {
+            &eff_ty
+        };
+        if self.builtin_type_auto_satisfies(trait_key, builtin_check_ty) {
             let td = self.info.traits.get(trait_key)?;
             let msig = td.methods.get(method)?;
             if via_state_view && msig.receiver != ReceiverKind::RefSelf {
@@ -3870,7 +3918,7 @@ impl Checker {
         // 1. 若方法要求 `mut self` 且调用前未按可变左值检查，强制核验左值可变性、别名冲突与精化不变性（闭环 Critical-04）
         if receiver_kind == ReceiverKind::MutSelf {
             if let Some((recv_expr, rty, already_checked_mut)) = recv {
-                if Self::is_place_expr(recv_expr) && rty.is_refined() {
+                if Self::is_place_expr(recv_expr) && rty.contains_inline_refinement() {
                     self.diags.push(
                         Diagnostic::error_key(
                             "E_TYPE_MISMATCH",
@@ -3882,7 +3930,7 @@ impl Checker {
                             "context",
                             format!("{method_name} (mut self refinement invariance)"),
                         )
-                        .with_arg("expected", self.fmt_ty(&rty.strip_refinement()))
+                        .with_arg("expected", self.fmt_ty(&rty.strip_refinement_deep()))
                         .with_arg("found", self.fmt_ty(rty)),
                     );
                 }
@@ -4049,7 +4097,21 @@ impl Checker {
             for (tp, tr) in gdef.type_params.iter().zip(explicit_type_args.iter()) {
                 let tsp = tr.span_opt().unwrap_or(span);
                 let ty = self.resolve_type(tr, tsp, true)?;
-                inferred.insert(tp.name.clone(), ty.strip_refinement());
+                if ty.contains_inline_refinement() {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_TYPE_MISMATCH",
+                            "E_TYPE_MISMATCH.assign.msg",
+                            &self.file,
+                            tsp,
+                        )
+                        .with_arg("context", format!("{callee_disp}::<{}>", tp.name))
+                        .with_arg("expected", self.fmt_ty(&ty.strip_refinement_deep()))
+                        .with_arg("found", self.fmt_ty(&ty)),
+                    );
+                    return None;
+                }
+                inferred.insert(tp.name.clone(), ty);
             }
         }
 
@@ -4081,7 +4143,7 @@ impl Checker {
                     }
                 }
                 if let Some(pt) = gdef.param_tys.get(i) {
-                    Self::unify_type_params(pt, &aty.strip_refinement(), &mut inferred);
+                    Self::unify_type_params(pt, &aty, &mut inferred);
                 }
                 self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
                 arg_tys.push(Some(aty));
@@ -4276,7 +4338,9 @@ impl Checker {
     fn unify_type_params(pattern: &Ty, actual: &Ty, map: &mut HashMap<String, Ty>) {
         match (pattern, actual) {
             (Ty::TypeParam { name, .. }, _) => {
-                map.entry(name.clone()).or_insert_with(|| actual.clone());
+                // 递归剥离容器内嵌标量精化，确保类型参数与单态化键 `target_type_key` 严格一致且杜绝伪造精化值
+                map.entry(name.clone())
+                    .or_insert_with(|| actual.strip_refinement_deep());
             }
             (Ty::Option(p), Ty::Option(a))
             | (Ty::Slice(p), Ty::Slice(a))

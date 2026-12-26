@@ -435,7 +435,7 @@ impl Ty {
         }
     }
 
-    /// 剥离精化区间，保留基础类型。
+    /// 剥离顶层标量精化区间，保留基础类型。
     pub fn strip_refinement(&self) -> Self {
         match self {
             Self::Int { width, .. } => Self::Int {
@@ -452,6 +452,50 @@ impl Ty {
                 max: i64::MAX,
             },
             other => other.clone(),
+        }
+    }
+
+    /// 递归剥离自身及所有容器（`Option`/`Result`/`Array`/`Slice`/`RingBuf`）内嵌的标量精化区间。
+    pub fn strip_refinement_deep(&self) -> Self {
+        match self {
+            Self::Int { width, .. } => Self::Int {
+                width: *width,
+                range: None,
+            },
+            Self::Fixed { name, scale, .. } => Self::Fixed {
+                name: name.clone(),
+                scale: *scale,
+                range: None,
+            },
+            Self::Bps { .. } => Self::Bps {
+                min: i64::MIN,
+                max: i64::MAX,
+            },
+            Self::Option(inner) => Self::Option(Box::new(inner.strip_refinement_deep())),
+            Self::Result(ok, err) => Self::Result(
+                Box::new(ok.strip_refinement_deep()),
+                Box::new(err.strip_refinement_deep()),
+            ),
+            Self::Array(elem, n) => Self::Array(Box::new(elem.strip_refinement_deep()), *n),
+            Self::Slice(elem) => Self::Slice(Box::new(elem.strip_refinement_deep())),
+            Self::RingBuf(elem, n) => Self::RingBuf(Box::new(elem.strip_refinement_deep()), *n),
+            other => other.clone(),
+        }
+    }
+
+    /// 检查类型自身或直接内嵌容器是否携带标量精化区间（不跨入具名 `struct`/`enum`/`state` 内部字段）。
+    pub fn contains_inline_refinement(&self) -> bool {
+        match self {
+            Self::Int { range, .. } | Self::Fixed { range, .. } => range.is_some(),
+            Self::Bps { min, max } => *min != i64::MIN || *max != i64::MAX,
+            Self::Option(inner)
+            | Self::Array(inner, _)
+            | Self::Slice(inner)
+            | Self::RingBuf(inner, _) => inner.contains_inline_refinement(),
+            Self::Result(ok, err) => {
+                ok.contains_inline_refinement() || err.contains_inline_refinement()
+            }
+            _ => false,
         }
     }
 

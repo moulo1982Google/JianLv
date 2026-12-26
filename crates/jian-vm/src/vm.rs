@@ -1377,6 +1377,15 @@ impl VmCore {
                     Vec::new(),
                 ));
             }
+            if f.ret_reg_ty == RegTy::Str {
+                return Err(VmTrapError::new(
+                    VmTrap::HostError(format!(
+                        "function '{}' (F{fn_id}) returning Str cannot be invoked via call_raw; use Vm::call",
+                        f.name
+                    )),
+                    Vec::new(),
+                ));
+            }
             f.param_reg_slots as usize
         };
         if raw_args.len() != pslots {
@@ -1397,7 +1406,9 @@ impl VmCore {
         if self.config.fuel_limit.is_some() {
             self.fuel_remaining = self.config.fuel_limit.unwrap_or(0);
         }
-        self.invoke_entry(fn_id, raw_args, host, tier1)
+        let res = self.invoke_entry(fn_id, raw_args, host, tier1);
+        self.reclaim_dynamic_strings_if_quiescent();
+        res
     }
 
     /// 按 `FnId` 调用任意模块函数（自动处理参数封送、冷态句柄校验与 `sret` 回传；标量/`ColdView` 实参 `<= 16` 槽 0 堆分配）。
@@ -1477,159 +1488,153 @@ impl VmCore {
         }
         let mut sret_stack_info: Option<(usize, usize)> = None;
 
-        let mut slot_i = 0usize;
-        if has_sret {
-            let sret_lay = &self.module.module().layouts[sret_lid as usize];
-            let sz = sret_lay.size as usize;
-            let al = (sret_lay.align as usize).max(1);
-            let off = self
-                .alloc_temp_stack(sz, al)
-                .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-            sret_stack_info = Some((off, sz));
-            push_marshaled!(encode_ptr(REGION_STACK, off));
-            slot_i = 1;
-        }
+        let marshal_res: Result<(), VmTrapError> = (|| {
+            let mut slot_i = 0usize;
+            if has_sret {
+                let sret_lay = &self.module.module().layouts[sret_lid as usize];
+                let sz = sret_lay.size as usize;
+                let al = (sret_lay.align as usize).max(1);
+                let off = self
+                    .alloc_temp_stack(sz, al)
+                    .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                sret_stack_info = Some((off, sz));
+                push_marshaled!(encode_ptr(REGION_STACK, off));
+                slot_i = 1;
+            }
 
-        let mut arg_idx = 0usize;
-        while slot_i < pslots {
-            let rt = self.module.module().functions[fn_id as usize].reg_types[slot_i];
-            let Some(arg) = args.get(arg_idx) else {
-                self.stack_top = saved_stack_top;
-                return Err(VmTrapError::new(
-                    VmTrap::HostError(format!("F{fn_id}: missing arg #{arg_idx}")),
-                    Vec::new(),
-                ));
-            };
-            arg_idx += 1;
-
-            match (rt, arg) {
-                (RegTy::StateView(lid), VmArg::ColdView(ch)) => {
-                    let expected = self.cold_schema_by_layout.get(&lid);
-                    let ok = match expected {
-                        Some((exp_name, exp_hash)) => {
-                            ch.canonical_name == *exp_name
-                                && ch.schema_hash == *exp_hash
-                                && ch
-                                    .offset
-                                    .checked_add(ch.size)
-                                    .is_some_and(|end| end <= self.cold_mem.len())
-                        }
-                        None => false,
-                    };
-                    if !ok {
-                        self.stack_top = saved_stack_top;
-                        return Err(VmTrapError::new(
-                            VmTrap::ColdSchemaMismatch(format!(
-                                "ColdHandle('{}') != StateView(L{lid})",
-                                ch.canonical_name
-                            )),
-                            Vec::new(),
-                        ));
-                    }
-                    push_marshaled!(encode_ptr(REGION_COLD, ch.offset));
-                    slot_i += 1;
-                }
-                (RegTy::StateView(lid), VmArg::Val(hv)) => {
-                    let b = match self.marshal_host_val_to_layout(lid, hv) {
-                        Ok(b) => b,
-                        Err(t) => {
-                            self.stack_top = saved_stack_top;
-                            return Err(VmTrapError::new(t, Vec::new()));
-                        }
-                    };
-                    let align = (self.module.module().layouts[lid as usize].align as usize).max(1);
-                    let off = self
-                        .alloc_temp_stack(b.len(), align)
-                        .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-                    self.stack_mem[off..off + b.len()].copy_from_slice(&b);
-                    push_marshaled!(encode_ptr(REGION_STACK, off));
-                    slot_i += 1;
-                }
-                (RegTy::I128Lo, VmArg::Val(HostVal::I128(v))) => {
-                    let bits = *v as u128;
-                    push_marshaled!(bits as u64);
-                    push_marshaled!((bits >> 64) as u64);
-                    slot_i += 2;
-                }
-                (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(hv)) => {
-                    let b = match self.marshal_host_val_to_layout(lid, hv) {
-                        Ok(b) => b,
-                        Err(t) => {
-                            self.stack_top = saved_stack_top;
-                            return Err(VmTrapError::new(t, Vec::new()));
-                        }
-                    };
-                    let align = (self.module.module().layouts[lid as usize].align as usize).max(1);
-                    let off = self
-                        .alloc_temp_stack(b.len(), align)
-                        .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-                    self.stack_mem[off..off + b.len()].copy_from_slice(&b);
-                    push_marshaled!(encode_ptr(REGION_STACK, off));
-                    slot_i += 1;
-                }
-                (
-                    RegTy::Slice(elid),
-                    VmArg::Val(HostVal::SliceBytes {
-                        elem_stride,
-                        len,
-                        data,
-                    }),
-                ) => {
-                    let (el_size, el_align, exp_stride) = {
-                        let el = &self.module.module().layouts[elid as usize];
-                        let al = (el.align as usize).max(1);
-                        let st = align_up_usize(el.size as usize, al).unwrap_or(0);
-                        (el.size as usize, al, st)
-                    };
-                    if *elem_stride != exp_stride || data.len() != len.saturating_mul(exp_stride) {
-                        self.stack_top = saved_stack_top;
-                        return Err(VmTrapError::new(
-                            VmTrap::HostError("SliceBytes stride/len mismatch".to_string()),
-                            Vec::new(),
-                        ));
-                    }
-                    for i in 0..*len {
-                        let eslice = &data[i * exp_stride..i * exp_stride + el_size];
-                        if let Err(t) = self.validate_external_bytes(elid, eslice) {
-                            self.stack_top = saved_stack_top;
-                            return Err(VmTrapError::new(t, Vec::new()));
-                        }
-                    }
-                    let off = self
-                        .alloc_temp_stack(data.len(), el_align)
-                        .map_err(|t| VmTrapError::new(t, Vec::new()))?;
-                    self.stack_mem[off..off + data.len()].copy_from_slice(data);
-                    push_marshaled!(encode_slice(REGION_STACK, *len, off));
-                    slot_i += 1;
-                }
-                (rt, VmArg::Val(hv)) => {
-                    match self.marshal_scalar_host_val(rt, hv) {
-                        Ok(raw) => push_marshaled!(raw),
-                        Err(msg) => {
-                            self.stack_top = saved_stack_top;
-                            return Err(VmTrapError::new(VmTrap::HostError(msg), Vec::new()));
-                        }
-                    }
-                    slot_i += 1;
-                }
-                _ => {
-                    self.stack_top = saved_stack_top;
+            let mut arg_idx = 0usize;
+            while slot_i < pslots {
+                let rt = self.module.module().functions[fn_id as usize].reg_types[slot_i];
+                let Some(arg) = args.get(arg_idx) else {
                     return Err(VmTrapError::new(
-                        VmTrap::HostError(format!("arg #{arg_idx} incompatible with {rt:?}")),
+                        VmTrap::HostError(format!("F{fn_id}: missing arg #{arg_idx}")),
                         Vec::new(),
                     ));
+                };
+                arg_idx += 1;
+
+                match (rt, arg) {
+                    (RegTy::StateView(lid), VmArg::ColdView(ch)) => {
+                        let expected = self.cold_schema_by_layout.get(&lid);
+                        let ok = match expected {
+                            Some((exp_name, exp_hash)) => {
+                                ch.canonical_name == *exp_name
+                                    && ch.schema_hash == *exp_hash
+                                    && ch
+                                        .offset
+                                        .checked_add(ch.size)
+                                        .is_some_and(|end| end <= self.cold_mem.len())
+                            }
+                            None => false,
+                        };
+                        if !ok {
+                            return Err(VmTrapError::new(
+                                VmTrap::ColdSchemaMismatch(format!(
+                                    "ColdHandle('{}') != StateView(L{lid})",
+                                    ch.canonical_name
+                                )),
+                                Vec::new(),
+                            ));
+                        }
+                        push_marshaled!(encode_ptr(REGION_COLD, ch.offset));
+                        slot_i += 1;
+                    }
+                    (RegTy::StateView(lid), VmArg::Val(hv)) => {
+                        let b = self
+                            .marshal_host_val_to_layout(lid, hv)
+                            .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                        let align =
+                            (self.module.module().layouts[lid as usize].align as usize).max(1);
+                        let off = self
+                            .alloc_temp_stack(b.len(), align)
+                            .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                        self.stack_mem[off..off + b.len()].copy_from_slice(&b);
+                        push_marshaled!(encode_ptr(REGION_STACK, off));
+                        slot_i += 1;
+                    }
+                    (RegTy::I128Lo, VmArg::Val(HostVal::I128(v))) => {
+                        let bits = *v as u128;
+                        push_marshaled!(bits as u64);
+                        push_marshaled!((bits >> 64) as u64);
+                        slot_i += 2;
+                    }
+                    (RegTy::ConstPtr(lid) | RegTy::MutPtr(lid), VmArg::Val(hv)) => {
+                        let b = self
+                            .marshal_host_val_to_layout(lid, hv)
+                            .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                        let align =
+                            (self.module.module().layouts[lid as usize].align as usize).max(1);
+                        let off = self
+                            .alloc_temp_stack(b.len(), align)
+                            .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                        self.stack_mem[off..off + b.len()].copy_from_slice(&b);
+                        push_marshaled!(encode_ptr(REGION_STACK, off));
+                        slot_i += 1;
+                    }
+                    (
+                        RegTy::Slice(elid),
+                        VmArg::Val(HostVal::SliceBytes {
+                            elem_stride,
+                            len,
+                            data,
+                        }),
+                    ) => {
+                        let (el_size, el_align, exp_stride) = {
+                            let el = &self.module.module().layouts[elid as usize];
+                            let al = (el.align as usize).max(1);
+                            let st = align_up_usize(el.size as usize, al).unwrap_or(0);
+                            (el.size as usize, al, st)
+                        };
+                        if *elem_stride != exp_stride || data.len() != len.saturating_mul(exp_stride)
+                        {
+                            return Err(VmTrapError::new(
+                                VmTrap::HostError("SliceBytes stride/len mismatch".to_string()),
+                                Vec::new(),
+                            ));
+                        }
+                        for i in 0..*len {
+                            let eslice = &data[i * exp_stride..i * exp_stride + el_size];
+                            self.validate_external_bytes(elid, eslice)
+                                .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                        }
+                        let off = self
+                            .alloc_temp_stack(data.len(), el_align)
+                            .map_err(|t| VmTrapError::new(t, Vec::new()))?;
+                        self.stack_mem[off..off + data.len()].copy_from_slice(data);
+                        push_marshaled!(encode_slice(REGION_STACK, *len, off));
+                        slot_i += 1;
+                    }
+                    (rt, VmArg::Val(hv)) => {
+                        let raw = self
+                            .marshal_scalar_host_val(rt, hv)
+                            .map_err(|msg| VmTrapError::new(VmTrap::HostError(msg), Vec::new()))?;
+                        push_marshaled!(raw);
+                        slot_i += 1;
+                    }
+                    _ => {
+                        return Err(VmTrapError::new(
+                            VmTrap::HostError(format!("arg #{arg_idx} incompatible with {rt:?}")),
+                            Vec::new(),
+                        ));
+                    }
                 }
             }
-        }
-        if arg_idx != args.len() {
+            if arg_idx != args.len() {
+                return Err(VmTrapError::new(
+                    VmTrap::HostError(format!(
+                        "F{fn_id}: too many args (expected {arg_idx}, found {})",
+                        args.len()
+                    )),
+                    Vec::new(),
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = marshal_res {
             self.stack_top = saved_stack_top;
-            return Err(VmTrapError::new(
-                VmTrap::HostError(format!(
-                    "F{fn_id}: too many args (expected {arg_idx}, found {})",
-                    args.len()
-                )),
-                Vec::new(),
-            ));
+            self.reclaim_dynamic_strings_if_quiescent();
+            return Err(e);
         }
 
         if self.config.fuel_limit.is_some() {
@@ -5638,16 +5643,34 @@ impl FrameCtx<'_> {
                 } else {
                     self.get_reg_wide(dst, num_regs, pc)?
                 };
-                let a_lo = self.get_reg_wide(a, num_regs, pc)?;
-                let a_is_i128 = matches!(
+                let a_is_unit = matches!(
                     op_enum,
                     Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
                 ) && matches!(
-                    self.vm.module.module().functions[self.f_idx]
-                        .reg_types
-                        .get(a as usize),
-                    Some(RegTy::I128Lo)
+                    self.vm
+                        .module
+                        .module()
+                        .layouts
+                        .get(b as usize)
+                        .map(|l| &l.kind),
+                    Some(LayoutKind::Unit)
                 );
+                let a_lo = if a_is_unit {
+                    0
+                } else {
+                    self.get_reg_wide(a, num_regs, pc)?
+                };
+                let a_is_i128 = !a_is_unit
+                    && matches!(
+                        op_enum,
+                        Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
+                    )
+                    && matches!(
+                        self.vm.module.module().functions[self.f_idx]
+                            .reg_types
+                            .get(a as usize),
+                        Some(RegTy::I128Lo)
+                    );
                 let third = if op_enum == Opcode::StrConcat {
                     self.get_reg_wide(b, num_regs, pc)?
                 } else if a_is_i128 {

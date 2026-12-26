@@ -12,7 +12,7 @@ use crate::diag::Diagnostic;
 use crate::project_check::ParsedModule;
 use crate::types::{
     fold_signed_u128, parse_fixed_scaled_i64, EnumVariantDefKind, FoldedConst, IntWidth,
-    OwnershipKind, ResolvedPathTarget, Ty, TypeInfo, UnitDef,
+    OwnershipKind, ResolvedMethodTarget, ResolvedPathTarget, Ty, TypeInfo, UnitDef,
 };
 use std::collections::HashMap;
 
@@ -115,6 +115,9 @@ fn check_prog_rust_backend(
                         .with_arg("feature", "@derive"),
                     );
                 }
+                for f in &s.fields {
+                    scan_typeref_rust_backend(file, &f.ty, f.span, diags);
+                }
             }
             Item::StateBlock(sb) => {
                 if !sb.derives.is_empty() {
@@ -127,6 +130,9 @@ fn check_prog_rust_backend(
                         )
                         .with_arg("feature", "@derive"),
                     );
+                }
+                for f in &sb.fields {
+                    scan_typeref_rust_backend(file, &f.ty, f.span, diags);
                 }
             }
             Item::Enum(e) => {
@@ -141,6 +147,21 @@ fn check_prog_rust_backend(
                         .with_arg("feature", "@derive"),
                     );
                 }
+                for v in &e.variants {
+                    match &v.kind {
+                        EnumVariantKind::Unit => {}
+                        EnumVariantKind::Tuple(ts) => {
+                            for tr in ts {
+                                scan_typeref_rust_backend(file, tr, v.span, diags);
+                            }
+                        }
+                        EnumVariantKind::Struct(fs) => {
+                            for f in fs {
+                                scan_typeref_rust_backend(file, &f.ty, f.span, diags);
+                            }
+                        }
+                    }
+                }
             }
             Item::StateMachine(sm) => {
                 if !sm.derives.is_empty() {
@@ -153,6 +174,16 @@ fn check_prog_rust_backend(
                         )
                         .with_arg("feature", "@derive"),
                     );
+                }
+                for s in &sm.states {
+                    for f in &s.fields {
+                        scan_typeref_rust_backend(file, &f.ty, f.span, diags);
+                    }
+                }
+                for e in &sm.events {
+                    for f in &e.fields {
+                        scan_typeref_rust_backend(file, &f.ty, f.span, diags);
+                    }
                 }
             }
             Item::Effect(e) => {
@@ -168,6 +199,10 @@ fn check_prog_rust_backend(
                             .with_arg("feature", "async effect method"),
                         );
                     }
+                    for p in &m.params {
+                        scan_typeref_rust_backend(file, &p.ty, p.span, diags);
+                    }
+                    scan_typeref_rust_backend(file, &m.ret_ty, m.span, diags);
                 }
             }
             Item::Fn(f) => {
@@ -204,6 +239,10 @@ fn check_prog_rust_backend(
                         .with_arg("feature", "async fn"),
                     );
                 }
+                for p in &f.params {
+                    scan_typeref_rust_backend(file, &p.ty, p.span, diags);
+                }
+                scan_typeref_rust_backend(file, &f.ret_ty, f.span, diags);
                 for req in &f.requires {
                     scan_expr_rust_backend(file, req, info, diags);
                 }
@@ -217,6 +256,67 @@ fn check_prog_rust_backend(
     }
 }
 
+fn scan_typeref_rust_backend(
+    file: &str,
+    tr: &TypeRef,
+    fallback_span: crate::diag::Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match tr {
+        TypeRef::Array(elem, cap) | TypeRef::RingBuf(elem, cap) => {
+            if let ConstCap::Path(_, sp) = cap {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        *sp,
+                    )
+                    .with_arg("feature", "const capacity"),
+                );
+            }
+            scan_typeref_rust_backend(file, elem, fallback_span, diags);
+        }
+        TypeRef::FixedStr(ConstCap::Path(_, sp)) => {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    *sp,
+                )
+                .with_arg("feature", "const capacity"),
+            );
+        }
+        TypeRef::Option(i) | TypeRef::Slice(i) | TypeRef::StateView(i, _) => {
+            scan_typeref_rust_backend(file, i, fallback_span, diags);
+        }
+        TypeRef::Result(a, b) => {
+            scan_typeref_rust_backend(file, a, fallback_span, diags);
+            scan_typeref_rust_backend(file, b, fallback_span, diags);
+        }
+        TypeRef::Named { range, .. } | TypeRef::Qualified { range, .. } => {
+            if let Some(boxed) = range {
+                let (lo, hi) = boxed.as_ref();
+                if matches!(lo.kind, ScalarBoundKind::ConstPath(_))
+                    || matches!(hi.kind, ScalarBoundKind::ConstPath(_))
+                {
+                    diags.push(
+                        Diagnostic::error_key(
+                            "E_RUST_BACKEND_UNSUPPORTED",
+                            "E_RUST_BACKEND_UNSUPPORTED.msg",
+                            file,
+                            fallback_span,
+                        )
+                        .with_arg("feature", "const refinement bound"),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_stmts_rust_backend(
     file: &str,
     stmts: &[Stmt],
@@ -225,7 +325,13 @@ fn scan_stmts_rust_backend(
 ) {
     for s in stmts {
         match s {
-            Stmt::Let { value, .. } | Stmt::Return { value, .. } | Stmt::Expr { value, .. } => {
+            Stmt::Let {
+                ty, value, span, ..
+            } => {
+                scan_typeref_rust_backend(file, ty, *span, diags);
+                scan_expr_rust_backend(file, value, info, diags);
+            }
+            Stmt::Return { value, .. } | Stmt::Expr { value, .. } => {
                 scan_expr_rust_backend(file, value, info, diags);
             }
             Stmt::Assign { target, value, .. } => {
@@ -287,6 +393,45 @@ fn scan_expr_rust_backend(
     info: &TypeInfo,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let mut reported_step3b = false;
+    if let Some(rm) = info.resolved_methods.get(&expr.id) {
+        let feat = match rm {
+            ResolvedMethodTarget::IterOp { .. } => "iterator",
+            ResolvedMethodTarget::BuiltinDeriveOp { .. } => "builtin derive method",
+            ResolvedMethodTarget::ImplMethod { .. }
+            | ResolvedMethodTarget::GenericTraitMethod { .. } => "trait method",
+        };
+        diags.push(
+            Diagnostic::error_key(
+                "E_RUST_BACKEND_UNSUPPORTED",
+                "E_RUST_BACKEND_UNSUPPORTED.msg",
+                file,
+                expr.span,
+            )
+            .with_arg("feature", feat),
+        );
+        reported_step3b = true;
+    } else if let Some(rp) = info.resolved_paths.get(&expr.id) {
+        let feat_opt = match rp {
+            ResolvedPathTarget::TypeBytesLen(_) => Some("BYTES_LEN"),
+            ResolvedPathTarget::MonoFnCall(_) => Some("generic call"),
+            ResolvedPathTarget::ConstRef(_) => Some("const"),
+            _ => None,
+        };
+        if let Some(feat) = feat_opt {
+            diags.push(
+                Diagnostic::error_key(
+                    "E_RUST_BACKEND_UNSUPPORTED",
+                    "E_RUST_BACKEND_UNSUPPORTED.msg",
+                    file,
+                    expr.span,
+                )
+                .with_arg("feature", feat),
+            );
+            reported_step3b = true;
+        }
+    }
+
     match &expr.kind {
         ExprKind::Await { call } => {
             diags.push(
@@ -349,7 +494,7 @@ fn scan_expr_rust_backend(
         ExprKind::FnCall {
             type_args, args, ..
         } => {
-            if !type_args.is_empty() {
+            if !reported_step3b && !type_args.is_empty() {
                 diags.push(
                     Diagnostic::error_key(
                         "E_RUST_BACKEND_UNSUPPORTED",
@@ -367,7 +512,7 @@ fn scan_expr_rust_backend(
         ExprKind::PathCall {
             turbofish, args, ..
         } => {
-            if !turbofish.is_empty() {
+            if !reported_step3b && !turbofish.is_empty() {
                 diags.push(
                     Diagnostic::error_key(
                         "E_RUST_BACKEND_UNSUPPORTED",
@@ -458,7 +603,20 @@ fn scan_expr_rust_backend(
                 scan_expr_rust_backend(file, e, info, diags);
             }
         }
-        ExprKind::ArrayRepeat { init, .. } => scan_expr_rust_backend(file, init, info, diags),
+        ExprKind::ArrayRepeat { init, count } => {
+            if let ConstCap::Path(_, sp) = count {
+                diags.push(
+                    Diagnostic::error_key(
+                        "E_RUST_BACKEND_UNSUPPORTED",
+                        "E_RUST_BACKEND_UNSUPPORTED.msg",
+                        file,
+                        *sp,
+                    )
+                    .with_arg("feature", "const capacity"),
+                );
+            }
+            scan_expr_rust_backend(file, init, info, diags);
+        }
         ExprKind::Binary { left, right, .. } => {
             scan_expr_rust_backend(file, left, info, diags);
             scan_expr_rust_backend(file, right, info, diags);

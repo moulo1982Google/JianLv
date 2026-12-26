@@ -222,6 +222,8 @@ pub(crate) struct Checker {
     pub(crate) checked_const_fns: HashSet<String>,
     pub(crate) failed_const_nodes: HashSet<String>,
     pub(crate) known_fn_keys: HashSet<String>,
+    /// 阶段 1b-0 预扫记录的全工程用户手写 `impl Debug` 目标类型规范键（供 `const` 阶段精准报 `E_CONST_CALL_NON_CONST`）。
+    pub(crate) custom_debug_targets: HashSet<String>,
 }
 
 pub(crate) fn is_reserved_type_name(name: &str) -> bool {
@@ -295,6 +297,7 @@ impl Checker {
             checked_const_fns: HashSet::new(),
             failed_const_nodes: HashSet::new(),
             known_fn_keys: HashSet::new(),
+            custom_debug_targets: HashSet::new(),
         }
     }
 
@@ -8289,6 +8292,7 @@ impl Checker {
 
             let mut init_active_slices = HashMap::new();
             for (p, pty) in m.params.iter().zip(exp_params.iter()) {
+                self.check_not_shadowing_const(&p.name, p.span);
                 let vid = self.alloc_var_id();
                 self.move_states.insert(vid, MoveState::Live);
                 let roots = if let Some(vk) = self.type_view_kind(pty) {

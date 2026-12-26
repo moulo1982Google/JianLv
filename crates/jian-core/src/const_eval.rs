@@ -188,6 +188,30 @@ impl Checker {
                             span: f.span,
                         });
                     }
+                    Item::Impl(im)
+                        if im.trait_path.len() == 1 && im.trait_path[0] == "Debug" =>
+                    {
+                        // 预扫全工程用户手写 `impl Debug` 目标类型规范键，供 `const` 求值阶段精准拦截非派生 `format(...)`
+                        let target_segs: Option<Vec<String>> = match &im.target_ty {
+                            TypeRef::Named { name, .. } => Some(vec![name.clone()]),
+                            TypeRef::Qualified { segments, .. } => Some(segments.clone()),
+                            _ => None,
+                        };
+                        if let Some(segs) = target_segs {
+                            if let Some((key, kind)) = self.lookup_sym_readonly(&segs, &m.scope) {
+                                let tkey = match kind {
+                                    SymKind::Struct => Some(format!("Struct:{key}")),
+                                    SymKind::StateBlock => Some(format!("State:{key}")),
+                                    SymKind::Enum => Some(format!("Enum:{key}")),
+                                    SymKind::StateMachine => Some(format!("SM:{key}")),
+                                    _ => None,
+                                };
+                                if let Some(tk) = tkey {
+                                    self.custom_debug_targets.insert(tk);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1588,6 +1612,111 @@ fn program_uses_const_cap_path(prog: &Program) -> bool {
             _ => false,
         }
     }
+    fn path_arg_has_path(pa: &PathArg) -> bool {
+        match pa {
+            PathArg::Type(tr) => tr_has_path(tr),
+            PathArg::ConstCap(cap) => matches!(cap, ConstCap::Path(_, _)),
+        }
+    }
+    fn expr_has_path(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::ArrayRepeat { init, count } => {
+                matches!(count, ConstCap::Path(_, _)) || expr_has_path(init)
+            }
+            ExprKind::PathValue { path, type_args } => {
+                path.last().map(String::as_str) == Some("BYTES_LEN")
+                    || type_args.iter().any(path_arg_has_path)
+            }
+            ExprKind::FnCall { type_args, args, .. } => {
+                type_args.iter().any(tr_has_path) || args.iter().any(expr_has_path)
+            }
+            ExprKind::PathCall {
+                type_args,
+                turbofish,
+                args,
+                ..
+            } => {
+                type_args.iter().any(path_arg_has_path)
+                    || turbofish.iter().any(tr_has_path)
+                    || args.iter().any(expr_has_path)
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                expr_has_path(receiver) || args.iter().any(expr_has_path)
+            }
+            ExprKind::FieldAccess { base, .. }
+            | ExprKind::Unary { expr: base, .. }
+            | ExprKind::Try { expr: base }
+            | ExprKind::Await { call: base } => expr_has_path(base),
+            ExprKind::Index { base, index } => expr_has_path(base) || expr_has_path(index),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Range {
+                start: left,
+                end: right,
+                ..
+            } => expr_has_path(left) || expr_has_path(right),
+            ExprKind::StructLit { fields, .. } | ExprKind::PathStruct { fields, .. } => {
+                fields.iter().any(|(_, v, _)| expr_has_path(v))
+            }
+            ExprKind::ArrayLit { elems }
+            | ExprKind::Format { args: elems }
+            | ExprKind::EmbedBytes { args: elems }
+            | ExprKind::EmbedStr { args: elems } => elems.iter().any(expr_has_path),
+            ExprKind::If(node) => if_has_path(node),
+            ExprKind::Match { scrutinee, arms } => {
+                expr_has_path(scrutinee) || arms.iter().any(|a| expr_has_path(&a.body))
+            }
+            ExprKind::Block(b) => {
+                stmts_has_path(&b.stmts) || b.tail.as_deref().is_some_and(expr_has_path)
+            }
+            ExprKind::With(w) => {
+                w.methods.iter().any(|m| stmts_has_path(&m.body))
+                    || stmts_has_path(&w.body.stmts)
+                    || w.body.tail.as_deref().is_some_and(expr_has_path)
+            }
+            _ => false,
+        }
+    }
+    fn if_has_path(node: &IfNode) -> bool {
+        if expr_has_path(&node.cond)
+            || stmts_has_path(&node.then_block.stmts)
+            || node.then_block.tail.as_deref().is_some_and(expr_has_path)
+        {
+            return true;
+        }
+        match node.else_branch.as_deref() {
+            Some(ElseBranch::Block(b)) => {
+                stmts_has_path(&b.stmts) || b.tail.as_deref().is_some_and(expr_has_path)
+            }
+            Some(ElseBranch::ElseIf(inner)) => if_has_path(inner),
+            None => false,
+        }
+    }
+    fn stmts_has_path(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            let hit = match s {
+                Stmt::Let { ty, value, .. } => tr_has_path(ty) || expr_has_path(value),
+                Stmt::Assign { target, value, .. } => {
+                    expr_has_path(target) || expr_has_path(value)
+                }
+                Stmt::Return { value, .. } | Stmt::Expr { value, .. } => expr_has_path(value),
+                Stmt::If(node) => if_has_path(node),
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => expr_has_path(scrutinee) || arms.iter().any(|a| expr_has_path(&a.body)),
+                Stmt::ForRange {
+                    start, end, body, ..
+                } => expr_has_path(start) || expr_has_path(end) || stmts_has_path(&body.stmts),
+                Stmt::ForIter { iter, body, .. } => {
+                    expr_has_path(iter) || stmts_has_path(&body.stmts)
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
     for item in &prog.items {
         match item {
             Item::Struct(s) => {
@@ -1620,7 +1749,56 @@ fn program_uses_const_cap_path(prog: &Program) -> bool {
                     || sm
                         .events
                         .iter()
-                        .any(|e| e.fields.iter().any(|f| tr_has_path(&f.ty))) =>
+                        .any(|e| e.fields.iter().any(|f| tr_has_path(&f.ty)))
+                    || sm.rules.iter().any(|tr| match tr {
+                        TransitionRule::On {
+                            guard, field_inits, ..
+                        } => {
+                            guard.as_ref().is_some_and(expr_has_path)
+                                || field_inits.iter().any(|(_, e, _)| expr_has_path(e))
+                        }
+                        TransitionRule::Deny { .. } => false,
+                    }) =>
+            {
+                return true;
+            }
+            Item::Trait(t) => {
+                for m in &t.methods {
+                    if m.params.iter().any(|p| tr_has_path(&p.ty)) || tr_has_path(&m.ret_ty) {
+                        return true;
+                    }
+                }
+            }
+            Item::Effect(e) => {
+                for m in &e.methods {
+                    if m.params.iter().any(|p| tr_has_path(&p.ty)) || tr_has_path(&m.ret_ty) {
+                        return true;
+                    }
+                }
+            }
+            Item::Fn(f) => {
+                if f.type_params
+                    .iter()
+                    .any(|tp| tp.bound.assoc.as_ref().is_some_and(|a| tr_has_path(&a.ty)))
+                    || f.params.iter().any(|p| tr_has_path(&p.ty))
+                    || tr_has_path(&f.ret_ty)
+                    || f.requires.iter().any(expr_has_path)
+                    || f.ensures.iter().any(expr_has_path)
+                    || stmts_has_path(&f.body)
+                {
+                    return true;
+                }
+            }
+            Item::Impl(im)
+                if tr_has_path(&im.target_ty)
+                    || im.assoc_types.iter().any(|a| tr_has_path(&a.ty))
+                    || im.methods.iter().any(|m| {
+                        m.params.iter().any(|p| tr_has_path(&p.ty))
+                            || tr_has_path(&m.ret_ty)
+                            || m.requires.iter().any(expr_has_path)
+                            || m.ensures.iter().any(expr_has_path)
+                            || stmts_has_path(&m.body)
+                    }) =>
             {
                 return true;
             }

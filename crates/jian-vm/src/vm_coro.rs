@@ -321,6 +321,7 @@ impl VmCore {
             Ok(v) => v,
             Err(e) => {
                 self.swap_out_coro(&mut inst, saved_vm);
+                self.reclaim_dynamic_strings_if_quiescent();
                 return Err(e);
             }
         };

@@ -378,3 +378,6 @@ E_EMBED_INVALID_UTF8.msg = `embed_str("{path}")` file content is not valid UTF-8
 E_EMBED_NO_BASE_DIR.msg = `{callee}("{path}")` requires an on-disk base directory to anchor the sandbox; unsaved in-memory buffers cannot embed files
 E_FMT_COMMENT_INVARIANT.msg = formatter internal self-check failed (comment preservation invariant violated); write aborted
 ui.fmt_check_failed = found {count} unformatted file(s); run `jian fmt` to format them
+ui.fmt_no_files = no .jian files found at '{path}'
+ui.fmt_read_failed = failed to read '{path}'
+ui.fmt_write_failed = failed to write '{path}': {err}

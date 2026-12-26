@@ -31,11 +31,7 @@ fn normalize_comment_for_check(c: &CommentToken) -> String {
     let lf = c.text.replace("\r\n", "\n");
     match c.kind {
         CommentKind::Line => lf.trim_end().to_string(),
-        CommentKind::Block => lf
-            .lines()
-            .map(str::trim_end)
-            .collect::<Vec<_>>()
-            .join("\n"),
+        CommentKind::Block => lf,
     }
 }
 
@@ -120,6 +116,7 @@ fn is_valid_inside_angle(kind: &TokenKind) -> bool {
 fn compute_angle_bracket_set(tokens: &[RichToken]) -> (HashSet<usize>, HashSet<usize>) {
     let mut opens = HashSet::new();
     let mut closes = HashSet::new();
+    let mut generic_fn_ranges: Vec<(usize, usize)> = Vec::new();
     let n = tokens.len();
 
     for i in 0..n {
@@ -145,9 +142,10 @@ fn compute_angle_bracket_set(tokens: &[RichToken]) -> (HashSet<usize>, HashSet<u
             continue;
         }
 
-        // 向右扫描匹配成对 `>`，并确认内部仅含合法类型/精化边界记号
+        // 向右扫描匹配成对 `>`，并确认内部仅含合法类型/精化边界/关联类型约束记号
         let mut depth = 0usize;
         let mut has_dot_dot_eq_at_top = false;
+        let mut has_eq_at_top = false;
         let mut matched_close: Option<usize> = None;
         let mut j = i;
         while j < n {
@@ -164,6 +162,8 @@ fn compute_angle_bracket_set(tokens: &[RichToken]) -> (HashSet<usize>, HashSet<u
                 break;
             } else if depth == 1 && *k == TokenKind::DotDotEq {
                 has_dot_dot_eq_at_top = true;
+            } else if depth == 1 && *k == TokenKind::Eq {
+                has_eq_at_top = true;
             }
             j += 1;
         }
@@ -171,11 +171,23 @@ fn compute_angle_bracket_set(tokens: &[RichToken]) -> (HashSet<usize>, HashSet<u
         let Some(close_idx) = matched_close else {
             continue;
         };
-        // 对非内置泛型/非 `fn` / 非 `::<` 的大写标识符，仅当内部确为 `<lo..=hi>` 精化区间时按尖括号处理，
+        let inside_generic_fn = generic_fn_ranges
+            .iter()
+            .any(|&(lo, hi)| lo < i && close_idx < hi);
+        // 对非内置泛型/非 `fn` / 非 `::<` 的大写标识符，仅当内部确为 `<lo..=hi>` 精化区间
+        // 或位于泛型函数参数列表内的用户特征关联类型约束 `<Assoc = Ty>` 时按尖括号处理，
         // 避免误判 `if CAP < x && y > 0` 这类常量比较表达式。
-        if is_turbofish || is_generic_fn || is_builtin_generic || has_dot_dot_eq_at_top {
+        if is_turbofish
+            || is_generic_fn
+            || is_builtin_generic
+            || has_dot_dot_eq_at_top
+            || (inside_generic_fn && has_eq_at_top)
+        {
             opens.insert(i);
             closes.insert(close_idx);
+            if is_generic_fn {
+                generic_fn_ranges.push((i, close_idx));
+            }
         }
     }
     (opens, closes)
@@ -522,65 +534,45 @@ fn format_trivia_stream(stream: &TriviaStream) -> String {
         }
     };
 
-    let format_block_comment = |raw: &str, cur_indent: usize| -> String {
-        let lf = raw.replace("\r\n", "\n");
-        if !lf.contains('\n') {
-            return lf;
-        }
-        let mut lines = lf.lines();
-        let mut res = String::new();
-        if let Some(first) = lines.next() {
-            res.push_str(first.trim_end());
-        }
-        for line in lines {
-            res.push('\n');
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                push_indent(&mut res, cur_indent);
-                if trimmed.starts_with('*') {
-                    res.push(' ');
-                }
-                res.push_str(trimmed);
-            }
-        }
-        res
-    };
+    // 多行 `/* ... */` 块注释仅做 `\r\n -> \n` 原样保留，避免改写内部缩进破坏 ASCII 图表或触发注释保真自检失败
+    let format_block_comment = |raw: &str, _cur_indent: usize| -> String { raw.replace("\r\n", "\n") };
 
     for (idx, rt) in tokens.iter().enumerate() {
         let cur_kind = &rt.token.kind;
         let is_eof = *cur_kind == TokenKind::Eof;
         let cur_is_angle_open = angle_opens.contains(&idx);
         let cur_is_angle_close = angle_closes.contains(&idx);
-        let cur_is_unary_minus =
-            *cur_kind == TokenKind::Minus && is_unary_minus_prev(prev_kind.as_ref(), prev_is_angle_open);
 
-        // 若紧跟 `}` 的是 `else`/`in`/`,`/`;`/`)`/`]`/`.`/`?` 或二元运算符，撤销 `}` 产生的待换行以保持紧凑合法句式
+        // 若紧跟 `}` 的是 `else`/`in`/`,`/`;`/`)`/`]`/`.`/`?` 或二元运算符，撤销 `}` 产生的待换行以保持紧凑合法句式；
+        // 对 `-` 仅当与前一个 `}` 处于同一源码行时按二元减号粘连，避免把跨行一元负号（如 `match` 负分支或新行 `-x`）误合并。
+        let same_line_after_prev =
+            idx > 0 && rt.token.span.line == tokens[idx - 1].token.span.line;
+        let can_attach_after_rbrace = matches!(
+            cur_kind,
+            TokenKind::Else
+                | TokenKind::In
+                | TokenKind::Comma
+                | TokenKind::Semi
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Dot
+                | TokenKind::Question
+                | TokenKind::Plus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
+        ) || (*cur_kind == TokenKind::Minus && same_line_after_prev);
         if pending_newline
             && prev_kind == Some(TokenKind::RBrace)
-            && matches!(
-                cur_kind,
-                TokenKind::Else
-                    | TokenKind::In
-                    | TokenKind::Comma
-                    | TokenKind::Semi
-                    | TokenKind::RParen
-                    | TokenKind::RBracket
-                    | TokenKind::Dot
-                    | TokenKind::Question
-                    | TokenKind::Plus
-                    | TokenKind::Minus
-                    | TokenKind::Star
-                    | TokenKind::Slash
-                    | TokenKind::Percent
-                    | TokenKind::EqEq
-                    | TokenKind::BangEq
-                    | TokenKind::Lt
-                    | TokenKind::Le
-                    | TokenKind::Gt
-                    | TokenKind::Ge
-                    | TokenKind::AndAnd
-                    | TokenKind::OrOr
-            )
+            && can_attach_after_rbrace
             && !has_comment_in_range(
                 comments,
                 tokens[idx - 1].byte_end,
@@ -589,6 +581,10 @@ fn format_trivia_stream(stream: &TriviaStream) -> String {
         {
             pending_newline = false;
         }
+        let cur_is_unary_minus = *cur_kind == TokenKind::Minus
+            && (pending_newline
+                || at_line_start
+                || is_unary_minus_prev(prev_kind.as_ref(), prev_is_angle_open));
 
         // 1. 单调排空所有早于当前 Token（含 EOF）的注释
         while comment_cursor < comments.len()

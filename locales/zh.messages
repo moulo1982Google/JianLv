@@ -378,3 +378,6 @@ E_EMBED_INVALID_UTF8.msg = `embed_str("{path}")` 文件内容不是合法 UTF-8 
 E_EMBED_NO_BASE_DIR.msg = `{callee}("{path}")` 需要磁盘基目录以锚定安全沙盒，内存未保存文档禁止嵌入文件
 E_FMT_COMMENT_INVARIANT.msg = 格式化器内部自检失败（注释保真校验未通过），已拒绝写盘以防注释丢失
 ui.fmt_check_failed = 存在未按规范格式化的文件（共 {count} 个），请运行 `jian fmt` 自动格式化
+ui.fmt_no_files = 未在 '{path}' 找到任何 `.jian` 源文件
+ui.fmt_read_failed = 读取文件 '{path}' 失败
+ui.fmt_write_failed = 写回文件 '{path}' 失败：{err}

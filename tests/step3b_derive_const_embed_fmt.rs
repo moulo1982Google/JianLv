@@ -564,27 +564,64 @@ fn main() -> I64 uses [] {
     let (code, _) = run_ok(src);
     assert_eq!(code, 1);
 
-    // 12. 65 层嵌套 JSON 防 DoS（返回 Result::Err 绝不栈溢出）
-    let mut deep = String::new();
-    for _ in 0..65 {
-        deep.push('[');
+    // 12. 真实 64/65 层嵌套 JSON 递归深度边界测试（深度 64 成功、深度 65 精确触发 nesting depth exceeds 64）
+    let mut layouts: Vec<TypeLayout> = Vec::with_capacity(66);
+    layouts.push(TypeLayout {
+        canonical_name: "I64".to_string(),
+        kind: LayoutKind::Int(jian_vm::abi::IntWidth::I64),
+        size: 8,
+        align: 8,
+        flags: 0,
+    });
+    for lvl in 1..=65u32 {
+        let prev_size = layouts[(lvl - 1) as usize].size;
+        layouts.push(TypeLayout {
+            canonical_name: format!("Opt{lvl}"),
+            kind: LayoutKind::Option {
+                payload_off: 8,
+                some_layout: lvl - 1,
+            },
+            size: 8 + prev_size,
+            align: 8,
+            flags: 0,
+        });
     }
-    deep.push('1');
-    for _ in 0..65 {
-        deep.push(']');
-    }
-    let src_dos = format!(
-        r#"fn main() -> I64 uses [] {{
-    let bad: Str = "{deep}";
-    if I64::from_json(bad).is_err() {{
-        return 1;
-    }}
-    return 0;
-}}
-"#
+    let build_nested_json = |opt_layers: usize| -> String {
+        // 最内层 Option<I64> 透明编码为 42，外层 (opt_layers - 1) 层 Option<Option<...>> 显式包 {"Some":...}
+        let explicit_layers = opt_layers.saturating_sub(1);
+        let mut s = String::new();
+        for _ in 0..explicit_layers {
+            s.push_str("{\"Some\":");
+        }
+        s.push_str("42");
+        for _ in 0..explicit_layers {
+            s.push('}');
+        }
+        s
+    };
+    let mut buf64 = vec![0u8; layouts[64].size as usize];
+    let ok64 = jian_vm::derive_codec::decode_layout_json_into(
+        &layouts,
+        64,
+        &build_nested_json(64),
+        &mut buf64,
+        |_| Ok(0),
     );
-    let (c_dos, _) = run_ok(&src_dos);
-    assert_eq!(c_dos, 1);
+    assert!(ok64.is_ok(), "depth 64 nested JSON must succeed, got: {ok64:?}");
+
+    let mut buf65 = vec![0u8; layouts[65].size as usize];
+    let err65 = jian_vm::derive_codec::decode_layout_json_into(
+        &layouts,
+        65,
+        &build_nested_json(65),
+        &mut buf65,
+        |_| Ok(0),
+    )
+    .expect_err("depth 65 nested JSON must fail MAX_JSON_DEPTH guard");
+    assert!(
+        err65.contains("nesting depth exceeds 64"),
+        "expected 'nesting depth exceeds 64', got: {err65}"
+    );
 }
 
 #[test]
@@ -2200,4 +2237,351 @@ fn t5_05_bilingual_catalog_parity_and_unterminated_block_comment() {
     assert!(zh_txt.contains("E_LEX_UNTERMINATED_COMMENT"));
     assert!(en_txt.contains("E_LEX_UNTERMINATED_COMMENT"));
     assert!(!en_txt.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+}
+
+#[test]
+fn t5_07_stage2_review_adversarial_regressions() {
+    // 1. [Critical-01] 容器嵌套泛型推导与显式 Turbofish 必须深层剥离/拒绝精化，严禁伪造越界精化值
+    let sneaky_json = r#"
+fn sneaky_json<T: Json>(witness: Option<T>, s: Str) -> Result<T, Str> uses [] {
+    let _w: Option<T> = witness;
+    return T::from_json(s);
+}
+fn main() -> I64 uses [] {
+    let _a: Result<I64, Str> = sneaky_json(Option<I64>::None, "1");
+    let forged: Result<I64<1..=10>, Str> = sneaky_json(Option<I64<1..=10>>::None, "999999");
+    return match forged {
+        Result::Ok(bad) => bad,
+        Result::Err(_) => 0,
+    };
+}
+"#;
+    assert_err(sneaky_json, "E_TYPE_MISMATCH");
+
+    let multi_range_opt = r#"
+fn take_opt<T: Clone>(x: Option<T>) -> Option<T> uses [] {
+    return x;
+}
+fn main() -> I64 uses [] {
+    let a: Option<I64<1..=10>> = Option<I64<1..=10>>::Some(5);
+    let b: Option<I64<20..=30>> = take_opt(a);
+    return match b {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+}
+"#;
+    assert_err(multi_range_opt, "E_TYPE_MISMATCH");
+
+    let explicit_refined_turbofish = r#"
+fn id<T: Clone>(x: T) -> T uses [] { return x; }
+fn main() -> I64 uses [] {
+    let v: I64<1..=10> = 5;
+    return id::<I64<1..=10>>(v);
+}
+"#;
+    assert_err(explicit_refined_turbofish, "E_TYPE_MISMATCH");
+
+    let top_level_refined_json = r#"
+fn main() -> I64 uses [] {
+    let r: Result<I64<1..=10>, Str> = Json::from_json("999");
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0,
+    };
+}
+"#;
+    assert_err(top_level_refined_json, "E_UNKNOWN_METHOD");
+
+    // 合法窄到宽泛型传递仍正常编译执行
+    let valid_narrow_to_wide = r#"
+fn id<T: Clone>(x: T) -> T uses [] { return x; }
+fn main() -> I64 uses [] {
+    let v: I64<1..=10> = 7;
+    let r: I64 = id(v);
+    return r;
+}
+"#;
+    let (v_code, _) = run_ok(valid_narrow_to_wide);
+    assert_eq!(v_code, 7);
+
+    // 2. [Critical-02] Unit (`()`) 在 format / debug_str / to_json / to_bytes 及泛型实例下通过 Verifier P4 校验
+    let unit_src = r#"
+fn show_any<T: Debug>(x: T) -> Str uses [] {
+    return x.debug_str();
+}
+fn json_any<T: Json>(x: T) -> Str uses [] {
+    return x.to_json();
+}
+fn main() -> I64 uses [Console] {
+    let u: Unit = ();
+    let s1: Str = format("u={}", ());
+    let s2: Str = ().debug_str();
+    let s3: Str = ().to_json();
+    let b: Array<U8, 1> = ().to_bytes();
+    let s4: Str = show_any(u);
+    let s5: Str = json_any(u);
+    let _p: I64 = Console.println(format("{}|{}|{}|{}|{}|{}", s1, s2, s3, b.len(), s4, s5));
+    return 0;
+}
+"#;
+    let (u_code, u_logs) = run_ok(unit_src);
+    assert_eq!(u_code, 0);
+    assert_eq!(u_logs.trim(), "u=()|()|null|1|()|null");
+
+    // 3. [Major-01] 无 const 工程中 trait 签名在前引用后置 struct 的 T::BYTES_LEN，不误算为容量 1
+    let trait_bytes_len = r#"
+trait PacketCodec {
+    fn pack(self) -> Array<U8, Header::BYTES_LEN> uses [];
+}
+@derive(Bytes)
+struct Header {
+    a: I64,
+    b: I64,
+}
+impl PacketCodec for Header {
+    fn pack(self) -> Array<U8, Header::BYTES_LEN> uses [] {
+        return self.to_bytes();
+    }
+}
+fn main() -> I64 uses [] {
+    let h: Header = Header { a: 1, b: 2 };
+    let buf: Array<U8, Header::BYTES_LEN> = h.pack();
+    if buf.len() == 16_u64 {
+        return 16;
+    }
+    return 0;
+}
+"#;
+    let (hdr_len, _) = run_ok(trait_bytes_len);
+    assert_eq!(hdr_len, 16);
+
+    // 4. [Major-02] jian fmt 多行块注释原样保真、用户特征关联类型约束 <Assoc = Ty> 与跨行一元 `-`
+    let fmt_block_src = "/*\n* top doc\n*/\nfn main() -> I64 uses [] {\n/*\na\n*/\n    return 0;\n}\n";
+    let fmt_block_1 = jian::fmt::format_source("blk.jian", fmt_block_src).expect("block comment fmt");
+    let fmt_block_2 = jian::fmt::format_source("blk.jian", &fmt_block_1).expect("block comment idempotent");
+    assert_eq!(fmt_block_1, fmt_block_2);
+    assert!(fmt_block_1.contains("/*\n* top doc\n*/"));
+    assert!(fmt_block_1.contains("/*\na\n*/"));
+
+    let fmt_assoc_src = r#"trait Producer {
+    type Out;
+    fn pull(mut self) -> Self::Out uses [];
+}
+fn run<P: Producer<Out = I64>>(mut p: P) -> I64 uses [] {
+    return p.pull();
+}
+"#;
+    let fmt_assoc_1 = jian::fmt::format_source("assoc.jian", fmt_assoc_src).expect("assoc fmt");
+    assert!(
+        fmt_assoc_1.contains("fn run<P: Producer<Out = I64>>"),
+        "expected tight user trait assoc bound, got:\n{fmt_assoc_1}"
+    );
+    assert_eq!(
+        fmt_assoc_1,
+        jian::fmt::format_source("assoc.jian", &fmt_assoc_1).unwrap()
+    );
+
+    let fmt_unary_minus_src = r#"fn f(x: I64) -> I64 uses [] {
+    return match x {
+        1 => { 10 }
+        -1 => { 20 }
+        _ => { 0 }
+    };
+}
+fn g(flag: Bool) -> I64 uses [] {
+    let mut x: I64 = 5;
+    if flag {
+        x = 10;
+    }
+    return -x;
+}
+"#;
+    let fmt_um_1 = jian::fmt::format_source("um.jian", fmt_unary_minus_src).expect("unary minus fmt");
+    assert!(
+        !fmt_um_1.contains("} - 1") && !fmt_um_1.contains("} -1"),
+        "must not merge cross-line unary minus onto previous RBrace:\n{fmt_um_1}"
+    );
+    assert!(fmt_um_1.contains("-1 =>"), "got:\n{fmt_um_1}");
+    assert!(fmt_um_1.contains("return -x;"), "got:\n{fmt_um_1}");
+    assert_eq!(
+        fmt_um_1,
+        jian::fmt::format_source("um.jian", &fmt_um_1).unwrap()
+    );
+
+    // 5. [Major-03] 常驻 VM call_raw 与封送早退分支静默期动态字符串零泄漏 + 拒返回 Str
+    let leak_src = r#"
+fn tick(x: I64) -> I64 uses [] {
+    let s: Str = format("val={} json={}", x, x.to_json());
+    if !s.eq("") {
+        return 1;
+    }
+    return 0;
+}
+fn ret_str(x: I64) -> Str uses [] {
+    return format("s={}", x);
+}
+fn takes_str_and_i64(s: Str, n: I64) -> I64 uses [] {
+    if !s.eq("") {
+        return n;
+    }
+    return 0;
+}
+"#;
+    let (jbc_bytes, _) = compile_to_jbc("raw_reclaim.jian", leak_src).unwrap();
+    let verified = verify_jbc_bytes("raw_reclaim.jian", &jbc_bytes).unwrap();
+    let mut vm = Vm::new(verified, VmConfig::default()).unwrap();
+    let base_pool = vm.const_string_count();
+    let mut host = CaptureHost::new();
+    for i in 0..50i64 {
+        let raw = vm
+            .call_by_name_raw("tick", &[i as u64], &mut host)
+            .expect("call_by_name_raw tick");
+        assert!(matches!(raw, jian_vm::vm::RawRet::Val(v) if v > 0));
+        assert_eq!(vm.string_pool_len(), base_pool, "call_raw leaked dynamic strings at iter {i}");
+        assert_eq!(vm.dynamic_str_bytes(), 0);
+    }
+    assert!(
+        vm.call_by_name_raw("ret_str", &[1], &mut host).is_err(),
+        "call_raw must reject functions returning Str"
+    );
+    // 前序 Str 参数已驻留、后续参数类型不匹配早退时，亦必须回收动态字符串池
+    let err = vm.call_by_name(
+        "takes_str_and_i64",
+        &[
+            VmArg::Val(HostVal::Str("temp-leaked-arg".to_string())),
+            VmArg::Val(HostVal::Bool(true)),
+        ],
+        &mut host,
+    );
+    assert!(err.is_err());
+    assert_eq!(vm.string_pool_len(), base_pool, "failed arg marshaling leaked dynamic string");
+    assert_eq!(vm.dynamic_str_bytes(), 0);
+
+    // 6. [Major-04] --backend rust 拦截借用迭代器 / 内置派生 / BYTES_LEN
+    for (name, src) in [
+        (
+            "rust_iter.jian",
+            "fn main() -> I64 uses [] { let a: Array<I64, 3> = [1, 2, 3]; return a.iter().sum(); }\n",
+        ),
+        (
+            "rust_json.jian",
+            "fn main() -> I64 uses [] { let _s: Str = (42_i64).to_json(); return 0; }\n",
+        ),
+        (
+            "rust_bytes.jian",
+            "fn main() -> I64 uses [] { let _b: Array<U8, 8> = (42_i64).to_bytes(); return 0; }\n",
+        ),
+        (
+            "rust_blen.jian",
+            "fn main() -> I64 uses [] { let n: U64 = I64::BYTES_LEN; if n == 8_u64 { return 1; } return 0; }\n",
+        ),
+    ] {
+        let err_diags = jian::compile_to_rust(name, src)
+            .expect_err(&format!("--backend rust must reject {name}"));
+        assert!(
+            err_diags.iter().any(|d| d.code == "E_RUST_BACKEND_UNSUPPORTED"),
+            "expected E_RUST_BACKEND_UNSUPPORTED for {name}, got:\n{}",
+            fmt_diags(&err_diags)
+        );
+    }
+
+    // [Major-04] impl / with 形参遮蔽顶层 const 报 E_CONST_SHADOWED
+    let impl_shadow = r#"
+const LIMIT: I64 = 10;
+trait T { fn f(self, x: I64) -> I64 uses []; }
+struct S { v: I64 }
+impl T for S {
+    fn f(self, LIMIT: I64) -> I64 uses [] { return self.v + LIMIT; }
+}
+"#;
+    assert_err(impl_shadow, "E_CONST_SHADOWED");
+
+    let with_shadow = r#"
+const LIMIT: I64 = 10;
+effect Log { fn emit(x: I64) -> I64; }
+fn main() -> I64 uses [] {
+    return with Log {
+        fn emit(LIMIT: I64) -> I64 { return LIMIT; }
+    } in {
+        Log.emit(1)
+    };
+}
+"#;
+    assert_err(with_shadow, "E_CONST_SHADOWED");
+
+    // [Major-04] const 上下文对有手写 impl Debug 的结构体调 format 精准报 E_CONST_CALL_NON_CONST
+    let const_custom_debug = r#"
+struct Sec { x: I64 }
+impl Debug for Sec {
+    fn debug_str(self) -> Str uses [] { return "sec"; }
+}
+const MSG: Str = format("{}", Sec { x: 1 });
+fn main() -> I64 uses [] { if !MSG.eq("") { return 1; } return 0; }
+"#;
+    let out_cd = check_source("const_custom_debug.jian", const_custom_debug);
+    assert!(
+        out_cd.diagnostics.iter().any(|d| d.code == "E_CONST_CALL_NON_CONST"),
+        "expected E_CONST_CALL_NON_CONST, got:\n{}",
+        fmt_diags(&out_cd.diagnostics)
+    );
+    assert!(
+        !out_cd.diagnostics.iter().any(|d| d.code == "E_FORMAT_ARG_TYPE"),
+        "must not misreport E_FORMAT_ARG_TYPE, got:\n{}",
+        fmt_diags(&out_cd.diagnostics)
+    );
+
+    // 7. [Minor-02] jian fmt CLI 走多语言配置表（--check 失败文案 & 无文件文案）
+    let tmp_dir = fresh_dir("fmt_i18n");
+    let dirty_file = tmp_dir.join("dirty.jian");
+    fs::write(&dirty_file, "fn main()->I64 uses []{return 0;}\n").unwrap();
+    let check_zh = std::process::Command::new(env!("CARGO_BIN_EXE_jian"))
+        .args(["fmt", "--check", "--lang", "zh"])
+        .arg(&dirty_file)
+        .output()
+        .unwrap();
+    assert!(!check_zh.status.success());
+    let stderr_zh = String::from_utf8_lossy(&check_zh.stderr);
+    assert!(
+        stderr_zh.contains("未按规范格式化"),
+        "expected zh ui.fmt_check_failed on stderr, got: {stderr_zh}"
+    );
+    let check_en = std::process::Command::new(env!("CARGO_BIN_EXE_jian"))
+        .args(["fmt", "--check", "--lang", "en"])
+        .arg(&dirty_file)
+        .output()
+        .unwrap();
+    assert!(!check_en.status.success());
+    let stderr_en = String::from_utf8_lossy(&check_en.stderr);
+    assert!(
+        stderr_en.contains("unformatted file(s)"),
+        "expected en ui.fmt_check_failed on stderr, got: {stderr_en}"
+    );
+    let missing_out = std::process::Command::new(env!("CARGO_BIN_EXE_jian"))
+        .args(["fmt", "--lang", "zh"])
+        .arg(tmp_dir.join("nonexistent_dir"))
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("找到任何"),
+        "expected localized ui.fmt_no_files, got: {missing_err}"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // 8. [Minor-03] embed::scan_embed_literals 忽略方法/限定调用与函数声明前缀
+    let scan_src = r#"
+fn embed_str(p: Str) -> Str uses [] { return p; }
+fn demo() -> I64 uses [] {
+    let _a: Str = obj.embed_str("fake1.txt");
+    let _b: Str = Eff::embed_bytes("fake2.bin");
+    let _c: Str = embed_str("real.txt");
+    return 0;
+}
+"#;
+    let scanned = jian::embed::scan_embed_literals("scan.jian", scan_src);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].raw_path, "real.txt");
+    assert!(scanned[0].is_str);
 }

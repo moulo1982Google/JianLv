@@ -520,13 +520,22 @@ fn mark_inst_read_regs(
             ) {
                 mark(dst as usize);
             }
-            mark(a as usize);
-            if matches!(
+            let a_is_unit = matches!(
                 op,
                 Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
-            ) && matches!(func.reg_types.get(a as usize), Some(RegTy::I128Lo))
-            {
-                mark(a as usize + 1);
+            ) && matches!(
+                m.layouts.get(b as usize).map(|l| &l.kind),
+                Some(jian_vm::layout::LayoutKind::Unit)
+            );
+            if !a_is_unit {
+                mark(a as usize);
+                if matches!(
+                    op,
+                    Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
+                ) && matches!(func.reg_types.get(a as usize), Some(RegTy::I128Lo))
+                {
+                    mark(a as usize + 1);
+                }
             }
             if op == Opcode::StrConcat {
                 mark(b as usize);
@@ -4605,11 +4614,24 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                     } else {
                         env.fb.use_var(env.reg_vars[dst as usize])
                     };
-                    let a_lo = env.fb.use_var(env.reg_vars[a as usize]);
-                    let a_is_i128 = matches!(
+                    let a_is_unit = matches!(
                         op,
                         Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
-                    ) && matches!(func.reg_types.get(a as usize), Some(RegTy::I128Lo));
+                    ) && matches!(
+                        env.m.layouts.get(b as usize).map(|l| &l.kind),
+                        Some(jian_vm::layout::LayoutKind::Unit)
+                    );
+                    let a_lo = if a_is_unit {
+                        z
+                    } else {
+                        env.fb.use_var(env.reg_vars[a as usize])
+                    };
+                    let a_is_i128 = !a_is_unit
+                        && matches!(
+                            op,
+                            Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
+                        )
+                        && matches!(func.reg_types.get(a as usize), Some(RegTy::I128Lo));
                     let third = if op == Opcode::StrConcat {
                         env.fb.use_var(env.reg_vars[b as usize])
                     } else if a_is_i128 {

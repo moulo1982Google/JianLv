@@ -3700,7 +3700,20 @@ impl<'a> Verifier<'a> {
     ) -> bool {
         let el = &self.m.layouts[elem_lid as usize];
         if let Some(leaf_rt) = RegTy::from_leaf_layout_kind(&el.kind) {
-            if leaf_rt == RegTy::I128Lo {
+            if leaf_rt == RegTy::Void {
+                // Unit 零大小类型无运行期寄存器承载，约定操作数固定为 0 占位，严禁要求 reg_types[0] == Void
+                if val_r != 0 {
+                    self.err_inst(
+                        "E_JBC_TYPE_MISMATCH",
+                        &f.name,
+                        pc,
+                        format!(
+                            "{op:?} Unit layout L{elem_lid} expects placeholder r0, got r{val_r}"
+                        ),
+                    );
+                }
+                false
+            } else if leaf_rt == RegTy::I128Lo {
                 self.check_i128_pair(f, val_r, pc);
                 false
             } else {

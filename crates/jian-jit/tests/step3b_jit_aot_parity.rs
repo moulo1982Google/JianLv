@@ -309,7 +309,16 @@ fn main() -> I64 uses [Console] {
         return 1;
     }
     let sec: Secret = Secret { val: 999 };
-    let line: Str = format("tag={} sec={} px={} {{ok}}", p.tag, sec, p.px);
+    let ub: Array<U8, 1> = ().to_bytes();
+    let line: Str = format(
+        "tag={} sec={} px={} u={} uj={} ubl={} {{ok}}",
+        p.tag,
+        sec,
+        p.px,
+        (),
+        ().to_json(),
+        ub.len()
+    );
     let _r: I64 = Console.println(line);
     let _d: I64 = Console.println(p.debug_str());
     return 0;
@@ -317,7 +326,10 @@ fn main() -> I64 uses [Console] {
 "#;
     let (code, logs) = assert_four_way_main_parity("p3_derive_i128.jian", src, None, None).unwrap();
     assert_eq!(code, 0);
-    assert_eq!(logs[0], "tag=ALPHA sec=<redacted> px=123.45000000 {ok}");
+    assert_eq!(
+        logs[0],
+        "tag=ALPHA sec=<redacted> px=123.45000000 u=() uj=null ubl=1 {ok}"
+    );
     assert!(logs[1].contains("Packet"));
 
     // StateView<S> 经 ColdHandle 在 Tier-0 / JIT / AOT 下三端只读转发

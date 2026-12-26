@@ -510,7 +510,10 @@ fn main() {
         let target_path = Path::new(&target_str);
         let files = collect_fmt_target_files(target_path);
         if files.is_empty() {
-            eprintln!("no .jian files found at '{target_str}'");
+            eprintln!(
+                "{}",
+                catalog.render("ui.fmt_no_files", &[("path", target_str.as_str())])
+            );
             process::exit(1);
         }
         let mut had_error = false;
@@ -518,7 +521,10 @@ fn main() {
         for fpath in &files {
             let disp = pkg::normalize_display_path(fpath);
             let Ok(src) = fs::read_to_string(fpath) else {
-                eprintln!("failed to read '{disp}'");
+                eprintln!(
+                    "{}",
+                    catalog.render("ui.fmt_read_failed", &[("path", disp.as_str())])
+                );
                 had_error = true;
                 continue;
             };
@@ -528,7 +534,14 @@ fn main() {
                         if fmt_check {
                             dirty_files.push(disp);
                         } else if let Err(e) = write_file_atomic(fpath, &formatted) {
-                            eprintln!("failed to write '{disp}': {e}");
+                            let err_str = e.to_string();
+                            eprintln!(
+                                "{}",
+                                catalog.render(
+                                    "ui.fmt_write_failed",
+                                    &[("path", disp.as_str()), ("err", err_str.as_str())],
+                                )
+                            );
                             had_error = true;
                         }
                     }
@@ -546,6 +559,11 @@ fn main() {
             for df in &dirty_files {
                 println!("{df}");
             }
+            let count_str = dirty_files.len().to_string();
+            eprintln!(
+                "{}",
+                catalog.render("ui.fmt_check_failed", &[("count", count_str.as_str())])
+            );
             process::exit(1);
         }
         return;

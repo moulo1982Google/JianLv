@@ -299,6 +299,16 @@ pub fn scan_embed_literals(file: &str, src: &str) -> Vec<ScannedEmbedLit> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 3 < tokens.len() {
+        // 排除点号方法调用 `obj.embed_str("x")`、限定路径 `Eff::embed_bytes("y")` 与函数声明 `fn embed_str(...)`
+        if i > 0
+            && matches!(
+                tokens[i - 1].kind,
+                TokenKind::Dot | TokenKind::ColonColon | TokenKind::Fn
+            )
+        {
+            i += 1;
+            continue;
+        }
         let is_str = match &tokens[i].kind {
             TokenKind::Ident(name) if name == "embed_bytes" => false,
             TokenKind::Ident(name) if name == "embed_str" => true,
