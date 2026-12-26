@@ -689,7 +689,7 @@ pub struct VmCore {
     fast_fns: Vec<FastFuncMeta>,
     pub(crate) config: VmConfig,
     /// 固定不重迁冷态内存区（宿主通过 `alloc_cold_state` 分配）。
-    cold_mem: Vec<u8>,
+    pub(crate) cold_mem: Vec<u8>,
     cold_top: usize,
     /// 固定不重迁本地调用栈内存区（每次入帧清零本帧范围，永不重分配）。
     pub(crate) stack_mem: Vec<u8>,
@@ -697,8 +697,12 @@ pub struct VmCore {
     /// 固定不重迁虚拟寄存器栈（尾部多留 256 护垫槽支撑快速窗口切片）。
     pub(crate) reg_stack: Vec<u64>,
     pub(crate) reg_top: usize,
-    /// 字符串池（前段为只读常量池，后段为动态串）。
+    /// 字符串池（前段 `0..const_string_count` 为只读常量池，后段为运行期动态串）。
     pub(crate) strings: Vec<String>,
+    /// 模块只读常量字符串池长度（顶层静默期 `O(1)` 截断回收基准水位）。
+    pub(crate) const_string_count: usize,
+    /// 当前运行期动态字符串累计字节数（防 7×24 或恶意循环 OOM）。
+    pub(crate) dynamic_str_bytes: usize,
     /// 剩余步数配额（仅 `config.fuel_limit.is_some()` 时启用）。
     pub(crate) fuel_remaining: u64,
     /// 当前调用深度。
@@ -934,6 +938,7 @@ impl VmCore {
         let m = module.module();
         let fast_fns = build_fast_fns(m);
         let strings = m.string_pool.clone();
+        let const_string_count = strings.len();
         let fn_cnt = m.functions.len();
         let mut cold_schema_by_layout = HashMap::with_capacity(m.cold_schemas.len());
         for cs in &m.cold_schemas {
@@ -958,6 +963,8 @@ impl VmCore {
             reg_stack,
             reg_top: 0,
             strings,
+            const_string_count,
+            dynamic_str_bytes: 0,
             fuel_remaining,
             call_depth: 0,
             cold_schema_by_layout,
@@ -1599,6 +1606,7 @@ impl VmCore {
             Err(e) => Err(e),
         };
         self.stack_top = saved_stack_top;
+        self.reclaim_dynamic_strings_if_quiescent();
         out
     }
 
@@ -1663,9 +1671,57 @@ impl VmCore {
             return 0;
         }
         let h = self.strings.len() as u64;
+        self.dynamic_str_bytes = self.dynamic_str_bytes.saturating_add(s.len());
         self.strings.push(s.to_string());
         self.stats.dynamic_str_allocs = self.stats.dynamic_str_allocs.saturating_add(1);
         h
+    }
+
+    /// 受配额保护的运行期动态字符串驻留（防 `StrConcat`/`Debug`/`Json` 循环 OOM）。
+    pub(crate) fn intern_dynamic_str_checked(&mut self, s: String) -> Result<u64, VmTrap> {
+        const MAX_DYNAMIC_STRINGS: usize = 1_000_000;
+        const MAX_DYNAMIC_STR_BYTES: usize = 64 * 1024 * 1024;
+        if s.is_empty() {
+            return Ok(0);
+        }
+        if s.len() > crate::derive_codec::MAX_SINGLE_STR_BYTES {
+            return Err(VmTrap::HostError(format!(
+                "string length {} exceeds single-string limit {}",
+                s.len(),
+                crate::derive_codec::MAX_SINGLE_STR_BYTES
+            )));
+        }
+        let dyn_count = self.strings.len().saturating_sub(self.const_string_count);
+        if dyn_count >= MAX_DYNAMIC_STRINGS
+            || self.dynamic_str_bytes.saturating_add(s.len()) > MAX_DYNAMIC_STR_BYTES
+        {
+            return Err(VmTrap::HostError(
+                "string arena limit exceeded".to_string(),
+            ));
+        }
+        let h = self.strings.len() as u64;
+        self.dynamic_str_bytes = self.dynamic_str_bytes.saturating_add(s.len());
+        self.strings.push(s);
+        self.stats.dynamic_str_allocs = self.stats.dynamic_str_allocs.saturating_add(1);
+        Ok(h)
+    }
+
+    /// 顶层静默期（`call_depth == 0 && in_flight_coros == 0 && active_handler.is_none()`）`O(1)` 截断回收动态字符串池。
+    #[inline]
+    pub(crate) fn reclaim_dynamic_strings_if_quiescent(&mut self) {
+        if self.call_depth == 0
+            && self.in_flight_coros == 0
+            && self.active_handler.is_none()
+            && self.strings.len() > self.const_string_count
+        {
+            self.strings.truncate(self.const_string_count);
+            self.dynamic_str_bytes = 0;
+        }
+    }
+
+    /// 返回只读常量字符串池长度（供常驻零泄漏测试核验）。
+    pub fn const_string_count(&self) -> usize {
+        self.const_string_count
     }
 
     pub(crate) fn invoke_entry(
@@ -5501,6 +5557,61 @@ impl FrameCtx<'_> {
                     .and_then(|v| v.checked_add((slot as usize).checked_mul(stride as usize)?))
                     .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
                 self.set_reg_wide(dst, encode_ptr(region, elem_off), num_regs, pc)
+            }
+            op_enum @ (Opcode::LayoutDebug
+            | Opcode::LayoutToJson
+            | Opcode::LayoutFromJson
+            | Opcode::LayoutToBytes
+            | Opcode::LayoutFromBytes
+            | Opcode::StrConcat) => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                let writes_reg = matches!(
+                    op_enum,
+                    Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::StrConcat
+                );
+                let dst_v = if writes_reg {
+                    0
+                } else {
+                    self.get_reg_wide(dst, num_regs, pc)?
+                };
+                let a_lo = self.get_reg_wide(a, num_regs, pc)?;
+                let a_is_i128 = matches!(
+                    op_enum,
+                    Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
+                ) && matches!(
+                    self.vm.module.module().functions[self.f_idx]
+                        .reg_types
+                        .get(a as usize),
+                    Some(RegTy::I128Lo)
+                );
+                let third = if op_enum == Opcode::StrConcat {
+                    self.get_reg_wide(b, num_regs, pc)?
+                } else if a_is_i128 {
+                    self.get_reg_wide(a + 1, num_regs, pc)?
+                } else {
+                    0
+                };
+                let lid = if op_enum == Opcode::StrConcat {
+                    0
+                } else {
+                    b as u32
+                };
+                let dst_lid = if writes_reg {
+                    0
+                } else {
+                    self.vm.module.module().functions[self.f_idx].reg_types[dst as usize]
+                        .ptr_layout()
+                        .unwrap_or(0)
+                };
+                let out = self
+                    .vm
+                    .jit_derive_or_str_op(op_enum as u8, aux, lid, [dst_v, a_lo, third, dst_lid as u64])
+                    .map_err(|t| self.wrap_trap(t, pc))?;
+                if writes_reg {
+                    self.set_reg_wide(dst, out, num_regs, pc)
+                } else {
+                    Ok(())
+                }
             }
 
             // ---- 效应调用、词法处理器与陷阱 ----

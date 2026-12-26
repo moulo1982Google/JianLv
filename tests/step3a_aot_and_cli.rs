@@ -1390,9 +1390,9 @@ fn f1(x: I64) -> I64 uses [] { return f0(x) * 2; }
         let bad_os_bytes = encode_aot_artifact(&art_bad_os).unwrap();
         assert!(AotEngine::load_verified(&verified, &jbc_bytes, &bad_os_bytes).is_err());
 
-        // 4. 错 abi_version（绕过 encode_aot_artifact 手工重算外层 SHA-256）-> 拒绝
+        // 4. 错 abi_version（含旧版 v1，绕过 encode_aot_artifact 手工重算外层 SHA-256）-> 拒绝
         let mut bad_abi = jaot.clone();
-        bad_abi[12..16].copy_from_slice(&2u32.to_le_bytes());
+        bad_abi[12..16].copy_from_slice(&1u32.to_le_bytes());
         let plen = bad_abi.len() - 32;
         let d = jian::sha256::sha256_bytes(&bad_abi[..plen]);
         bad_abi[plen..].copy_from_slice(&d);

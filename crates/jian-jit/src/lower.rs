@@ -115,6 +115,7 @@ struct RtSigRefs {
     save_handler_mark: SigRef,
     restore_handler_mark: SigRef,
     append_trap_frame: SigRef,
+    derive_or_str_op: SigRef,
 }
 
 impl RtSigRefs {
@@ -208,6 +209,10 @@ impl RtSigRefs {
         let restore_handler_mark =
             fb.import_signature(mk(&[ptr_ty, types::I64], Some(types::I32)));
         let append_trap_frame = fb.import_signature(mk(&[ptr_ty, types::I32, types::I32], None));
+        let derive_or_str_op = fb.import_signature(mk(
+            &[ptr_ty, types::I32, types::I32, ptr_ty, ptr_ty, types::I32],
+            Some(types::I32),
+        ));
 
         Self {
             sync_entry,
@@ -225,6 +230,7 @@ impl RtSigRefs {
             save_handler_mark,
             restore_handler_mark,
             append_trap_frame,
+            derive_or_str_op,
         }
     }
 }
@@ -500,6 +506,31 @@ fn mark_inst_read_regs(
             mark(dst as usize);
             mark(a as usize);
             mark(b as usize);
+        }
+        Opcode::LayoutDebug
+        | Opcode::LayoutToJson
+        | Opcode::LayoutFromJson
+        | Opcode::LayoutToBytes
+        | Opcode::LayoutFromBytes
+        | Opcode::StrConcat => {
+            let (_, dst, a, b) = dec_rrr(ins);
+            if matches!(
+                op,
+                Opcode::LayoutFromJson | Opcode::LayoutToBytes | Opcode::LayoutFromBytes
+            ) {
+                mark(dst as usize);
+            }
+            mark(a as usize);
+            if matches!(
+                op,
+                Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
+            ) && matches!(func.reg_types.get(a as usize), Some(RegTy::I128Lo))
+            {
+                mark(a as usize + 1);
+            }
+            if op == Opcode::StrConcat {
+                mark(b as usize);
+            }
         }
         _ => {
             let (_, _, a, b) = dec_rrr(ins);
@@ -4549,6 +4580,69 @@ pub fn lower_jbc_fn_to_cranelift<M: Module>(
                         env.sigs.container_op,
                         fn_ptr,
                         &[env.ctx_ptr, op_v, dl_v, al_v, args_addr, out_addr, pc_v],
+                    );
+                    let code_r = env.fb.inst_results(call)[0];
+                    env.emit_check_leaf_rt_code(code_r, pc);
+                    if writes_reg {
+                        let out_v = env.fb.ins().load(types::I64, env.mem_trusted, out_addr, 0);
+                        env.fb.def_var(env.reg_vars[dst as usize], out_v);
+                    }
+                }
+                Opcode::LayoutDebug
+                | Opcode::LayoutToJson
+                | Opcode::LayoutFromJson
+                | Opcode::LayoutToBytes
+                | Opcode::LayoutFromBytes
+                | Opcode::StrConcat => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let writes_reg = matches!(
+                        op,
+                        Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::StrConcat
+                    );
+                    let z = env.fb.ins().iconst(types::I64, 0);
+                    let dst_v = if writes_reg {
+                        z
+                    } else {
+                        env.fb.use_var(env.reg_vars[dst as usize])
+                    };
+                    let a_lo = env.fb.use_var(env.reg_vars[a as usize]);
+                    let a_is_i128 = matches!(
+                        op,
+                        Opcode::LayoutDebug | Opcode::LayoutToJson | Opcode::LayoutToBytes
+                    ) && matches!(func.reg_types.get(a as usize), Some(RegTy::I128Lo));
+                    let third = if op == Opcode::StrConcat {
+                        env.fb.use_var(env.reg_vars[b as usize])
+                    } else if a_is_i128 {
+                        env.fb.use_var(env.reg_vars[(a + 1) as usize])
+                    } else {
+                        z
+                    };
+                    let dst_lid = if writes_reg {
+                        0u64
+                    } else {
+                        func.reg_types[dst as usize].ptr_layout().unwrap_or(0) as u64
+                    };
+                    let dl_v = env.fb.ins().iconst(types::I64, dst_lid as i64);
+
+                    let args_addr = env.fb.ins().stack_addr(env.ptr_ty, env.scratch_4_slot, 0);
+                    env.fb.ins().store(env.mem_trusted, dst_v, args_addr, 0);
+                    env.fb.ins().store(env.mem_trusted, a_lo, args_addr, 8);
+                    env.fb.ins().store(env.mem_trusted, third, args_addr, 16);
+                    env.fb.ins().store(env.mem_trusted, dl_v, args_addr, 24);
+
+                    let out_addr = env.fb.ins().stack_addr(env.ptr_ty, env.scratch_out_slot, 0);
+                    let fn_ptr = env.load_rt_fn(offset_of!(JitRtTable, derive_or_str_op));
+                    let op_aux = (((op as u32) << 8) | (aux as u32)) as i64;
+                    let op_aux_v = env.fb.ins().iconst(types::I32, op_aux);
+                    let lid_v = env.fb.ins().iconst(
+                        types::I32,
+                        if op == Opcode::StrConcat { 0 } else { b as i64 },
+                    );
+                    let pc_v = env.fb.ins().iconst(types::I32, pc as i64);
+                    let call = env.fb.ins().call_indirect(
+                        env.sigs.derive_or_str_op,
+                        fn_ptr,
+                        &[env.ctx_ptr, op_aux_v, lid_v, args_addr, out_addr, pc_v],
                     );
                     let code_r = env.fb.inst_results(call)[0];
                     env.emit_check_leaf_rt_code(code_r, pc);

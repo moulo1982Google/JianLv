@@ -957,3 +957,179 @@ pub fn verify_cold_schema_entries(
     Ok(())
 }
 
+/// 布局派生安全能力预分析结果（供 Verifier P4 传递拦截空枚举与状态机）。
+#[derive(Clone, Debug, Default)]
+pub struct LayoutDeriveCaps {
+    /// 直接或传递包含 0 变体空枚举（`Enum { variants: [] }`）。
+    pub contains_empty_enum: Vec<bool>,
+    /// 直接或传递包含一等状态机及其事件/错误类型。
+    pub contains_sm: Vec<bool>,
+}
+
+/// 对拓扑有序的 `LayoutTable` 预计算传递性空枚举与状态机标志（防恶意 `.jbc` 嵌套绕过）。
+pub fn analyze_layout_derive_caps(layouts: &[TypeLayout]) -> LayoutDeriveCaps {
+    let n = layouts.len();
+    let mut empty = vec![false; n];
+    let mut sm = vec![false; n];
+    // 不动点迭代（布局图无环且拓扑有序，单遍或最多两遍即收敛）
+    for _ in 0..=n.min(64) {
+        let mut changed = false;
+        for (i, l) in layouts.iter().enumerate() {
+            let (mut e_i, mut s_i) = (empty[i], sm[i]);
+            let mut absorb = |child: LayoutId| {
+                if let Some(&ce) = empty.get(child as usize) {
+                    e_i |= ce;
+                }
+                if let Some(&cs) = sm.get(child as usize) {
+                    s_i |= cs;
+                }
+            };
+            match &l.kind {
+                LayoutKind::Unit
+                | LayoutKind::Bool
+                | LayoutKind::Int(_)
+                | LayoutKind::Fixed { .. }
+                | LayoutKind::Bps
+                | LayoutKind::Str
+                | LayoutKind::FixedStr { .. } => {}
+                LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+                    for f in fields {
+                        absorb(f.layout_id);
+                    }
+                }
+                LayoutKind::Enum { variants, .. } => {
+                    if variants.is_empty() {
+                        e_i = true;
+                    } else {
+                        for v in variants {
+                            for f in &v.fields {
+                                absorb(f.layout_id);
+                            }
+                        }
+                    }
+                }
+                LayoutKind::Option { some_layout, .. } => absorb(*some_layout),
+                LayoutKind::Result {
+                    ok_layout,
+                    err_layout,
+                    ..
+                } => {
+                    absorb(*ok_layout);
+                    absorb(*err_layout);
+                }
+                LayoutKind::Array { elem_layout, .. }
+                | LayoutKind::RingBuf { elem_layout, .. } => absorb(*elem_layout),
+                LayoutKind::StateMachine { variants, .. }
+                | LayoutKind::StateMachineEvent { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            absorb(f.layout_id);
+                        }
+                    }
+                    s_i = true;
+                }
+                LayoutKind::StateMachineError { .. } => {
+                    s_i = true;
+                }
+            }
+            if e_i != empty[i] || s_i != sm[i] {
+                empty[i] = e_i;
+                sm[i] = s_i;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    LayoutDeriveCaps {
+        contains_empty_enum: empty,
+        contains_sm: sm,
+    }
+}
+
+/// 递归计算 `@derive(Bytes)` 规范小端定长线编码字节数；不支持的类型（`Str`/`StateMachine`/0 变体空枚举或溢出）返回 `None`。
+pub fn compute_wire_bytes(layouts: &[TypeLayout], lid: LayoutId) -> Option<usize> {
+    let mut depth = 0usize;
+    compute_wire_bytes_inner(layouts, lid, &mut depth)
+}
+
+fn compute_wire_bytes_inner(
+    layouts: &[TypeLayout],
+    lid: LayoutId,
+    depth: &mut usize,
+) -> Option<usize> {
+    if *depth > 64 {
+        return None;
+    }
+    let lay = layouts.get(lid as usize)?;
+    *depth += 1;
+    let res = match &lay.kind {
+        LayoutKind::Unit => Some(0),
+        LayoutKind::Bool | LayoutKind::Int(IntWidth::I8 | IntWidth::U8) => Some(1),
+        LayoutKind::Int(IntWidth::I16 | IntWidth::U16) => Some(2),
+        LayoutKind::Int(IntWidth::I32 | IntWidth::U32) => Some(4),
+        LayoutKind::Int(IntWidth::I64 | IntWidth::U64)
+        | LayoutKind::Fixed { .. }
+        | LayoutKind::Bps => Some(8),
+        LayoutKind::Int(IntWidth::I128) => Some(16),
+        LayoutKind::FixedStr { cap } => 4usize.checked_add(*cap as usize),
+        LayoutKind::Struct { fields } | LayoutKind::StateBlock { fields } => {
+            let mut sum = 0usize;
+            for f in fields {
+                sum = sum.checked_add(compute_wire_bytes_inner(layouts, f.layout_id, depth)?)?;
+            }
+            Some(sum)
+        }
+        LayoutKind::Enum {
+            tag_bytes,
+            variants,
+            ..
+        } => {
+            if variants.is_empty() {
+                return None;
+            }
+            let mut max_pay = 0usize;
+            for v in variants {
+                let mut sum = 0usize;
+                for f in &v.fields {
+                    sum = sum.checked_add(compute_wire_bytes_inner(layouts, f.layout_id, depth)?)?;
+                }
+                max_pay = max_pay.max(sum);
+            }
+            (*tag_bytes as usize).checked_add(max_pay)
+        }
+        LayoutKind::Option { some_layout, .. } => {
+            1usize.checked_add(compute_wire_bytes_inner(layouts, *some_layout, depth)?)
+        }
+        LayoutKind::Result {
+            ok_layout,
+            err_layout,
+            ..
+        } => {
+            let o = compute_wire_bytes_inner(layouts, *ok_layout, depth)?;
+            let e = compute_wire_bytes_inner(layouts, *err_layout, depth)?;
+            1usize.checked_add(o.max(e))
+        }
+        LayoutKind::Array {
+            elem_layout, cap, ..
+        } => {
+            let ew = compute_wire_bytes_inner(layouts, *elem_layout, depth)?;
+            (*cap as usize).checked_mul(ew)
+        }
+        LayoutKind::RingBuf {
+            elem_layout, cap, ..
+        } => {
+            let ew = compute_wire_bytes_inner(layouts, *elem_layout, depth)?;
+            let total = (*cap as usize).checked_mul(ew)?;
+            4usize.checked_add(total)
+        }
+        LayoutKind::Str
+        | LayoutKind::StateMachine { .. }
+        | LayoutKind::StateMachineEvent { .. }
+        | LayoutKind::StateMachineError { .. } => None,
+    };
+    *depth -= 1;
+    res.filter(|&w| w <= MAX_STACK_TYPE_BYTES)
+}
+

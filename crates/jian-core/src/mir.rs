@@ -7086,6 +7086,35 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             Opcode::PopHandler => {}
+            Opcode::LayoutDebug | Opcode::LayoutToJson => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                if rt_is_i128(a) {
+                    reads.push(a + 1);
+                    window = Some((a, 2));
+                }
+            }
+            Opcode::LayoutToBytes => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                reads.push(dst);
+                reads.push(a);
+                if rt_is_i128(a) {
+                    reads.push(a + 1);
+                    window = Some((a, 2));
+                }
+            }
+            Opcode::LayoutFromJson | Opcode::LayoutFromBytes => {
+                let (_, dst, a, _) = dec_rrr(ins);
+                reads.push(dst);
+                reads.push(a);
+            }
+            Opcode::StrConcat => {
+                let (_, dst, a, b) = dec_rrr(ins);
+                writes.push(dst);
+                reads.push(a);
+                reads.push(b);
+            }
         }
         (writes, reads, window)
     }
@@ -7398,6 +7427,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 enc_call(op, dst, nab, hid)
             }
             Opcode::PopHandler => ins,
+            Opcode::LayoutDebug | Opcode::LayoutToJson => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mw(dst), mr(a), b)
+            }
+            Opcode::LayoutToBytes | Opcode::LayoutFromJson | Opcode::LayoutFromBytes => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mr(dst), mr(a), b)
+            }
+            Opcode::StrConcat => {
+                let (aux, dst, a, b) = dec_rrr(ins);
+                enc_rrr(op, aux, mw(dst), mr(a), mr(b))
+            }
         }
     }
 

@@ -794,6 +794,286 @@ impl VmCore {
         }
     }
 
+    /// 供 Tier-0 与 Tier-1 JIT/AOT 共用的 Step 3B `.jbc` v0.3 单源编解码与字符串拼接入口。
+    ///
+    /// `args = [dst_ptr, a_lo, a_hi_or_b, dst_lid]`：
+    /// - `LayoutDebug (0x9E)` / `LayoutToJson (0x9F)` / `StrConcat (0xAE)` 返回新 `Str` 句柄；
+    /// - `LayoutToBytes (0xAC)` / `LayoutFromBytes (0xAD)` / `LayoutFromJson (0xAB)` 强制校验 `dst_ptr` 位于 `REGION_STACK` 后原地写入 `stack_mem`。
+    pub fn jit_derive_or_str_op(
+        &mut self,
+        op_u8: u8,
+        aux: u8,
+        lid: LayoutId,
+        args: [u64; 4],
+    ) -> Result<u64, VmTrap> {
+        let op = Opcode::from_u8(op_u8).ok_or(VmTrap::Unreachable)?;
+        match op {
+            Opcode::StrConcat => {
+                let s1 = self
+                    .strings
+                    .get(args[1] as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                let s2 = self
+                    .strings
+                    .get(args[2] as usize)
+                    .ok_or(VmTrap::Unreachable)?;
+                let total = s1
+                    .len()
+                    .checked_add(s2.len())
+                    .ok_or_else(|| VmTrap::HostError("string concat overflow".to_string()))?;
+                if total > crate::derive_codec::MAX_SINGLE_STR_BYTES {
+                    return Err(VmTrap::HostError(format!(
+                        "string length {total} exceeds single-string limit {}",
+                        crate::derive_codec::MAX_SINGLE_STR_BYTES
+                    )));
+                }
+                if total == 0 {
+                    return Ok(0);
+                }
+                let mut combined = String::with_capacity(total);
+                combined.push_str(s1);
+                combined.push_str(s2);
+                self.intern_dynamic_str_checked(combined)
+            }
+            Opcode::LayoutDebug => {
+                let rendered = crate::derive_codec::format_layout_debug_entry(
+                    &self.module.module().layouts,
+                    &self.strings,
+                    self.cold_mem_slice(),
+                    &self.stack_mem,
+                    lid,
+                    args[1],
+                    args[2],
+                    aux != 0,
+                )
+                .map_err(|msg| {
+                    if msg.contains("size limit") {
+                        VmTrap::HostError(msg)
+                    } else {
+                        VmTrap::Unreachable
+                    }
+                })?;
+                self.intern_dynamic_str_checked(rendered)
+            }
+            Opcode::LayoutToJson => {
+                let rendered = crate::derive_codec::encode_layout_json_entry(
+                    &self.module.module().layouts,
+                    &self.strings,
+                    self.cold_mem_slice(),
+                    &self.stack_mem,
+                    lid,
+                    args[1],
+                    args[2],
+                )
+                .map_err(|msg| {
+                    if msg.contains("size limit") {
+                        VmTrap::HostError(msg)
+                    } else {
+                        VmTrap::Unreachable
+                    }
+                })?;
+                self.intern_dynamic_str_checked(rendered)
+            }
+            Opcode::LayoutToBytes => {
+                let (dr, doff) = decode_ptr(args[0])?;
+                if dr != REGION_STACK {
+                    return Err(VmTrap::Unreachable);
+                }
+                let arr_lid = args[3] as LayoutId;
+                let dst_len = match self.module.module().layouts.get(arr_lid as usize).map(|l| &l.kind) {
+                    Some(LayoutKind::Array { cap, .. }) => *cap as usize,
+                    _ => return Err(VmTrap::Unreachable),
+                };
+                let cold_len = self.cold_mem_slice().len();
+                // 借助局部借用拆分，确保 `encode_layout_bytes_entry` 全程零堆原地读写
+                let layouts = &self.module.module().layouts;
+                let cold = &self.cold_mem[..cold_len];
+                crate::derive_codec::encode_layout_bytes_entry(
+                    layouts,
+                    cold,
+                    &mut self.stack_mem,
+                    doff,
+                    dst_len,
+                    lid,
+                    args[1],
+                    args[2],
+                )
+                .map_err(|_| VmTrap::Unreachable)?;
+                Ok(0)
+            }
+            Opcode::LayoutFromBytes => {
+                let (dr, doff) = decode_ptr(args[0])?;
+                if dr != REGION_STACK {
+                    return Err(VmTrap::Unreachable);
+                }
+                let res_lid = args[3] as LayoutId;
+                let (res_size, payload_off, ok_size) = {
+                    let layouts = &self.module.module().layouts;
+                    let res_lay = layouts.get(res_lid as usize).ok_or(VmTrap::Unreachable)?;
+                    let LayoutKind::Result {
+                        payload_off,
+                        ok_layout,
+                        ..
+                    } = res_lay.kind
+                    else {
+                        return Err(VmTrap::Unreachable);
+                    };
+                    if ok_layout != lid {
+                        return Err(VmTrap::Unreachable);
+                    }
+                    let ok_lay = layouts.get(lid as usize).ok_or(VmTrap::Unreachable)?;
+                    (res_lay.size as usize, payload_off as usize, ok_lay.size as usize)
+                };
+                let res_end = doff.checked_add(res_size).ok_or(VmTrap::Unreachable)?;
+                if res_end > self.stack_mem.len() {
+                    return Err(VmTrap::Unreachable);
+                }
+                let (sr, soff, slen) = decode_slice(args[1])?;
+                let src_end = soff.checked_add(slen).ok_or(VmTrap::Unreachable)?;
+
+                let decode_res: Result<(), String> = if sr == crate::abi::REGION_COLD {
+                    let src = self
+                        .cold_mem
+                        .get(soff..src_end)
+                        .ok_or(VmTrap::Unreachable)?;
+                    self.stack_mem[doff..res_end].fill(0);
+                    let pay_start = doff + payload_off;
+                    crate::derive_codec::decode_layout_bytes_into(
+                        &self.module.module().layouts,
+                        lid,
+                        src,
+                        &mut self.stack_mem[pay_start..pay_start + ok_size],
+                    )
+                } else if sr == REGION_STACK {
+                    if src_end > self.stack_mem.len() {
+                        return Err(VmTrap::Unreachable);
+                    }
+                    let pay_start = doff + payload_off;
+                    // 若源切片与目标 Result 槽不重叠则直接原地零堆解码，重叠则退避栈安全报错
+                    if src_end <= doff {
+                        let (left, right) = self.stack_mem.split_at_mut(doff);
+                        let src = &left[soff..src_end];
+                        right[..res_size].fill(0);
+                        crate::derive_codec::decode_layout_bytes_into(
+                            &self.module.module().layouts,
+                            lid,
+                            src,
+                            &mut right[payload_off..payload_off + ok_size],
+                        )
+                    } else if res_end <= soff {
+                        let (left, right) = self.stack_mem.split_at_mut(soff);
+                        left[doff..res_end].fill(0);
+                        let src = &right[..slen];
+                        crate::derive_codec::decode_layout_bytes_into(
+                            &self.module.module().layouts,
+                            lid,
+                            src,
+                            &mut left[pay_start..pay_start + ok_size],
+                        )
+                    } else {
+                        return Err(VmTrap::Unreachable);
+                    }
+                } else {
+                    return Err(VmTrap::Unreachable);
+                };
+
+                match decode_res {
+                    Ok(()) => {
+                        self.stack_mem[doff] = 0; // Result::Ok tag
+                        Ok(0)
+                    }
+                    Err(msg) => {
+                        let err_h = self.intern_dynamic_str_checked(msg)?;
+                        self.stack_mem[doff..res_end].fill(0);
+                        self.stack_mem[doff] = 1; // Result::Err tag
+                        let pay_start = doff + payload_off;
+                        self.stack_mem[pay_start..pay_start + 8]
+                            .copy_from_slice(&err_h.to_le_bytes());
+                        Ok(0)
+                    }
+                }
+            }
+            Opcode::LayoutFromJson => {
+                let (dr, doff) = decode_ptr(args[0])?;
+                if dr != REGION_STACK {
+                    return Err(VmTrap::Unreachable);
+                }
+                let res_lid = args[3] as LayoutId;
+                let (res_size, payload_off, ok_size) = {
+                    let layouts = &self.module.module().layouts;
+                    let res_lay = layouts.get(res_lid as usize).ok_or(VmTrap::Unreachable)?;
+                    let LayoutKind::Result {
+                        payload_off,
+                        ok_layout,
+                        ..
+                    } = res_lay.kind
+                    else {
+                        return Err(VmTrap::Unreachable);
+                    };
+                    if ok_layout != lid {
+                        return Err(VmTrap::Unreachable);
+                    }
+                    let ok_lay = layouts.get(lid as usize).ok_or(VmTrap::Unreachable)?;
+                    (res_lay.size as usize, payload_off as usize, ok_lay.size as usize)
+                };
+                let res_end = doff.checked_add(res_size).ok_or(VmTrap::Unreachable)?;
+                if res_end > self.stack_mem.len() {
+                    return Err(VmTrap::Unreachable);
+                }
+                let input = self
+                    .strings
+                    .get(args[1] as usize)
+                    .ok_or(VmTrap::Unreachable)?
+                    .clone();
+                self.stack_mem[doff..res_end].fill(0);
+                let pay_start = doff + payload_off;
+                let mut new_strs: Vec<String> = Vec::new();
+                let base_str_idx = self.strings.len();
+                let decode_res = crate::derive_codec::decode_layout_json_into(
+                    &self.module.module().layouts,
+                    lid,
+                    &input,
+                    &mut self.stack_mem[pay_start..pay_start + ok_size],
+                    |s| {
+                        if s.is_empty() {
+                            return Ok(0);
+                        }
+                        let idx = (base_str_idx + new_strs.len()) as u64;
+                        new_strs.push(s);
+                        Ok(idx)
+                    },
+                );
+                match decode_res {
+                    Ok(()) => {
+                        let add_bytes: usize = new_strs.iter().map(String::len).sum();
+                        let dyn_count = self.strings.len().saturating_sub(self.const_string_count);
+                        if dyn_count.saturating_add(new_strs.len()) > 1_000_000
+                            || self.dynamic_str_bytes.saturating_add(add_bytes) > 64 * 1024 * 1024
+                        {
+                            return Err(VmTrap::HostError(
+                                "string arena limit exceeded".to_string(),
+                            ));
+                        }
+                        for s in new_strs {
+                            self.intern_dynamic_str_checked(s)?;
+                        }
+                        self.stack_mem[doff] = 0; // Result::Ok tag
+                        Ok(0)
+                    }
+                    Err(msg) => {
+                        let err_h = self.intern_dynamic_str_checked(msg)?;
+                        self.stack_mem[doff..res_end].fill(0);
+                        self.stack_mem[doff] = 1; // Result::Err tag
+                        self.stack_mem[pay_start..pay_start + 8]
+                            .copy_from_slice(&err_h.to_le_bytes());
+                        Ok(0)
+                    }
+                }
+            }
+            _ => Err(VmTrap::Unreachable),
+        }
+    }
+
     /// 供 JIT `PushHandler (0xA9)` 直接传入捕获槽切片压入链式处理器。
     pub fn jit_push_handler(&mut self, hid: u32, captures: &[u64]) -> Result<(), VmTrap> {
         let (eff_id, cslots) = {

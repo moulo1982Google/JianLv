@@ -15,8 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CACHE_DOMAIN_SINGLE: &[u8] = b"jian-cache-v0.3.0-jbc0.2-single\0";
-const CACHE_DOMAIN_PROJECT: &[u8] = b"jian-cache-v0.3.0-jbc0.2\0";
+const CACHE_DOMAIN_SINGLE: &[u8] = b"jian-cache-v0.4.0-jbc0.3-single\0";
+const CACHE_DOMAIN_PROJECT: &[u8] = b"jian-cache-v0.4.0-jbc0.3\0";
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

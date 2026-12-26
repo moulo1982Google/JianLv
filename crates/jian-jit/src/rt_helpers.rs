@@ -36,6 +36,7 @@ pub static JIT_RT_TABLE: JitRtTable = JitRtTable {
     save_handler_mark: jit_rt_save_handler_mark,
     restore_handler_mark: jit_rt_restore_handler_mark,
     append_trap_frame: jit_rt_append_trap_frame,
+    derive_or_str_op: jit_rt_derive_or_str_op,
 };
 
 /// 一次性从 `*mut VmCore` 重新派生全部固定缓冲区指针与标量状态写回 `JitVmCtx`。
@@ -682,6 +683,55 @@ extern "C" fn jit_rt_append_trap_frame(ctx: *mut JitVmCtx, caller_fn_id: u32, ca
             }
         }
     }));
+}
+
+extern "C" fn jit_rt_derive_or_str_op(
+    ctx: *mut JitVmCtx,
+    op_aux: u32,
+    lid: u32,
+    args_ptr: *const u64,
+    out_val: *mut u64,
+    pc: u32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() || args_ptr.is_null() || out_val.is_null() {
+            return TRAP_UNREACHABLE;
+        }
+        let op_u8 = ((op_aux >> 8) & 0xFF) as u8;
+        let aux = (op_aux & 0xFF) as u8;
+        // SAFETY: `args_ptr` 指向生成码 4 槽栈区 `[dst, a_lo, third, dst_lid]`，`out_val` 指向有效栈槽。
+        unsafe {
+            let args = [
+                *args_ptr,
+                *args_ptr.add(1),
+                *args_ptr.add(2),
+                *args_ptr.add(3),
+            ];
+            with_vm_and_bridge(ctx, |vm, bridge| {
+                match vm.jit_derive_or_str_op(op_u8, aux, lid, args) {
+                    Ok(v) => {
+                        *out_val = v;
+                        EXEC_OK
+                    }
+                    Err(VmTrap::HostError(msg)) => {
+                        let fn_id = (*ctx).trap_fn_id as usize;
+                        bridge.pending_trap = Some(Box::new(vm.build_trap_for_fn(
+                            fn_id,
+                            VmTrap::HostError(msg),
+                            pc as usize,
+                        )));
+                        (*ctx).trap_pc = pc;
+                        TRAP_HOST_ERROR
+                    }
+                    Err(t) => {
+                        (*ctx).trap_pc = pc;
+                        vm_trap_to_jit_code(&t)
+                    }
+                }
+            })
+        }
+    }))
+    .unwrap_or(TRAP_UNREACHABLE)
 }
 
 /// 供 `CraneliftJitEngine` 与 `AotEngine` 共用的统一同步原生入口调用器（热路径零堆分配，强校验模块身份与实参槽数）。

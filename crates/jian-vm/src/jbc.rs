@@ -21,8 +21,8 @@ use std::fmt::Write as _;
 pub const JBC_MAGIC: [u8; 4] = *b"JBC\0";
 /// 当前格式主版本号。
 pub const JBC_FORMAT_MAJOR: u16 = 0;
-/// 当前格式次版本号（v0.2 兼容解码 v0.1，并新增无栈协程与词法效应处理器表）。
-pub const JBC_FORMAT_MINOR: u16 = 2;
+/// 当前格式次版本号（v0.3 兼容解码 v0.1/v0.2，并新增 @derive 编解码与字符串拼接 6 条指令）。
+pub const JBC_FORMAT_MINOR: u16 = 3;
 /// 固定文件头字节长度。
 pub const JBC_HEADER_LEN: usize = 120;
 
@@ -462,8 +462,12 @@ pub enum Opcode {
     RingBufPopFront = 0x9B,
     RingBufClear = 0x9C,
     RingBufElemConstPtr = 0x9D,
+    /// Step 3B (v0.3)：按布局表格式化 `Debug` / `Display` 字符串（`aux: 0=Debug, 1=Display`，`b: LayoutId`）。
+    LayoutDebug = 0x9E,
+    /// Step 3B (v0.3)：按布局表编码确定性无损 JSON 字符串（`b: LayoutId`）。
+    LayoutToJson = 0x9F,
 
-    // 10. 调用、效应、返回、陷阱、无栈协程与词法处理器（v0.2 扩展 0xA7..=0xAA）
+    // 10. 调用、效应、返回、陷阱、无栈协程与词法处理器（v0.2 扩展 0xA7..=0xAA；v0.3 扩展 0xAB..=0xAE）
     Call = 0xA0,
     EffectCall = 0xA1,
     Ret = 0xA2,
@@ -475,6 +479,14 @@ pub enum Opcode {
     AwaitCall = 0xA8,
     PushHandler = 0xA9,
     PopHandler = 0xAA,
+    /// Step 3B (v0.3)：按布局表严格解析 JSON 至 `dst: MutPtr(Result<TargetL, Str>)`。
+    LayoutFromJson = 0xAB,
+    /// Step 3B (v0.3)：按布局表零堆编码确定性小端定长字节至 `dst: MutPtr(Array<U8, N>)`。
+    LayoutToBytes = 0xAC,
+    /// Step 3B (v0.3)：按布局表零堆解码确定性小端字节至 `dst: MutPtr(Result<TargetL, Str>)`。
+    LayoutFromBytes = 0xAD,
+    /// Step 3B (v0.3)：受配额保护的不可变字符串拼接 `dst = concat(a, b)`。
+    StrConcat = 0xAE,
 }
 
 impl Opcode {
@@ -601,6 +613,8 @@ impl Opcode {
             0x9B => Some(Self::RingBufPopFront),
             0x9C => Some(Self::RingBufClear),
             0x9D => Some(Self::RingBufElemConstPtr),
+            0x9E => Some(Self::LayoutDebug),
+            0x9F => Some(Self::LayoutToJson),
             0xA0 => Some(Self::Call),
             0xA1 => Some(Self::EffectCall),
             0xA2 => Some(Self::Ret),
@@ -612,6 +626,10 @@ impl Opcode {
             0xA8 => Some(Self::AwaitCall),
             0xA9 => Some(Self::PushHandler),
             0xAA => Some(Self::PopHandler),
+            0xAB => Some(Self::LayoutFromJson),
+            0xAC => Some(Self::LayoutToBytes),
+            0xAD => Some(Self::LayoutFromBytes),
+            0xAE => Some(Self::StrConcat),
             _ => None,
         }
     }
@@ -1391,7 +1409,7 @@ pub fn decode_jbc(file: &str, bytes: &[u8]) -> Result<JbcModule, Box<Diagnostic>
     let _ = hdr.read_bytes(4)?;
     let format_major = hdr.read_u16()?;
     let format_minor = hdr.read_u16()?;
-    if format_major != JBC_FORMAT_MAJOR || (format_minor != 1 && format_minor != JBC_FORMAT_MINOR) {
+    if format_major != JBC_FORMAT_MAJOR || format_minor == 0 || format_minor > JBC_FORMAT_MINOR {
         return Err(Box::new(
             Diagnostic::error_key(
                 "E_JBC_UNSUPPORTED_VERSION",

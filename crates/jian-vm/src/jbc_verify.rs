@@ -18,8 +18,9 @@ use crate::jbc::{
     Opcode, RegTy, TrapKind, JBC_FORMAT_MAJOR, JBC_FORMAT_MINOR,
 };
 use crate::layout::{
-    compute_cold_schema_hash, compute_cold_table_hash, layout_flags, recompute_layout_metrics,
-    ColdSchemaRole, LayoutId, LayoutKind,
+    analyze_layout_derive_caps, compute_cold_schema_hash, compute_cold_table_hash,
+    compute_wire_bytes, layout_flags, recompute_layout_metrics, ColdSchemaRole, LayoutDeriveCaps,
+    LayoutId, LayoutKind,
 };
 use crate::abi::IntWidth;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -60,6 +61,7 @@ pub fn verify_module(file: &str, module: JbcModule) -> Result<VerifiedModule, Ve
         m: &module,
         diags: Vec::new(),
         cold_state_layout_ids: HashSet::new(),
+        derive_caps: LayoutDeriveCaps::default(),
     };
     v.run_all();
     if v.diags.is_empty() {
@@ -75,6 +77,7 @@ struct Verifier<'a> {
     m: &'a JbcModule,
     diags: Vec<Diagnostic>,
     cold_state_layout_ids: HashSet<LayoutId>,
+    derive_caps: LayoutDeriveCaps,
 }
 
 /// 单个指令为 P5 CFG 数据流导出的读/写句柄寄存器与后继 PC 列表。
@@ -94,6 +97,7 @@ impl<'a> Verifier<'a> {
         if !self.diags.is_empty() {
             return;
         }
+        self.derive_caps = analyze_layout_derive_caps(&self.m.layouts);
         self.phase3_effects_and_functions();
         if !self.diags.is_empty() {
             return;
@@ -144,7 +148,8 @@ impl<'a> Verifier<'a> {
 
     fn phase1_container_invariants(&mut self) {
         if self.m.format_major != JBC_FORMAT_MAJOR
-            || (self.m.format_minor != 1 && self.m.format_minor != JBC_FORMAT_MINOR)
+            || self.m.format_minor == 0
+            || self.m.format_minor > JBC_FORMAT_MINOR
         {
             self.err(
                 "E_JBC_UNSUPPORTED_VERSION",
@@ -2523,6 +2528,183 @@ impl<'a> Verifier<'a> {
                         succs.push(n);
                     }
                 }
+                Opcode::LayoutDebug => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    if self.m.format_minor < 3 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutDebug requires JBC v0.3+");
+                    } else if aux > 1 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutDebug aux must be 0 or 1");
+                    } else if (b as usize) >= self.m.layouts.len() {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutDebug invalid layout L{b}"));
+                    } else {
+                        if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                            def_handles.push(dst);
+                        }
+                        if self.check_val_or_ptr_for_layout(f, a, b as LayoutId, pc, op) {
+                            read_handles.push(a);
+                        }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::LayoutToJson => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let lid = b as LayoutId;
+                    if self.m.format_minor < 3 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutToJson requires JBC v0.3+");
+                    } else if aux != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutToJson aux must be 0");
+                    } else if (lid as usize) >= self.m.layouts.len() {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToJson invalid layout L{lid}"));
+                    } else if self.derive_caps.contains_sm[lid as usize]
+                        || self.derive_caps.contains_empty_enum[lid as usize]
+                    {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToJson forbids StateMachine/empty enum L{lid}"));
+                    } else {
+                        if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                            def_handles.push(dst);
+                        }
+                        if self.check_val_or_ptr_for_layout(f, a, lid, pc, op) {
+                            read_handles.push(a);
+                        }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::LayoutFromJson => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let target_lid = b as LayoutId;
+                    let forbid_state = f.module_kind == ModuleKind::Hotfix
+                        || (f.fn_flags & fn_flags::IS_ASYNC) != 0;
+                    if self.m.format_minor < 3 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutFromJson requires JBC v0.3+");
+                    } else if aux != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutFromJson aux must be 0");
+                    } else if (target_lid as usize) >= self.m.layouts.len() {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromJson invalid layout L{target_lid}"));
+                    } else if self.derive_caps.contains_sm[target_lid as usize]
+                        || self.derive_caps.contains_empty_enum[target_lid as usize]
+                    {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromJson forbids StateMachine/empty enum L{target_lid}"));
+                    } else if forbid_state
+                        && (self.m.layouts[target_lid as usize].flags
+                            & layout_flags::CONTAINS_STATE_OR_SM)
+                            != 0
+                    {
+                        self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, format!("Hotfix/async forbids LayoutFromJson constructing state layout L{target_lid}"));
+                    } else {
+                        if self.expect_reg_ty(f, a, RegTy::Str, pc) {
+                            read_handles.push(a);
+                        }
+                        if self.expect_mut_result_str_of(f, dst, target_lid, pc, op) {
+                            // MutPtr 目标指向已分配栈槽：只入 read_handles，绝不入 def_handles
+                            read_handles.push(dst);
+                        }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::LayoutToBytes => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let src_lid = b as LayoutId;
+                    if self.m.format_minor < 3 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutToBytes requires JBC v0.3+");
+                    } else if aux != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutToBytes aux must be 0");
+                    } else if (src_lid as usize) >= self.m.layouts.len() {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToBytes invalid layout L{src_lid}"));
+                    } else if self.derive_caps.contains_sm[src_lid as usize]
+                        || self.derive_caps.contains_empty_enum[src_lid as usize]
+                        || (self.m.layouts[src_lid as usize].flags & layout_flags::CONTAINS_STR) != 0
+                    {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToBytes forbids Str/StateMachine/empty enum L{src_lid}"));
+                    } else if let Some(raw_wire) = compute_wire_bytes(&self.m.layouts, src_lid) {
+                        let exp_len = raw_wire.max(1) as u32;
+                        if self.expect_mut_u8_array_of_len(f, dst, exp_len, pc, op) {
+                            read_handles.push(dst);
+                        }
+                        if self.check_val_or_ptr_for_layout(f, a, src_lid, pc, op) {
+                            read_handles.push(a);
+                        }
+                    } else {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutToBytes unsupported wire layout L{src_lid}"));
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::LayoutFromBytes => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    let target_lid = b as LayoutId;
+                    let forbid_state = f.module_kind == ModuleKind::Hotfix
+                        || (f.fn_flags & fn_flags::IS_ASYNC) != 0;
+                    if self.m.format_minor < 3 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutFromBytes requires JBC v0.3+");
+                    } else if aux != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "LayoutFromBytes aux must be 0");
+                    } else if (target_lid as usize) >= self.m.layouts.len() {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromBytes invalid layout L{target_lid}"));
+                    } else if self.derive_caps.contains_sm[target_lid as usize]
+                        || self.derive_caps.contains_empty_enum[target_lid as usize]
+                        || (self.m.layouts[target_lid as usize].flags & layout_flags::CONTAINS_STR)
+                            != 0
+                        || compute_wire_bytes(&self.m.layouts, target_lid).is_none()
+                    {
+                        self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromBytes forbids Str/StateMachine/empty enum L{target_lid}"));
+                    } else if forbid_state
+                        && (self.m.layouts[target_lid as usize].flags
+                            & layout_flags::CONTAINS_STATE_OR_SM)
+                            != 0
+                    {
+                        self.err_inst("E_JBC_HOTFIX_VIOLATION", &fname, pc, format!("Hotfix/async forbids LayoutFromBytes constructing state layout L{target_lid}"));
+                    } else {
+                        if let Some(at) = self.reg_ty(f, a, pc) {
+                            let is_u8_slice = matches!(
+                                at,
+                                RegTy::Slice(el)
+                                    if matches!(
+                                        self.m.layouts.get(el as usize).map(|l| &l.kind),
+                                        Some(LayoutKind::Int(crate::abi::IntWidth::U8))
+                                    )
+                            );
+                            if is_u8_slice {
+                                read_handles.push(a);
+                            } else {
+                                self.err_inst("E_JBC_TYPE_MISMATCH", &fname, pc, format!("LayoutFromBytes src must be Slice(U8), got {at:?}"));
+                            }
+                        }
+                        if self.expect_mut_result_str_of(f, dst, target_lid, pc, op) {
+                            read_handles.push(dst);
+                        }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
+                Opcode::StrConcat => {
+                    let (aux, dst, a, b) = dec_rrr(ins);
+                    if self.m.format_minor < 3 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrConcat requires JBC v0.3+");
+                    } else if aux != 0 {
+                        self.err_inst("E_JBC_INVALID_OPCODE", &fname, pc, "StrConcat aux must be 0");
+                    } else {
+                        if self.expect_reg_ty(f, a, RegTy::Str, pc) {
+                            read_handles.push(a);
+                        }
+                        if self.expect_reg_ty(f, b, RegTy::Str, pc) {
+                            read_handles.push(b);
+                        }
+                        if self.expect_reg_ty(f, dst, RegTy::Str, pc) {
+                            def_handles.push(dst);
+                        }
+                    }
+                    if let Some(n) = fallthrough {
+                        succs.push(n);
+                    }
+                }
 
                 // P6：跨函数调用、效应、返回与陷阱
                 Opcode::Call | Opcode::AwaitCall => {
@@ -3528,6 +3710,94 @@ impl<'a> Verifier<'a> {
             }
         } else {
             false
+        }
+    }
+
+    /// 核验 `dst` 为 `MutPtr(Result { ok_layout: target_lid, err_layout: Str })`。
+    fn expect_mut_result_str_of(
+        &mut self,
+        f: &JbcFunc,
+        dst: u16,
+        target_lid: LayoutId,
+        pc: usize,
+        op: Opcode,
+    ) -> bool {
+        let Some(dt) = self.reg_ty(f, dst, pc) else {
+            return false;
+        };
+        if dt.is_readonly_ptr() {
+            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, format!("{op:?} forbids readonly dst {dt:?}"));
+            return false;
+        }
+        let RegTy::MutPtr(res_lid) = dt else {
+            self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("{op:?} dst must be MutPtr(Result), got {dt:?}"));
+            return false;
+        };
+        match self.m.layouts.get(res_lid as usize).map(|l| &l.kind) {
+            Some(LayoutKind::Result {
+                ok_layout,
+                err_layout,
+                ..
+            }) if *ok_layout == target_lid
+                && matches!(
+                    self.m.layouts.get(*err_layout as usize).map(|l| &l.kind),
+                    Some(LayoutKind::Str)
+                ) =>
+            {
+                true
+            }
+            _ => {
+                self.err_inst(
+                    "E_JBC_TYPE_MISMATCH",
+                    &f.name,
+                    pc,
+                    format!("{op:?} dst L{res_lid} is not Result<L{target_lid}, Str>"),
+                );
+                false
+            }
+        }
+    }
+
+    /// 核验 `dst` 为 `MutPtr(Array<U8, exp_len>)`。
+    fn expect_mut_u8_array_of_len(
+        &mut self,
+        f: &JbcFunc,
+        dst: u16,
+        exp_len: u32,
+        pc: usize,
+        op: Opcode,
+    ) -> bool {
+        let Some(dt) = self.reg_ty(f, dst, pc) else {
+            return false;
+        };
+        if dt.is_readonly_ptr() {
+            self.err_inst("E_JBC_WRITE_THROUGH_READONLY", &f.name, pc, format!("{op:?} forbids readonly dst {dt:?}"));
+            return false;
+        }
+        let RegTy::MutPtr(arr_lid) = dt else {
+            self.err_inst("E_JBC_TYPE_MISMATCH", &f.name, pc, format!("{op:?} dst must be MutPtr(Array<U8, {exp_len}>), got {dt:?}"));
+            return false;
+        };
+        match self.m.layouts.get(arr_lid as usize).map(|l| &l.kind) {
+            Some(LayoutKind::Array {
+                elem_layout, cap, ..
+            }) if *cap == exp_len
+                && matches!(
+                    self.m.layouts.get(*elem_layout as usize).map(|l| &l.kind),
+                    Some(LayoutKind::Int(crate::abi::IntWidth::U8))
+                ) =>
+            {
+                true
+            }
+            _ => {
+                self.err_inst(
+                    "E_JBC_TYPE_MISMATCH",
+                    &f.name,
+                    pc,
+                    format!("{op:?} dst L{arr_lid} is not Array<U8, {exp_len}>"),
+                );
+                false
+            }
         }
     }
 

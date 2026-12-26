@@ -5,6 +5,7 @@
 //! `.jbc` 编解码器、6 阶段强制字节码校验器与 Tier-0 寄存器虚拟机。
 
 pub mod abi;
+pub mod derive_codec;
 pub mod diag;
 pub mod exe_pack;
 pub mod i18n;

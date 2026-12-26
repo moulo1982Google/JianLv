@@ -82,6 +82,9 @@ pub struct JitRtTable {
     pub restore_handler_mark: extern "C" fn(*mut JitVmCtx, u64) -> u32,
     /// 冷路径陷阱传播：若 `bridge.pending_trap` 为空则按 `ctx.trap_*` 物化最内层帧，再追加 `(fn_id, call_pc)` 帧。
     pub append_trap_frame: extern "C" fn(*mut JitVmCtx, u32, u32),
+    /// Step 3B (`.jbc` v0.3)：`@derive(Debug, Bytes, Json)` 与 `StrConcat` 单源 4 槽桥接（`op_aux = (op << 8) | aux`）。
+    pub derive_or_str_op:
+        extern "C" fn(*mut JitVmCtx, u32, u32, *const u64, *mut u64, u32) -> u32,
 }
 
 /// Tier-0 / Tier-1 / AOT 共享执行上下文（`#[repr(C)]`）。
@@ -256,7 +259,7 @@ mod tests {
         assert_eq!(offset_of!(JitVmCtx, suspend_pc) % 4, 0);
         assert_eq!(offset_of!(JitVmCtx, trap_aux0) % 8, 0);
         assert_eq!(offset_of!(JitVmCtx, trap_aux1) % 8, 0);
-        assert_eq!(size_of::<JitRtTable>(), 16 * size_of::<usize>());
+        assert_eq!(size_of::<JitRtTable>(), 17 * size_of::<usize>());
     }
 
     #[test]

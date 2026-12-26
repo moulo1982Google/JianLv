@@ -262,7 +262,7 @@ E_ENSURES_MOVED_PARAM.msg = 后置契约 `ensures` 引用了在函数体执行�
 
 # .jbc 字节码校验器诊断
 E_JBC_BAD_MAGIC.msg = 无效的 `.jbc` 文件魔数（期望 `JBC\0`）
-E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1 / 0.2）
+E_JBC_UNSUPPORTED_VERSION.msg = 不支持的 `.jbc` 字节码格式版本 {major}.{minor}（当前支持 0.1 / 0.2 / 0.3）
 E_JBC_TRUNCATED.msg = `.jbc` 字节码容器截断、段边界不合法或存在尾部冗余字节：{detail}
 E_JBC_BAD_CHECKSUM.msg = `.jbc` 负载 SHA-256 校验和不匹配，字节码可能已损坏或被篡改
 E_JBC_LIMIT_EXCEEDED.msg = `.jbc` 超出安全资源配额上限：{detail}

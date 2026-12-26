@@ -262,7 +262,7 @@ E_ENSURES_MOVED_PARAM.msg = postcondition `ensures` references parameter '{name}
 
 # .jbc Bytecode Verifier diagnostics
 E_JBC_BAD_MAGIC.msg = invalid `.jbc` magic header (expected `JBC\0`)
-E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1 / 0.2)
+E_JBC_UNSUPPORTED_VERSION.msg = unsupported `.jbc` format version {major}.{minor} (supported: 0.1 / 0.2 / 0.3)
 E_JBC_TRUNCATED.msg = truncated `.jbc` container, malformed section boundary, or trailing garbage: {detail}
 E_JBC_BAD_CHECKSUM.msg = `.jbc` payload SHA-256 checksum mismatch (bytecode corrupted or tampered)
 E_JBC_LIMIT_EXCEEDED.msg = `.jbc` exceeds security resource quota: {detail}

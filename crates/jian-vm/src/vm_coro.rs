@@ -130,6 +130,7 @@ impl VmCore {
         if let Some(inst) = slot.instance.take() {
             self.coro_pool_bytes_used = self.coro_pool_bytes_used.saturating_sub(inst.pool_bytes);
             self.in_flight_coros = self.in_flight_coros.saturating_sub(1);
+            self.reclaim_dynamic_strings_if_quiescent();
             true
         } else {
             false
@@ -338,10 +339,13 @@ impl VmCore {
         );
         if let Err(e) = push_res {
             self.swap_out_coro(&mut inst, saved_vm);
+            self.reclaim_dynamic_strings_if_quiescent();
             return Err(e);
         }
 
-        self.drive_coro(handle, inst, saved_vm, false, host, tier1)
+        let step = self.drive_coro(handle, inst, saved_vm, false, host, tier1);
+        self.reclaim_dynamic_strings_if_quiescent();
+        step
     }
 
     /// 用外部宿主回传结果唤醒挂起中的协程（支持挂载 Tier-1 分段恢复）。
@@ -391,10 +395,13 @@ impl VmCore {
 
         if let Err(e) = apply_res {
             self.swap_out_coro(&mut inst, saved_vm);
+            self.reclaim_dynamic_strings_if_quiescent();
             return Err(e);
         }
 
-        self.drive_coro(handle, inst, saved_vm, true, host, tier1)
+        let step = self.drive_coro(handle, inst, saved_vm, true, host, tier1);
+        self.reclaim_dynamic_strings_if_quiescent();
+        step
     }
 
     fn swap_in_coro(&mut self, inst: &mut CoroInstance) -> SavedVmBuffers {
