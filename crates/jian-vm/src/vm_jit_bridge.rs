@@ -928,7 +928,7 @@ impl VmCore {
                 if res_end > self.stack_mem.len() {
                     return Err(VmTrap::Unreachable);
                 }
-                let (sr, soff, slen) = decode_slice(args[1])?;
+                let (sr, slen, soff) = decode_slice(args[1])?;
                 let src_end = soff.checked_add(slen).ok_or(VmTrap::Unreachable)?;
 
                 let decode_res: Result<(), String> = if sr == crate::abi::REGION_COLD {

@@ -1,6 +1,6 @@
 //! 简律 (Jian) 编译器布局构建器（`LayoutBuilder`）与公开接口摘要（`export_abi_hash`）。
 
-use crate::ast::{Item, ModuleKind, Program, Visibility};
+use crate::ast::{Item, ModuleKind, Program, ReceiverKind, Visibility};
 use crate::layout::{
     align_up_u32, compute_cold_schema_hash, compute_cold_table_hash, compute_fields_layout,
     format_canonical_type_name, hash_layout_structural, hash_refinement, hash_str,
@@ -40,15 +40,87 @@ pub struct ExportedEffectAbi {
     pub methods: Vec<ExportedEffectMethodAbi>,
 }
 
-/// 依据规范排序的公开函数、公开效应与公开类型布局计算 `export_abi_hash`。
+/// 公开接口摘要用的特征方法签名描述（V3）。
+#[derive(Clone, Debug)]
+pub struct ExportedTraitMethodAbi {
+    pub name: String,
+    pub receiver: ReceiverKind,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub reads: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+/// 公开接口摘要用的公开特征描述（V3）。
+#[derive(Clone, Debug)]
+pub struct ExportedTraitAbi {
+    pub canonical_name: String,
+    pub assoc_types: Vec<String>,
+    pub methods: Vec<ExportedTraitMethodAbi>,
+}
+
+/// 公开接口摘要用的公开顶层常量描述（V3）。
+#[derive(Clone, Debug)]
+pub struct ExportedConstAbi {
+    pub canonical_name: String,
+    pub ty: Ty,
+    pub value_bytes: Option<Vec<u8>>,
+}
+
+/// 公开接口摘要用的公开关联 `impl` 描述（V3）。
+#[derive(Clone, Debug)]
+pub struct ExportedImplAbi {
+    pub trait_canonical_name: String,
+    pub target_ty: Ty,
+    pub is_derived: bool,
+    pub assoc_types: Vec<(String, Ty)>,
+    pub methods: Vec<ExportedTraitMethodAbi>,
+}
+
+/// Step 3B V3 公开接口扩展切片（`pub trait`、`pub const` 与关联公开 `impl`）。
+#[derive(Clone, Debug, Default)]
+pub struct ExportedAbiV3Extra {
+    pub pub_traits: Vec<ExportedTraitAbi>,
+    pub pub_consts: Vec<ExportedConstAbi>,
+    pub pub_impls: Vec<ExportedImplAbi>,
+}
+
+fn receiver_kind_tag(r: ReceiverKind) -> u8 {
+    match r {
+        ReceiverKind::None => 0,
+        ReceiverKind::RefSelf => 1,
+        ReceiverKind::MutSelf => 2,
+    }
+}
+
+fn hash_trait_method_abi(h: &mut Sha256, m: &ExportedTraitMethodAbi) {
+    hash_str(h, &m.name);
+    h.update(&[receiver_kind_tag(m.receiver)]);
+    h.update(&(m.params.len() as u32).to_le_bytes());
+    for p in &m.params {
+        hash_ty_signature(h, p);
+    }
+    hash_ty_signature(h, &m.ret);
+    h.update(&(m.reads.len() as u32).to_le_bytes());
+    for r in &m.reads {
+        hash_str(h, r);
+    }
+    h.update(&(m.effects.len() as u32).to_le_bytes());
+    for e in &m.effects {
+        hash_str(h, e);
+    }
+}
+
+/// 依据规范排序的公开函数、公开效应、公开类型布局与 V3 扩展（`pub trait`/`pub const`/公开关联 `impl`）计算 `export_abi_hash`。
 pub fn compute_export_abi_hash(
     pub_fns: &[ExportedFnAbi],
     pub_effects: &[ExportedEffectAbi],
     pub_type_layouts: &[(String, LayoutId)],
     layouts: &[TypeLayout],
+    extra: &ExportedAbiV3Extra,
 ) -> Result<[u8; 32], String> {
     let mut h = Sha256::new();
-    h.update(b"JIAN_EXPORT_ABI_V2\0");
+    h.update(b"JIAN_EXPORT_ABI_V3\0");
 
     let mut fns_sorted: Vec<&ExportedFnAbi> = pub_fns.iter().collect();
     fns_sorted.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
@@ -100,6 +172,80 @@ pub fn compute_export_abi_hash(
     for (name, lid) in tys_sorted {
         hash_str(&mut h, name);
         hash_layout_structural(&mut h, layouts, lid, &mut visiting)?;
+    }
+
+    // V3 扩展 1：排序后的 `pub trait`
+    let mut traits_sorted: Vec<&ExportedTraitAbi> = extra.pub_traits.iter().collect();
+    traits_sorted.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+    h.update(&(traits_sorted.len() as u32).to_le_bytes());
+    for t in traits_sorted {
+        hash_str(&mut h, &t.canonical_name);
+        let mut assocs: Vec<&str> = t.assoc_types.iter().map(String::as_str).collect();
+        assocs.sort();
+        h.update(&(assocs.len() as u32).to_le_bytes());
+        for a in assocs {
+            hash_str(&mut h, a);
+        }
+        let mut ms: Vec<&ExportedTraitMethodAbi> = t.methods.iter().collect();
+        ms.sort_by(|a, b| a.name.cmp(&b.name));
+        h.update(&(ms.len() as u32).to_le_bytes());
+        for m in ms {
+            hash_trait_method_abi(&mut h, m);
+        }
+    }
+
+    // V3 扩展 2：排序后的 `pub const`
+    let mut consts_sorted: Vec<&ExportedConstAbi> = extra.pub_consts.iter().collect();
+    consts_sorted.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+    h.update(&(consts_sorted.len() as u32).to_le_bytes());
+    for c in consts_sorted {
+        hash_str(&mut h, &c.canonical_name);
+        hash_ty_signature(&mut h, &c.ty);
+        match &c.value_bytes {
+            Some(bytes) => {
+                h.update(&[1u8]);
+                h.update(&(bytes.len() as u32).to_le_bytes());
+                h.update(bytes);
+            }
+            None => h.update(&[0u8]),
+        }
+    }
+
+    // V3 扩展 3：排序后的公开关联 `impl`
+    let mut impls_sorted: Vec<(String, String, &ExportedImplAbi)> = extra
+        .pub_impls
+        .iter()
+        .map(|im| {
+            (
+                im.trait_canonical_name.clone(),
+                im.target_ty.target_type_key(),
+                im,
+            )
+        })
+        .collect();
+    impls_sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    h.update(&(impls_sorted.len() as u32).to_le_bytes());
+    for (_, _, im) in impls_sorted {
+        hash_str(&mut h, &im.trait_canonical_name);
+        hash_ty_signature(&mut h, &im.target_ty);
+        h.update(&[u8::from(im.is_derived)]);
+        let mut assocs: Vec<(&str, &Ty)> = im
+            .assoc_types
+            .iter()
+            .map(|(k, t)| (k.as_str(), t))
+            .collect();
+        assocs.sort_by(|a, b| a.0.cmp(b.0));
+        h.update(&(assocs.len() as u32).to_le_bytes());
+        for (an, aty) in assocs {
+            hash_str(&mut h, an);
+            hash_ty_signature(&mut h, aty);
+        }
+        let mut ms: Vec<&ExportedTraitMethodAbi> = im.methods.iter().collect();
+        ms.sort_by(|a, b| a.name.cmp(&b.name));
+        h.update(&(ms.len() as u32).to_le_bytes());
+        for m in ms {
+            hash_trait_method_abi(&mut h, m);
+        }
     }
 
     Ok(h.finalize())
@@ -590,6 +736,7 @@ impl<'a> LayoutBuilder<'a> {
         let mut pub_fns = Vec::new();
         let mut pub_effects = Vec::new();
         let mut pub_types = Vec::new();
+        let mut extra = ExportedAbiV3Extra::default();
 
         for item in &prog.items {
             match item {
@@ -673,7 +820,84 @@ impl<'a> LayoutBuilder<'a> {
                         }
                     }
                 }
-                Item::Const(_) | Item::Trait(_) | Item::Impl(_) => {}
+                Item::Trait(t) => {
+                    if t.vis == Visibility::Pub {
+                        if let Some(td) = self.info.traits.get(&t.name) {
+                            let ms = td
+                                .methods
+                                .values()
+                                .map(|m| ExportedTraitMethodAbi {
+                                    name: m.name.clone(),
+                                    receiver: m.receiver,
+                                    params: m.params.clone(),
+                                    ret: m.ret_ty.clone(),
+                                    reads: m.reads.clone(),
+                                    effects: m.effects.clone(),
+                                })
+                                .collect();
+                            extra.pub_traits.push(ExportedTraitAbi {
+                                canonical_name: t.name.clone(),
+                                assoc_types: td.assoc_types.clone(),
+                                methods: ms,
+                            });
+                        }
+                    }
+                }
+                Item::Const(c) => {
+                    if c.vis == Visibility::Pub {
+                        extra.pub_consts.push(ExportedConstAbi {
+                            canonical_name: c.name.clone(),
+                            ty: Ty::Unit,
+                            value_bytes: None,
+                        });
+                    }
+                }
+                Item::Impl(_) => {}
+            }
+        }
+
+        // 收集关联公开类型或公开/内置特征的 `impl`（覆盖 `@derive` 与手写 `impl`）
+        let pub_type_names: HashSet<&str> = pub_types.iter().map(|(n, _)| n.as_str()).collect();
+        let pub_trait_names: HashSet<&str> = extra
+            .pub_traits
+            .iter()
+            .map(|t| t.canonical_name.as_str())
+            .collect();
+        for im in self.info.impls.values() {
+            let trait_pub = self
+                .info
+                .traits
+                .get(&im.trait_key)
+                .is_some_and(|td| td.is_builtin || pub_trait_names.contains(im.trait_key.as_str()));
+            let target_pub = match &im.target_ty {
+                Ty::Struct(k) | Ty::StateBlock(k) | Ty::Enum(k) | Ty::StateMachine(k) => {
+                    pub_type_names.contains(k.as_str())
+                }
+                _ => true,
+            };
+            if trait_pub || target_pub {
+                extra.pub_impls.push(ExportedImplAbi {
+                    trait_canonical_name: im.trait_key.clone(),
+                    target_ty: im.target_ty.clone(),
+                    is_derived: im.is_derived,
+                    assoc_types: im
+                        .assoc_types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    methods: im
+                        .methods
+                        .values()
+                        .map(|m| ExportedTraitMethodAbi {
+                            name: m.name.clone(),
+                            receiver: m.receiver,
+                            params: m.params.clone(),
+                            ret: m.ret_ty.clone(),
+                            reads: m.reads.clone(),
+                            effects: m.effects.clone(),
+                        })
+                        .collect(),
+                });
             }
         }
 
@@ -683,8 +907,13 @@ impl<'a> LayoutBuilder<'a> {
             ColdSchemaRole::DefinedColdState,
         )?;
         let cold_hash = compute_cold_table_hash(&cold_entries);
-        let export_hash =
-            compute_export_abi_hash(&pub_fns, &pub_effects, &pub_types, &self.layouts)?;
+        let export_hash = compute_export_abi_hash(
+            &pub_fns,
+            &pub_effects,
+            &pub_types,
+            &self.layouts,
+            &extra,
+        )?;
         Ok((cold_entries, cold_hash, export_hash))
     }
 
@@ -701,6 +930,10 @@ impl<'a> LayoutBuilder<'a> {
         let mut pub_fns = Vec::new();
         let mut pub_effects = Vec::new();
         let mut pub_types = Vec::new();
+        let mut extra = ExportedAbiV3Extra::default();
+        let mut scoped_mod_ids = HashSet::new();
+        let mut pub_type_keys = HashSet::new();
+        let mut pub_trait_keys = HashSet::new();
 
         // 按规范 `(pkg_name, bucket, mod_path)` 排序遍历模块保证与加载顺序及路径无关
         let mut mod_order: Vec<&ParsedModule> = modules.iter().collect();
@@ -712,6 +945,9 @@ impl<'a> LayoutBuilder<'a> {
 
         for pm in mod_order {
             let in_hotfix_pack_scope = hotfix_only_pkg_id.is_none_or(|pid| pm.pkg_id == pid);
+            if in_hotfix_pack_scope {
+                scoped_mod_ids.insert(pm.mod_id);
+            }
             for item in &pm.program.items {
                 let key = format!("{}{}", pm.key_prefix, item.name());
                 let cname = self.canonical_name_for(&key);
@@ -723,6 +959,7 @@ impl<'a> LayoutBuilder<'a> {
                             let lid = self.intern_ty(&Ty::StateBlock(key.clone()))?;
                             if sb.vis == Visibility::Pub && in_hotfix_pack_scope {
                                 pub_types.push((cname, lid));
+                                pub_type_keys.insert(key);
                             }
                         }
                     }
@@ -730,12 +967,14 @@ impl<'a> LayoutBuilder<'a> {
                         let lid = self.intern_ty(&Ty::Struct(key.clone()))?;
                         if s.vis == Visibility::Pub {
                             pub_types.push((cname, lid));
+                            pub_type_keys.insert(key);
                         }
                     }
                     Item::Enum(e) if in_hotfix_pack_scope => {
                         let lid = self.intern_ty(&Ty::Enum(key.clone()))?;
                         if e.vis == Visibility::Pub {
                             pub_types.push((cname, lid));
+                            pub_type_keys.insert(key);
                         }
                     }
                     Item::StateMachine(sm) if in_hotfix_pack_scope => {
@@ -744,6 +983,7 @@ impl<'a> LayoutBuilder<'a> {
                         let _ = self.intern_ty(&Ty::StateMachineError(key.clone()))?;
                         if sm.vis == Visibility::Pub {
                             pub_types.push((cname, lid));
+                            pub_type_keys.insert(key);
                         }
                     }
                     Item::Unit(u) if in_hotfix_pack_scope => {
@@ -811,8 +1051,86 @@ impl<'a> LayoutBuilder<'a> {
                             });
                         }
                     }
+                    Item::Trait(t) if in_hotfix_pack_scope && t.vis == Visibility::Pub => {
+                        if let Some(td) = self.info.traits.get(&key) {
+                            pub_trait_keys.insert(key.clone());
+                            let ms = td
+                                .methods
+                                .values()
+                                .map(|m| ExportedTraitMethodAbi {
+                                    name: m.name.clone(),
+                                    receiver: m.receiver,
+                                    params: m.params.iter().map(|t| self.canonicalize_ty(t)).collect(),
+                                    ret: self.canonicalize_ty(&m.ret_ty),
+                                    reads: m.reads.iter().map(|r| self.canonical_name_for(r)).collect(),
+                                    effects: m
+                                        .effects
+                                        .iter()
+                                        .map(|e| self.canonical_name_for(e))
+                                        .collect(),
+                                })
+                                .collect();
+                            extra.pub_traits.push(ExportedTraitAbi {
+                                canonical_name: cname,
+                                assoc_types: td.assoc_types.clone(),
+                                methods: ms,
+                            });
+                        }
+                    }
+                    Item::Const(c) if in_hotfix_pack_scope && c.vis == Visibility::Pub => {
+                        extra.pub_consts.push(ExportedConstAbi {
+                            canonical_name: cname,
+                            ty: Ty::Unit,
+                            value_bytes: None,
+                        });
+                    }
                     _ => {}
                 }
+            }
+        }
+
+        for im in self.info.impls.values() {
+            if !scoped_mod_ids.contains(&im.mod_id) {
+                continue;
+            }
+            let trait_pub = self
+                .info
+                .traits
+                .get(&im.trait_key)
+                .is_some_and(|td| td.is_builtin || pub_trait_keys.contains(&im.trait_key));
+            let target_pub = match &im.target_ty {
+                Ty::Struct(k) | Ty::StateBlock(k) | Ty::Enum(k) | Ty::StateMachine(k) => {
+                    pub_type_keys.contains(k)
+                }
+                _ => true,
+            };
+            if trait_pub || target_pub {
+                extra.pub_impls.push(ExportedImplAbi {
+                    trait_canonical_name: self.canonical_name_for(&im.trait_key),
+                    target_ty: self.canonicalize_ty(&im.target_ty),
+                    is_derived: im.is_derived,
+                    assoc_types: im
+                        .assoc_types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), self.canonicalize_ty(v)))
+                        .collect(),
+                    methods: im
+                        .methods
+                        .values()
+                        .map(|m| ExportedTraitMethodAbi {
+                            name: m.name.clone(),
+                            receiver: m.receiver,
+                            params: m.params.iter().map(|t| self.canonicalize_ty(t)).collect(),
+                            ret: self.canonicalize_ty(&m.ret_ty),
+                            reads: m.reads.iter().map(|r| self.canonical_name_for(r)).collect(),
+                            effects: m
+                                .effects
+                                .iter()
+                                .map(|e| self.canonical_name_for(e))
+                                .collect(),
+                        })
+                        .collect(),
+                });
             }
         }
 
@@ -824,8 +1142,13 @@ impl<'a> LayoutBuilder<'a> {
         let cold_entries =
             self.build_cold_entries(&defined_states, &required_states, fallback_role)?;
         let cold_hash = compute_cold_table_hash(&cold_entries);
-        let export_hash =
-            compute_export_abi_hash(&pub_fns, &pub_effects, &pub_types, &self.layouts)?;
+        let export_hash = compute_export_abi_hash(
+            &pub_fns,
+            &pub_effects,
+            &pub_types,
+            &self.layouts,
+            &extra,
+        )?;
         Ok((cold_entries, cold_hash, export_hash))
     }
 

@@ -102,6 +102,7 @@ pub fn check_program_with_info(file: &str, prog: &Program) -> (Vec<Diagnostic>, 
     c.collect_module_type_names(prog);
     c.collect_module_trait_sigs(prog);
     c.collect_module_sigs(0, prog);
+    c.collect_module_derives(0, prog);
     c.collect_module_impls(0, prog);
     c.validate_module_types_post_sigs(prog);
     c.check_module_bodies(prog);
@@ -559,6 +560,7 @@ impl Checker {
             }
         }
         self.collect_module_trait_names(prog);
+        self.collect_module_raw_derives(prog);
     }
 
     /// 阶段 1b：解析当前模块的 `struct`/`state`/`enum`/`state machine`/`effect`/`fn` 签名。
@@ -1411,7 +1413,7 @@ impl Checker {
         Self::merge_view_roots_after_branch(outer_env, active, branch_env, self.tables());
     }
 
-    fn emit_invalid_path_type_args(
+    pub(crate) fn emit_invalid_path_type_args(
         &mut self,
         type_name: &str,
         expected: &str,
@@ -1774,7 +1776,7 @@ impl Checker {
         }
     }
 
-    fn resolve_named_or_qualified_type(
+    pub(crate) fn resolve_named_or_qualified_type(
         &mut self,
         segments: &[String],
         range: Option<&(ScalarBound, ScalarBound)>,
@@ -2057,43 +2059,13 @@ impl Checker {
             }
             TypeRef::Array(elem, cap) => {
                 let csp = cap.span();
-                let cap_val = match cap {
-                    ConstCap::Lit(n, _) => *n,
-                    ConstCap::Path(..) => {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_CAPACITY",
-                                "E_INVALID_CAPACITY.msg",
-                                &self.file,
-                                csp,
-                            )
-                            .with_arg("kind", "Array")
-                            .with_arg("cap", cap.to_string())
-                            .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                        );
-                        return None;
-                    }
-                };
-                if cap_val == 0 || cap_val > MAX_CONTAINER_CAP as u128 {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_INVALID_CAPACITY",
-                            "E_INVALID_CAPACITY.msg",
-                            &self.file,
-                            csp,
-                        )
-                        .with_arg("kind", "Array")
-                        .with_arg("cap", cap_val.to_string())
-                        .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                    );
-                    return None;
-                }
+                let cap_val = self.resolve_const_cap(cap, "Array", MAX_CONTAINER_CAP)?;
                 let et = self.resolve_type(elem, csp, check_size)?;
                 self.check_no_view_escape(&et, csp);
                 if check_size {
                     self.check_container_elem_not_linear(&et, csp);
                 }
-                Ty::Array(Box::new(et), cap_val as usize)
+                Ty::Array(Box::new(et), cap_val)
             }
             TypeRef::Slice(elem) => {
                 let et = self.resolve_type(elem, fallback_span, check_size)?;
@@ -2104,79 +2076,18 @@ impl Checker {
                 Ty::Slice(Box::new(et))
             }
             TypeRef::FixedStr(cap) => {
-                let csp = cap.span();
-                let cap_val = match cap {
-                    ConstCap::Lit(n, _) => *n,
-                    ConstCap::Path(..) => {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_CAPACITY",
-                                "E_INVALID_CAPACITY.msg",
-                                &self.file,
-                                csp,
-                            )
-                            .with_arg("kind", "FixedStr")
-                            .with_arg("cap", cap.to_string())
-                            .with_arg("max", MAX_FIXED_STR_CAP.to_string()),
-                        );
-                        return None;
-                    }
-                };
-                if cap_val == 0 || cap_val > MAX_FIXED_STR_CAP as u128 {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_INVALID_CAPACITY",
-                            "E_INVALID_CAPACITY.msg",
-                            &self.file,
-                            csp,
-                        )
-                        .with_arg("kind", "FixedStr")
-                        .with_arg("cap", cap_val.to_string())
-                        .with_arg("max", MAX_FIXED_STR_CAP.to_string()),
-                    );
-                    return None;
-                }
-                Ty::FixedStr(cap_val as usize)
+                let cap_val = self.resolve_const_cap(cap, "FixedStr", MAX_FIXED_STR_CAP)?;
+                Ty::FixedStr(cap_val)
             }
             TypeRef::RingBuf(elem, cap) => {
                 let csp = cap.span();
-                let cap_val = match cap {
-                    ConstCap::Lit(n, _) => *n,
-                    ConstCap::Path(..) => {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_CAPACITY",
-                                "E_INVALID_CAPACITY.msg",
-                                &self.file,
-                                csp,
-                            )
-                            .with_arg("kind", "RingBuf")
-                            .with_arg("cap", cap.to_string())
-                            .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                        );
-                        return None;
-                    }
-                };
-                if cap_val == 0 || cap_val > MAX_CONTAINER_CAP as u128 {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_INVALID_CAPACITY",
-                            "E_INVALID_CAPACITY.msg",
-                            &self.file,
-                            csp,
-                        )
-                        .with_arg("kind", "RingBuf")
-                        .with_arg("cap", cap_val.to_string())
-                        .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                    );
-                    return None;
-                }
+                let cap_val = self.resolve_const_cap(cap, "RingBuf", MAX_CONTAINER_CAP)?;
                 let et = self.resolve_type(elem, csp, check_size)?;
                 self.check_no_view_escape(&et, csp);
                 if check_size {
                     self.check_container_elem_not_linear(&et, csp);
                 }
-                Ty::RingBuf(Box::new(et), cap_val as usize)
+                Ty::RingBuf(Box::new(et), cap_val)
             }
             TypeRef::StateView(inner, sp) => {
                 let it = self.resolve_type(inner, *sp, false)?;
@@ -4668,38 +4579,8 @@ impl Checker {
                 Some((arr_ty, vec![]))
             }
             ExprKind::ArrayRepeat { init, count } => {
-                let count_span = count.span();
-                let count_val = match count {
-                    ConstCap::Lit(n, _) => *n,
-                    ConstCap::Path(..) => {
-                        self.diags.push(
-                            Diagnostic::error_key(
-                                "E_INVALID_CAPACITY",
-                                "E_INVALID_CAPACITY.msg",
-                                &self.file,
-                                count_span,
-                            )
-                            .with_arg("kind", "Array")
-                            .with_arg("cap", count.to_string())
-                            .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                        );
-                        return None;
-                    }
-                };
-                if count_val == 0 || count_val > MAX_CONTAINER_CAP as u128 {
-                    self.diags.push(
-                        Diagnostic::error_key(
-                            "E_INVALID_CAPACITY",
-                            "E_INVALID_CAPACITY.msg",
-                            &self.file,
-                            count_span,
-                        )
-                        .with_arg("kind", "Array")
-                        .with_arg("cap", count_val.to_string())
-                        .with_arg("max", MAX_CONTAINER_CAP.to_string()),
-                    );
-                    return None;
-                }
+                let count_val = self.resolve_const_cap(count, "Array", MAX_CONTAINER_CAP)?;
+                self.info.resolved_const_caps.insert(expr.id, count_val);
                 let exp_elem = match expected {
                     Some(Ty::Array(et, _)) => Some(et.as_ref()),
                     _ => None,
@@ -4723,7 +4604,7 @@ impl Checker {
                         .with_arg("ty", self.fmt_ty(&final_et)),
                     );
                 }
-                let arr_ty = Ty::Array(Box::new(final_et), count_val as usize);
+                let arr_ty = Ty::Array(Box::new(final_et), count_val);
                 self.check_stack_size(&arr_ty, expr.span);
                 Some((arr_ty, vec![]))
             }
@@ -4976,9 +4857,8 @@ impl Checker {
                     None
                 }
             },
-            ExprKind::EmbedBytes { .. }
-            | ExprKind::EmbedStr { .. }
-            | ExprKind::Format { .. } => None,
+            ExprKind::Format { args } => self.check_format_expr(expr.id, args, expr.span, env, ctx),
+            ExprKind::EmbedBytes { .. } | ExprKind::EmbedStr { .. } => None,
         };
 
         if let Some((ref ty, _)) = res {
@@ -6261,6 +6141,9 @@ impl Checker {
         span: Span,
         expected: Option<&Ty>,
     ) -> ExprCheckRes {
+        if let Some(res) = self.try_check_bytes_len_path_value(expr_id, path, type_args, span) {
+            return res;
+        }
         if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
             let inner = if !type_args.is_empty() {
                 match type_args {

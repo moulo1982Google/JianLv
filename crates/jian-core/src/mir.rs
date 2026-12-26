@@ -3695,9 +3695,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::ArrayRepeat { init, count } => {
                 let n = match count {
                     ConstCap::Lit(n, _) => *n as u32,
-                    ConstCap::Path(..) => {
-                        return Err("unresolved const capacity in array repeat".to_string());
-                    }
+                    ConstCap::Path(..) => *self
+                        .mb
+                        .info
+                        .resolved_const_caps
+                        .get(&expr.id)
+                        .ok_or_else(|| "unresolved const capacity in array repeat".to_string())?
+                        as u32,
                 };
                 self.lower_array_repeat(init, n, &expr_ty, dst_slot, line)
             }
@@ -3708,11 +3712,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Block(blk) => self.lower_block(blk, dst_slot),
             ExprKind::Await { call } => self.lower_await(call, &expr_ty, dst_slot, line),
             ExprKind::With(w) => self.lower_with(expr.id, w, dst_slot, line),
+            ExprKind::Format { args } => self.lower_format_expr(expr.id, args, line),
             ExprKind::Range { .. }
             | ExprKind::EmbedBytes { .. }
-            | ExprKind::EmbedStr { .. }
-            | ExprKind::Format { .. } => {
-                Err("Step 3B expression lowering not yet enabled in Phase B".to_string())
+            | ExprKind::EmbedStr { .. } => {
+                Err("Step 3B expression lowering not yet enabled in Phase C".to_string())
             }
         }
     }
@@ -5465,6 +5469,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             let (dp, out_val) = self.resolve_target_ptr(dst_slot, olid, line);
             self.emit_ri(Opcode::InitVariant, 0, dp, 0, line);
             return Ok(out_val);
+        }
+
+        if let Some(ResolvedPathTarget::TypeBytesLen(target_ty)) =
+            self.mb.info.resolved_paths.get(&expr_id).cloned()
+        {
+            let lid = self.mb.lb.intern_ty(&target_ty)?;
+            let wire = crate::layout::compute_wire_bytes(&self.mb.lb.layouts, lid)
+                .ok_or_else(|| format!("unable to compute wire bytes for {target_ty}"))?
+                .max(1);
+            return Ok(self.emit_int_const(IntWidth::U64, wire as i128, line));
         }
 
         let (ekey, vname) = match self.mb.info.resolved_paths.get(&expr_id) {

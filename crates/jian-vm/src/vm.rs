@@ -1724,6 +1724,16 @@ impl VmCore {
         self.const_string_count
     }
 
+    /// 返回当前字符串池总长度（含只读常量池与运行期动态串，供常驻静默回收测试核验）。
+    pub fn string_pool_len(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// 返回当前动态字符串池占用字节数。
+    pub fn dynamic_str_bytes(&self) -> usize {
+        self.dynamic_str_bytes
+    }
+
     pub(crate) fn invoke_entry(
         &mut self,
         fn_id: u32,
@@ -5733,14 +5743,13 @@ impl FrameCtx<'_> {
             };
             (opt_lay.size as usize, payload_off as usize, cap as usize)
         };
-        let bytes = self
+        let str_len = self
             .vm
             .strings
             .get(h)
             .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?
-            .as_bytes()
-            .to_vec();
-        if bytes.len() > cap {
+            .len();
+        if str_len > cap {
             self.vm
                 .write_init_variant(dr, doff, opt_size, 1, 0)
                 .map_err(|t| self.wrap_trap(t, pc))
@@ -5752,12 +5761,32 @@ impl FrameCtx<'_> {
                 .checked_add(payload_off)
                 .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
             self.vm
-                .mem_write_copy(dr, fs_off, &(bytes.len() as u64).to_le_bytes())
+                .mem_write_copy(dr, fs_off, &(str_len as u64).to_le_bytes())
                 .map_err(|t| self.wrap_trap(t, pc))?;
-            if !bytes.is_empty() {
-                self.vm
-                    .mem_write_copy(dr, fs_off + 8, &bytes)
-                    .map_err(|t| self.wrap_trap(t, pc))?;
+            if str_len > 0 {
+                // `strings` 与 `stack_mem`/`cold_mem` 结构体字段天然不交，零堆拷贝写入 FixedStr
+                let data_off = fs_off
+                    .checked_add(8)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let data_end = data_off
+                    .checked_add(str_len)
+                    .ok_or_else(|| self.wrap_trap(VmTrap::Unreachable, pc))?;
+                let src_bytes = self.vm.strings[h].as_bytes();
+                match dr {
+                    REGION_STACK => {
+                        let Some(dst_slice) = self.vm.stack_mem.get_mut(data_off..data_end) else {
+                            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                        };
+                        dst_slice.copy_from_slice(src_bytes);
+                    }
+                    REGION_COLD => {
+                        let Some(dst_slice) = self.vm.cold_mem.get_mut(data_off..data_end) else {
+                            return Err(self.wrap_trap(VmTrap::Unreachable, pc));
+                        };
+                        dst_slice.copy_from_slice(src_bytes);
+                    }
+                    _ => return Err(self.wrap_trap(VmTrap::Unreachable, pc)),
+                }
             }
             Ok(())
         }

@@ -624,6 +624,12 @@ pub fn check_project_graph(graph: ResolvedGraph, opts: &ResolveOptions) -> Proje
         checker.switch_module(&pm.display_path, pm.scope.clone());
         checker.collect_module_sigs(pm.mod_id, &pm.program);
     }
+    // 6b-2b. 校验并注册所有模块 `@derive(...)` 白名单派生契约（先于用户 `impl` 以捕获重复实现）
+    for &mid in &ordered_mod_ids {
+        let pm = &parsed_modules[mid];
+        checker.switch_module(&pm.display_path, pm.scope.clone());
+        checker.collect_module_derives(pm.mod_id, &pm.program);
+    }
     // 6b-3. 收集并校验所有模块 `impl`（孤儿规则、Coherence、上限子集律）
     for &mid in &ordered_mod_ids {
         let pm = &parsed_modules[mid];

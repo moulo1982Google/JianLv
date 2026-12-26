@@ -11,7 +11,7 @@ use crate::mir::{
     ValKind,
 };
 use crate::types::{
-    ImplMethodInfo, IntWidth, IterMethodOp, IterPipeKind, ResolvedMethodTarget, Ty,
+    FormatArgMode, ImplMethodInfo, IntWidth, IterMethodOp, IterPipeKind, ResolvedMethodTarget, Ty,
 };
 
 /// 借用型容器迭代源（同步直接持只读指针；异步落帧槽防指针跨 `await` 存活）。
@@ -2160,6 +2160,78 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// 降级内建 `format("<tpl>", args...)`（`ConstStr` + `LayoutDebug(aux=1)` / 自定义 `Debug::debug_str` + `StrConcat`）。
+    pub(crate) fn lower_format_expr(
+        &mut self,
+        expr_id: usize,
+        args: &[Expr],
+        line: u32,
+    ) -> Result<MirVal, String> {
+        let plan = self
+            .mb
+            .info
+            .format_plans
+            .get(&expr_id)
+            .cloned()
+            .ok_or_else(|| format!("missing FormatPlan for expr #{expr_id}"))?;
+        let val_args = &args[1..];
+        let mut pieces: Vec<u16> = Vec::new();
+        for (i, lit) in plan.literals.iter().enumerate() {
+            if !lit.is_empty() {
+                let sid = self.mb.intern_str(lit);
+                let r = self.alloc_reg(RegTy::Str);
+                self.emit_ri(Opcode::ConstStr, 0, r, sid, line);
+                pieces.push(r);
+            }
+            if let Some(mode) = plan.args.get(i) {
+                let arg = &val_args[i];
+                let sr = match mode {
+                    FormatArgMode::LayoutDisplay(ty) => {
+                        let av = self.lower_expr_val(arg)?;
+                        if self.terminated {
+                            return Ok(MirVal::Unit);
+                        }
+                        let lid = self.mb.lb.intern_ty(ty)?;
+                        let src_r = self.prepare_derive_src_reg(av, ty, lid, line)?;
+                        let dst = self.alloc_reg(RegTy::Str);
+                        // aux = 1：Display 模式（顶层 Str / FixedStr 去引号直出）
+                        self.emit_rrr(Opcode::LayoutDebug, 1, dst, src_r, lid as u16, line);
+                        dst
+                    }
+                    FormatArgMode::CustomDebugCall { fn_key, target_ty } => {
+                        let out = self.lower_impl_method_call(
+                            fn_key,
+                            ReceiverKind::RefSelf,
+                            target_ty,
+                            Some(arg),
+                            &[],
+                            None,
+                            line,
+                        )?;
+                        if self.terminated {
+                            return Ok(MirVal::Unit);
+                        }
+                        self.expect_reg(out)?
+                    }
+                };
+                pieces.push(sr);
+            }
+        }
+        if pieces.is_empty() {
+            let sid = self.mb.intern_str("");
+            let r = self.alloc_reg(RegTy::Str);
+            self.emit_ri(Opcode::ConstStr, 0, r, sid, line);
+            return Ok(MirVal::Reg(r));
+        }
+        let mut acc = pieces[0];
+        for &p in &pieces[1..] {
+            let nxt = self.alloc_reg(RegTy::Str);
+            self.emit_rrr(Opcode::StrConcat, 0, nxt, acc, p, line);
+            acc = nxt;
+        }
+        Ok(MirVal::Reg(acc))
     }
 
     /// 降级 `for x in iter { body }`（覆盖借用型管道视图、拥有型一等值迭代器与用户 `impl Iterator` 结构体）。

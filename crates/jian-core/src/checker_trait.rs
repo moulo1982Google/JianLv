@@ -15,9 +15,10 @@ use crate::checker_pat::collect_read_var_ids_in_expr;
 use crate::checker_scope::{ItemMeta, ModuleScope, MoveState, SymKind, ViewKind};
 use crate::diag::{Diagnostic, Span};
 use crate::types::{
-    GenericFnDef, GenericFnParamDef, ImplDef, ImplMethodInfo, IntWidth, IterMethodOp, IterPipeKind,
-    MonoFnDecl, ResolvedMethodTarget, ResolvedPathTarget, TraitDef, TraitMethodDef, Ty, TypeInfo,
-    MAX_ITER_CHAIN_DEPTH, MAX_MONO_DEPTH, MAX_MONO_INSTANCES,
+    EnumVariantDefKind, FoldedConst, FormatArgMode, FormatPlan, GenericFnDef, GenericFnParamDef,
+    ImplDef, ImplMethodInfo, IntWidth, IterMethodOp, IterPipeKind, MonoFnDecl,
+    ResolvedMethodTarget, ResolvedPathTarget, TraitDef, TraitMethodDef, Ty, TypeInfo,
+    MAX_ITER_CHAIN_DEPTH, MAX_MONO_DEPTH, MAX_MONO_INSTANCES, MAX_STACK_TYPE_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,6 +27,9 @@ pub const BUILTIN_TRAIT_PKG_ID: usize = usize::MAX;
 
 /// 所有内置特征名称列表。
 pub const BUILTIN_TRAIT_NAMES: &[&str] = &["Iterator", "Eq", "Clone", "Debug", "Bytes", "Json"];
+
+/// 白名单允许的 5 个 `@derive(...)` 契约名。
+pub const DERIVE_WHITELIST: &[&str] = &["Eq", "Clone", "Debug", "Bytes", "Json"];
 
 /// 向 `TypeInfo` 预注册内置 6 大特征（`Iterator`/`Eq`/`Clone`/`Debug`/`Bytes`/`Json`）。
 pub fn register_builtin_traits(info: &mut TypeInfo) {
@@ -1594,25 +1598,25 @@ impl Checker {
             Ty::Str => trait_key != "Bytes",
             Ty::FixedStr(_) => true,
             Ty::Array(elem, _) => {
-                if trait_key == "Bytes" && elem.is_refined() {
+                if matches!(trait_key, "Bytes" | "Json") && elem.is_refined() {
                     return false;
                 }
                 self.type_implements_trait(trait_key, elem)
             }
             Ty::RingBuf(elem, _) => {
-                if trait_key == "Bytes" && elem.is_refined() {
+                if matches!(trait_key, "Bytes" | "Json") && elem.is_refined() {
                     return false;
                 }
                 self.type_implements_trait(trait_key, elem)
             }
             Ty::Option(inner) => {
-                if trait_key == "Bytes" && inner.is_refined() {
+                if matches!(trait_key, "Bytes" | "Json") && inner.is_refined() {
                     return false;
                 }
                 self.type_implements_trait(trait_key, inner)
             }
             Ty::Result(ok, err) => {
-                if trait_key == "Bytes" && (ok.is_refined() || err.is_refined()) {
+                if matches!(trait_key, "Bytes" | "Json") && (ok.is_refined() || err.is_refined()) {
                     return false;
                 }
                 self.type_implements_trait(trait_key, ok)
@@ -1670,6 +1674,17 @@ impl Checker {
         if let Some(im) = self.info.impls.get(&(trait_key.to_string(), tkey)) {
             if let Some(aty) = im.assoc_types.get(assoc) {
                 return Some(aty.clone());
+            }
+        }
+        if trait_key == "Bytes" && assoc == "Encoded" && self.builtin_type_auto_satisfies("Bytes", &base) {
+            if let Some(w) = self.static_wire_bytes_for_ty(&base) {
+                return Some(Ty::Array(
+                    Box::new(Ty::Int {
+                        width: IntWidth::U8,
+                        range: None,
+                    }),
+                    w.max(1),
+                ));
             }
         }
         None
@@ -1762,16 +1777,27 @@ impl Checker {
                     if via_state_view && mi.receiver != ReceiverKind::RefSelf {
                         continue;
                     }
-                    out.push(TraitMethodCandidate::UserOrDerivedImpl {
-                        trait_key: tk.clone(),
-                        fn_key: mi.fn_key.clone(),
-                        receiver: mi.receiver,
-                        target_ty: eff_ty.clone(),
-                        params: mi.params.clone(),
-                        ret_ty: mi.ret_ty.clone(),
-                        reads: mi.reads.clone(),
-                        effects: mi.effects.clone(),
-                    });
+                    if im.is_derived {
+                        out.push(TraitMethodCandidate::BuiltinAuto {
+                            trait_key: tk.clone(),
+                            method_name: method.to_string(),
+                            receiver: mi.receiver,
+                            target_ty: eff_ty.clone(),
+                            params: mi.params.clone(),
+                            ret_ty: mi.ret_ty.clone(),
+                        });
+                    } else {
+                        out.push(TraitMethodCandidate::UserOrDerivedImpl {
+                            trait_key: tk.clone(),
+                            fn_key: mi.fn_key.clone(),
+                            receiver: mi.receiver,
+                            target_ty: eff_ty.clone(),
+                            params: mi.params.clone(),
+                            ret_ty: mi.ret_ty.clone(),
+                            reads: mi.reads.clone(),
+                            effects: mi.effects.clone(),
+                        });
+                    }
                     continue;
                 }
             }
@@ -1862,8 +1888,17 @@ impl Checker {
         None
     }
 
-    /// 静态估算类型的确定性小端定长字节数（供内置 `Bytes` 契约推导 `Encoded = Array<U8, N>` 与 `T::BYTES_LEN`）。
+    /// 静态估算类型的确定性小端定长字节数（带环保护，供内置 `Bytes` 契约推导 `Encoded = Array<U8, N>` 与 `T::BYTES_LEN`）。
     pub(crate) fn static_wire_bytes_for_ty(&self, ty: &Ty) -> Option<usize> {
+        let mut visiting = HashSet::new();
+        self.static_wire_bytes_for_ty_rec(ty, &mut visiting)
+    }
+
+    fn static_wire_bytes_for_ty_rec(
+        &self,
+        ty: &Ty,
+        visiting: &mut HashSet<String>,
+    ) -> Option<usize> {
         let base = ty.strip_refinement();
         match &base {
             Ty::Unit => Some(0),
@@ -1871,61 +1906,1083 @@ impl Checker {
             Ty::Int { width, .. } => Some(width.byte_size()),
             Ty::Fixed { .. } | Ty::Bps { .. } => Some(8),
             Ty::FixedStr(n) => Some(4 + *n),
-            Ty::Array(elem, n) => self.static_wire_bytes_for_ty(elem)?.checked_mul(*n),
+            Ty::Array(elem, n) => self
+                .static_wire_bytes_for_ty_rec(elem, visiting)?
+                .checked_mul(*n),
             Ty::RingBuf(elem, n) => self
-                .static_wire_bytes_for_ty(elem)?
+                .static_wire_bytes_for_ty_rec(elem, visiting)?
                 .checked_mul(*n)?
                 .checked_add(4),
-            Ty::Option(inner) => self.static_wire_bytes_for_ty(inner)?.checked_add(1),
+            Ty::Option(inner) => self
+                .static_wire_bytes_for_ty_rec(inner, visiting)?
+                .checked_add(1),
             Ty::Result(ok, err) => {
-                let a = self.static_wire_bytes_for_ty(ok)?;
-                let b = self.static_wire_bytes_for_ty(err)?;
+                let a = self.static_wire_bytes_for_ty_rec(ok, visiting)?;
+                let b = self.static_wire_bytes_for_ty_rec(err, visiting)?;
                 a.max(b).checked_add(1)
             }
             Ty::Struct(k) => {
-                let sd = self.info.structs.get(k)?;
-                let mut sum = 0usize;
-                for (_, ft) in &sd.fields {
-                    sum = sum.checked_add(self.static_wire_bytes_for_ty(ft)?)?;
-                }
-                Some(sum)
-            }
-            Ty::StateBlock(k) => {
-                let sb = self.info.state_blocks.get(k)?;
-                let mut sum = 0usize;
-                for (_, ft) in &sb.fields {
-                    sum = sum.checked_add(self.static_wire_bytes_for_ty(ft)?)?;
-                }
-                Some(sum)
-            }
-            Ty::Enum(k) => {
-                let ed = self.info.enums.get(k)?;
-                if ed.variants.is_empty() {
+                if !visiting.insert(k.clone()) {
                     return None;
                 }
-                let tag_bytes = crate::types::sum_tag_bytes(ed.variants.len());
-                let mut max_p = 0usize;
-                for v in &ed.variants {
-                    let mut p = 0usize;
-                    match &v.kind {
-                        crate::types::EnumVariantDefKind::Unit => {}
-                        crate::types::EnumVariantDefKind::Tuple(ts) => {
-                            for t in ts {
-                                p = p.checked_add(self.static_wire_bytes_for_ty(t)?)?;
-                            }
-                        }
-                        crate::types::EnumVariantDefKind::Struct(fs) => {
-                            for (_, t) in fs {
-                                p = p.checked_add(self.static_wire_bytes_for_ty(t)?)?;
-                            }
-                        }
+                let res = (|| {
+                    let sd = self.info.structs.get(k)?;
+                    let mut sum = 0usize;
+                    for (_, ft) in &sd.fields {
+                        sum = sum.checked_add(self.static_wire_bytes_for_ty_rec(ft, visiting)?)?;
                     }
-                    max_p = max_p.max(p);
+                    Some(sum)
+                })();
+                visiting.remove(k);
+                res
+            }
+            Ty::StateBlock(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
                 }
-                tag_bytes.checked_add(max_p)
+                let res = (|| {
+                    let sb = self.info.state_blocks.get(k)?;
+                    let mut sum = 0usize;
+                    for (_, ft) in &sb.fields {
+                        sum = sum.checked_add(self.static_wire_bytes_for_ty_rec(ft, visiting)?)?;
+                    }
+                    Some(sum)
+                })();
+                visiting.remove(k);
+                res
+            }
+            Ty::Enum(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let res = (|| {
+                    let ed = self.info.enums.get(k)?;
+                    if ed.variants.is_empty() {
+                        return None;
+                    }
+                    let tag_bytes = crate::types::sum_tag_bytes(ed.variants.len());
+                    let mut max_p = 0usize;
+                    for v in &ed.variants {
+                        let mut p = 0usize;
+                        match &v.kind {
+                            EnumVariantDefKind::Unit => {}
+                            EnumVariantDefKind::Tuple(ts) => {
+                                for t in ts {
+                                    p = p.checked_add(
+                                        self.static_wire_bytes_for_ty_rec(t, visiting)?,
+                                    )?;
+                                }
+                            }
+                            EnumVariantDefKind::Struct(fs) => {
+                                for (_, t) in fs {
+                                    p = p.checked_add(
+                                        self.static_wire_bytes_for_ty_rec(t, visiting)?,
+                                    )?;
+                                }
+                            }
+                        }
+                        max_p = max_p.max(p);
+                    }
+                    tag_bytes.checked_add(max_p)
+                })();
+                visiting.remove(k);
+                res
             }
             _ => None,
         }
+    }
+
+    // ==================== 支柱 3：@derive 白名单准入、T::BYTES_LEN 与 format(...) ====================
+
+    /// 阶段 1a 末尾预记录所有类型声明上的 `@derive(...)`（立即校验未知项与重复项，便于字段解析期预知 `T::BYTES_LEN`）。
+    pub(crate) fn collect_module_raw_derives(&mut self, prog: &Program) {
+        for item in &prog.items {
+            let (name, derives) = match item {
+                Item::Struct(s) => (&s.name, &s.derives),
+                Item::StateBlock(sb) => (&sb.name, &sb.derives),
+                Item::Enum(e) => (&e.name, &e.derives),
+                Item::StateMachine(sm) => (&sm.name, &sm.derives),
+                _ => continue,
+            };
+            if derives.is_empty() {
+                continue;
+            }
+            let key = self.scope.canonicalize_local(name);
+            let mut seen = HashSet::new();
+            for attr in derives {
+                for di in &attr.items {
+                    if !DERIVE_WHITELIST.contains(&di.name.as_str()) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DERIVE_UNKNOWN",
+                                "E_DERIVE_UNKNOWN.msg",
+                                &self.file,
+                                di.span,
+                            )
+                            .with_arg("name", &di.name),
+                        );
+                        continue;
+                    }
+                    if !seen.insert(di.name.clone()) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_DERIVE_DUPLICATE",
+                                "E_DERIVE_DUPLICATE.msg",
+                                &self.file,
+                                di.span,
+                            )
+                            .with_arg("name", &di.name),
+                        );
+                        continue;
+                    }
+                    self.info
+                        .derived_traits
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(di.name.clone());
+                }
+            }
+        }
+    }
+
+    /// 阶段 1b-2b：在类型字段全部就绪后、用户 `impl` 之前校验 `@derive(...)` 递归准入矩阵并注册派生 `ImplDef`。
+    pub(crate) fn collect_module_derives(&mut self, mod_id: usize, prog: &Program) {
+        for item in &prog.items {
+            let (name, target_ty, derives, is_sm, is_empty_enum) = match item {
+                Item::Struct(s) => {
+                    let key = self.scope.canonicalize_local(&s.name);
+                    (&s.name, Ty::Struct(key), &s.derives, false, false)
+                }
+                Item::StateBlock(sb) => {
+                    let key = self.scope.canonicalize_local(&sb.name);
+                    (&sb.name, Ty::StateBlock(key), &sb.derives, false, false)
+                }
+                Item::Enum(e) => {
+                    let key = self.scope.canonicalize_local(&e.name);
+                    let empty = self
+                        .info
+                        .enums
+                        .get(&key)
+                        .is_some_and(|ed| ed.variants.is_empty());
+                    (&e.name, Ty::Enum(key), &e.derives, false, empty)
+                }
+                Item::StateMachine(sm) => {
+                    let key = self.scope.canonicalize_local(&sm.name);
+                    (&sm.name, Ty::StateMachine(key), &sm.derives, true, false)
+                }
+                _ => continue,
+            };
+            if derives.is_empty() {
+                continue;
+            }
+            let target_key = target_ty.target_type_key();
+            let disp_target = name.clone();
+            let mut processed = HashSet::new();
+            for attr in derives {
+                for di in &attr.items {
+                    if !DERIVE_WHITELIST.contains(&di.name.as_str())
+                        || !processed.insert(di.name.clone())
+                    {
+                        continue;
+                    }
+                    let ok = match di.name.as_str() {
+                        "Eq" => self.validate_derive_eq(&disp_target, &target_ty, di.span),
+                        "Clone" => {
+                            self.validate_derive_clone(&disp_target, &target_ty, is_sm, di.span)
+                        }
+                        "Debug" => true,
+                        "Bytes" => self.validate_derive_bytes(
+                            &disp_target,
+                            &target_ty,
+                            is_sm,
+                            is_empty_enum,
+                            di.span,
+                        ),
+                        "Json" => self.validate_derive_json(
+                            &disp_target,
+                            &target_ty,
+                            is_sm,
+                            is_empty_enum,
+                            di.span,
+                        ),
+                        _ => false,
+                    };
+                    if !ok {
+                        if let Some(set) = self.info.derived_traits.get_mut(&target_key) {
+                            set.remove(&di.name);
+                        }
+                        continue;
+                    }
+                    self.register_derived_impl(&di.name, &target_ty, mod_id);
+                }
+            }
+        }
+    }
+
+    fn validate_derive_eq(&mut self, disp_target: &str, target_ty: &Ty, span: Span) -> bool {
+        let mut visiting = HashSet::new();
+        if let Some(bad) = self.find_view_or_slice_field(target_ty, &mut visiting) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Eq")
+                .with_arg("detail", format!("contains non-equatable view/slice field '{bad}'")),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn validate_derive_clone(
+        &mut self,
+        disp_target: &str,
+        target_ty: &Ty,
+        is_sm: bool,
+        span: Span,
+    ) -> bool {
+        if is_sm || target_ty.ownership_kind(self.tables()).is_linear() {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Clone")
+                .with_arg("detail", "MoveLinear / state machine types cannot derive Clone"),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn validate_derive_bytes(
+        &mut self,
+        disp_target: &str,
+        target_ty: &Ty,
+        is_sm: bool,
+        is_empty_enum: bool,
+        span: Span,
+    ) -> bool {
+        if is_sm || target_ty.ownership_kind(self.tables()).is_linear() {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Bytes")
+                .with_arg("detail", "MoveLinear / state machine types cannot derive Bytes"),
+            );
+            return false;
+        }
+        if is_empty_enum {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Bytes")
+                .with_arg("detail", "0-variant empty enum cannot derive Bytes"),
+            );
+            return false;
+        }
+        let mut visiting = HashSet::new();
+        if let Some((fld, fty, reason)) =
+            self.check_bytes_fields_rec(target_ty, false, &mut visiting)
+        {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_BYTES_UNSUPPORTED_FIELD",
+                    "E_DERIVE_BYTES_UNSUPPORTED_FIELD.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("field", fld)
+                .with_arg("ty", self.fmt_ty(&fty))
+                .with_arg("detail", reason),
+            );
+            return false;
+        }
+        let Some(wire) = self.static_wire_bytes_for_ty(target_ty) else {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Bytes")
+                .with_arg("detail", "unable to compute fixed wire byte length"),
+            );
+            return false;
+        };
+        let encoded_len = wire.max(1);
+        if encoded_len > MAX_STACK_TYPE_BYTES {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Bytes")
+                .with_arg(
+                    "detail",
+                    format!(
+                        "encoded size {encoded_len} exceeds stack limit {MAX_STACK_TYPE_BYTES}"
+                    ),
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn validate_derive_json(
+        &mut self,
+        disp_target: &str,
+        target_ty: &Ty,
+        is_sm: bool,
+        is_empty_enum: bool,
+        span: Span,
+    ) -> bool {
+        if is_sm || target_ty.ownership_kind(self.tables()).is_linear() {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Json")
+                .with_arg("detail", "MoveLinear / state machine types cannot derive Json"),
+            );
+            return false;
+        }
+        if is_empty_enum {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Json")
+                .with_arg("detail", "0-variant empty enum cannot derive Json"),
+            );
+            return false;
+        }
+        let mut visiting = HashSet::new();
+        if let Some(reason) = self.check_json_fields_rec(target_ty, false, &mut visiting) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_DERIVE_UNSUPPORTED_TARGET",
+                    "E_DERIVE_UNSUPPORTED_TARGET.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("target", disp_target)
+                .with_arg("derive", "Json")
+                .with_arg("detail", reason),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn find_view_or_slice_field(&self, ty: &Ty, visiting: &mut HashSet<String>) -> Option<String> {
+        match ty.strip_refinement() {
+            Ty::StateView(_) | Ty::Slice(_) => Some(self.fmt_ty(ty)),
+            Ty::Array(e, _) | Ty::RingBuf(e, _) | Ty::Option(e) => {
+                self.find_view_or_slice_field(&e, visiting)
+            }
+            Ty::Result(a, b) => self
+                .find_view_or_slice_field(&a, visiting)
+                .or_else(|| self.find_view_or_slice_field(&b, visiting)),
+            Ty::Struct(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.structs.get(&k).and_then(|sd| {
+                    sd.fields
+                        .iter()
+                        .find_map(|(fnm, ft)| self.find_view_or_slice_field(ft, visiting).map(|_| fnm.clone()))
+                });
+                visiting.remove(&k);
+                out
+            }
+            Ty::StateBlock(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.state_blocks.get(&k).and_then(|sb| {
+                    sb.fields
+                        .iter()
+                        .find_map(|(fnm, ft)| self.find_view_or_slice_field(ft, visiting).map(|_| fnm.clone()))
+                });
+                visiting.remove(&k);
+                out
+            }
+            Ty::Enum(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.enums.get(&k).and_then(|ed| {
+                    ed.variants.iter().find_map(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => None,
+                        EnumVariantDefKind::Tuple(ts) => ts
+                            .iter()
+                            .find_map(|t| self.find_view_or_slice_field(t, visiting))
+                            .map(|_| v.name.clone()),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .find_map(|(fnm, ft)| {
+                                self.find_view_or_slice_field(ft, visiting)
+                                    .map(|_| format!("{}::{fnm}", v.name))
+                            }),
+                    })
+                });
+                visiting.remove(&k);
+                out
+            }
+            _ => None,
+        }
+    }
+
+    /// 递归检查 `@derive(Bytes)` 的字段合法性（返回 `Some((字段路径, 字段类型, 原因))`）。
+    fn check_bytes_fields_rec(
+        &self,
+        ty: &Ty,
+        in_container: bool,
+        visiting: &mut HashSet<String>,
+    ) -> Option<(String, Ty, String)> {
+        if in_container && ty.is_refined() {
+            return Some((
+                "<elem>".to_string(),
+                ty.clone(),
+                "refined scalar nested inside container is unsupported in @derive(Bytes)"
+                    .to_string(),
+            ));
+        }
+        match ty.strip_refinement() {
+            Ty::Unit
+            | Ty::Bool
+            | Ty::Int { .. }
+            | Ty::Fixed { .. }
+            | Ty::Bps { .. }
+            | Ty::FixedStr(_) => None,
+            Ty::Str => Some((
+                "<str>".to_string(),
+                Ty::Str,
+                "variable-length `Str` is forbidden in fixed-length @derive(Bytes); use `FixedStr<N>`"
+                    .to_string(),
+            )),
+            Ty::StateView(_) | Ty::Slice(_) => Some((
+                "<view>".to_string(),
+                ty.clone(),
+                "borrowed view/slice cannot be serialized".to_string(),
+            )),
+            Ty::StateMachine(_)
+            | Ty::StateMachineEvent(_)
+            | Ty::StateMachineError(_) => Some((
+                "<sm>".to_string(),
+                ty.clone(),
+                "state machine cannot be serialized in @derive(Bytes)".to_string(),
+            )),
+            Ty::Array(e, _) | Ty::RingBuf(e, _) | Ty::Option(e) => {
+                self.check_bytes_fields_rec(&e, true, visiting)
+            }
+            Ty::Result(a, b) => self
+                .check_bytes_fields_rec(&a, true, visiting)
+                .or_else(|| self.check_bytes_fields_rec(&b, true, visiting)),
+            Ty::Struct(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.structs.get(&k).and_then(|sd| {
+                    sd.fields.iter().find_map(|(fnm, ft)| {
+                        self.check_bytes_fields_rec(ft, false, visiting)
+                            .map(|(_, bad_ty, reason)| (fnm.clone(), bad_ty, reason))
+                    })
+                });
+                visiting.remove(&k);
+                out
+            }
+            Ty::StateBlock(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.state_blocks.get(&k).and_then(|sb| {
+                    sb.fields.iter().find_map(|(fnm, ft)| {
+                        self.check_bytes_fields_rec(ft, false, visiting)
+                            .map(|(_, bad_ty, reason)| (fnm.clone(), bad_ty, reason))
+                    })
+                });
+                visiting.remove(&k);
+                out
+            }
+            Ty::Enum(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.enums.get(&k).and_then(|ed| {
+                    if ed.variants.is_empty() {
+                        return Some((
+                            k.clone(),
+                            Ty::Enum(k.clone()),
+                            "nested 0-variant empty enum cannot be serialized".to_string(),
+                        ));
+                    }
+                    ed.variants.iter().find_map(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => None,
+                        EnumVariantDefKind::Tuple(ts) => ts.iter().enumerate().find_map(|(i, t)| {
+                            self.check_bytes_fields_rec(t, false, visiting)
+                                .map(|(_, bad_ty, reason)| (format!("{}#{i}", v.name), bad_ty, reason))
+                        }),
+                        EnumVariantDefKind::Struct(fs) => fs.iter().find_map(|(fnm, ft)| {
+                            self.check_bytes_fields_rec(ft, false, visiting)
+                                .map(|(_, bad_ty, reason)| {
+                                    (format!("{}::{fnm}", v.name), bad_ty, reason)
+                                })
+                        }),
+                    })
+                });
+                visiting.remove(&k);
+                out
+            }
+            other => Some((
+                "<field>".to_string(),
+                other,
+                "type unsupported in @derive(Bytes)".to_string(),
+            )),
+        }
+    }
+
+    /// 递归检查 `@derive(Json)` 的字段合法性（禁空枚举、状态机与容器内嵌精化）。
+    fn check_json_fields_rec(
+        &self,
+        ty: &Ty,
+        in_container: bool,
+        visiting: &mut HashSet<String>,
+    ) -> Option<String> {
+        if in_container && ty.is_refined() {
+            return Some(format!(
+                "refined scalar '{}' nested inside container is unsupported in @derive(Json)",
+                self.fmt_ty(ty)
+            ));
+        }
+        match ty.strip_refinement() {
+            Ty::Unit
+            | Ty::Bool
+            | Ty::Int { .. }
+            | Ty::Fixed { .. }
+            | Ty::Bps { .. }
+            | Ty::Str
+            | Ty::FixedStr(_) => None,
+            Ty::StateView(_) | Ty::Slice(_) => {
+                Some("borrowed view/slice cannot be serialized in @derive(Json)".to_string())
+            }
+            Ty::StateMachine(_)
+            | Ty::StateMachineEvent(_)
+            | Ty::StateMachineError(_) => {
+                Some("state machine cannot be serialized in @derive(Json)".to_string())
+            }
+            Ty::Array(e, _) | Ty::RingBuf(e, _) | Ty::Option(e) => {
+                self.check_json_fields_rec(&e, true, visiting)
+            }
+            Ty::Result(a, b) => self
+                .check_json_fields_rec(&a, true, visiting)
+                .or_else(|| self.check_json_fields_rec(&b, true, visiting)),
+            Ty::Struct(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.structs.get(&k).and_then(|sd| {
+                    sd.fields
+                        .iter()
+                        .find_map(|(_, ft)| self.check_json_fields_rec(ft, false, visiting))
+                });
+                visiting.remove(&k);
+                out
+            }
+            Ty::StateBlock(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.state_blocks.get(&k).and_then(|sb| {
+                    sb.fields
+                        .iter()
+                        .find_map(|(_, ft)| self.check_json_fields_rec(ft, false, visiting))
+                });
+                visiting.remove(&k);
+                out
+            }
+            Ty::Enum(k) => {
+                if !visiting.insert(k.clone()) {
+                    return None;
+                }
+                let out = self.info.enums.get(&k).and_then(|ed| {
+                    if ed.variants.is_empty() {
+                        return Some(format!("nested 0-variant empty enum '{k}' cannot derive Json"));
+                    }
+                    ed.variants.iter().find_map(|v| match &v.kind {
+                        EnumVariantDefKind::Unit => None,
+                        EnumVariantDefKind::Tuple(ts) => ts
+                            .iter()
+                            .find_map(|t| self.check_json_fields_rec(t, false, visiting)),
+                        EnumVariantDefKind::Struct(fs) => fs
+                            .iter()
+                            .find_map(|(_, ft)| self.check_json_fields_rec(ft, false, visiting)),
+                    })
+                });
+                visiting.remove(&k);
+                out
+            }
+            other => Some(format!(
+                "type '{}' unsupported in @derive(Json)",
+                self.fmt_ty(&other)
+            )),
+        }
+    }
+
+    /// 向 `self.info.impls` 登记单个 `@derive` 自动生成的 `ImplDef`（`is_derived = true`）。
+    fn register_derived_impl(&mut self, trait_name: &str, target_ty: &Ty, mod_id: usize) {
+        let Some(td) = self.info.traits.get(trait_name).cloned() else {
+            return;
+        };
+        let target_key = target_ty.target_type_key();
+        let mut assoc_types = BTreeMap::new();
+        if trait_name == "Bytes" {
+            let wire = self.static_wire_bytes_for_ty(target_ty).unwrap_or(1).max(1);
+            assoc_types.insert(
+                "Encoded".to_string(),
+                Ty::Array(
+                    Box::new(Ty::Int {
+                        width: IntWidth::U8,
+                        range: None,
+                    }),
+                    wire,
+                ),
+            );
+        }
+        let empty_tp = HashMap::new();
+        let empty_ap = HashMap::new();
+        let mut methods = BTreeMap::new();
+        for (mname, msig) in &td.methods {
+            let params = msig
+                .params
+                .iter()
+                .map(|p| subst_ty(p, Some(target_ty), Some(&assoc_types), &empty_tp, &empty_ap))
+                .collect();
+            let ret_ty = subst_ty(
+                &msig.ret_ty,
+                Some(target_ty),
+                Some(&assoc_types),
+                &empty_tp,
+                &empty_ap,
+            );
+            methods.insert(
+                mname.clone(),
+                ImplMethodInfo {
+                    fn_key: format!("__derive__{trait_name}__{target_key}__{mname}"),
+                    name: mname.clone(),
+                    receiver: msig.receiver,
+                    params,
+                    ret_ty,
+                    reads: Vec::new(),
+                    effects: Vec::new(),
+                },
+            );
+        }
+        self.info.impls.insert(
+            (trait_name.to_string(), target_key.clone()),
+            ImplDef {
+                trait_key: trait_name.to_string(),
+                target_ty: target_ty.clone(),
+                target_key,
+                pkg_id: self.scope.pkg_id,
+                mod_id,
+                module_kind: self.scope.module_kind,
+                is_derived: true,
+                assoc_types,
+                methods,
+                ast_loc: None,
+            },
+        );
+    }
+
+    /// 解析容器容量或数组重复计数 `ConstCap`（支持整数字面量与 `T::BYTES_LEN` / `alias::T::BYTES_LEN`）。
+    pub(crate) fn resolve_const_cap(
+        &mut self,
+        cap: &ConstCap,
+        kind: &str,
+        max_cap: usize,
+    ) -> Option<usize> {
+        let csp = cap.span();
+        let cap_val: u128 = match cap {
+            ConstCap::Lit(n, _) => *n,
+            ConstCap::Path(segs, sp) => {
+                if segs.len() >= 2 && segs.last().map(String::as_str) == Some("BYTES_LEN") {
+                    let head = &segs[..segs.len() - 1];
+                    let target_ty = self.resolve_named_or_qualified_type(head, None, *sp)?;
+                    let base = target_ty.strip_refinement();
+                    if !self.type_implements_trait("Bytes", &base) {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_TRAIT_NOT_SATISFIED",
+                                "E_TRAIT_NOT_SATISFIED.msg",
+                                &self.file,
+                                *sp,
+                            )
+                            .with_arg("ty", self.fmt_ty(&base))
+                            .with_arg("trait_name", "Bytes"),
+                        );
+                        return None;
+                    }
+                    let Some(wire) = self.static_wire_bytes_for_ty(&base) else {
+                        self.diags.push(
+                            Diagnostic::error_key(
+                                "E_INVALID_CAPACITY",
+                                "E_INVALID_CAPACITY.msg",
+                                &self.file,
+                                *sp,
+                            )
+                            .with_arg("kind", kind)
+                            .with_arg("cap", cap.to_string())
+                            .with_arg("max", max_cap.to_string()),
+                        );
+                        return None;
+                    };
+                    wire.max(1) as u128
+                } else {
+                    self.diags.push(
+                        Diagnostic::error_key(
+                            "E_INVALID_CAPACITY",
+                            "E_INVALID_CAPACITY.msg",
+                            &self.file,
+                            csp,
+                        )
+                        .with_arg("kind", kind)
+                        .with_arg("cap", cap.to_string())
+                        .with_arg("max", max_cap.to_string()),
+                    );
+                    return None;
+                }
+            }
+        };
+        if cap_val == 0 || cap_val > max_cap as u128 {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_INVALID_CAPACITY",
+                    "E_INVALID_CAPACITY.msg",
+                    &self.file,
+                    csp,
+                )
+                .with_arg("kind", kind)
+                .with_arg("cap", cap_val.to_string())
+                .with_arg("max", max_cap.to_string()),
+            );
+            return None;
+        }
+        Some(cap_val as usize)
+    }
+
+    /// 处理值路径 `T::BYTES_LEN` / `alias::T::BYTES_LEN` / `FixedStr<8>::BYTES_LEN` / `I64::BYTES_LEN`。
+    pub(crate) fn try_check_bytes_len_path_value(
+        &mut self,
+        expr_id: usize,
+        path: &[String],
+        type_args: &[PathArg],
+        span: Span,
+    ) -> Option<Option<(Ty, SliceRoots)>> {
+        if path.len() < 2 || path.last().map(String::as_str) != Some("BYTES_LEN") {
+            return None;
+        }
+        let head = &path[..path.len() - 1];
+        let target_ty = if !type_args.is_empty() && head.len() == 1 {
+            // 支持 `FixedStr<8>::BYTES_LEN` / `Array<I64, 4>::BYTES_LEN` / `Option<I64>::BYTES_LEN` 等泛型内置类型
+            match head[0].as_str() {
+                "FixedStr" => match type_args {
+                    [PathArg::ConstCap(c)] => {
+                        let n = self.resolve_const_cap(c, "FixedStr", crate::types::MAX_FIXED_STR_CAP)?;
+                        Ty::FixedStr(n)
+                    }
+                    _ => {
+                        self.emit_invalid_path_type_args("FixedStr", "FixedStr<N>", type_args.len(), span);
+                        return Some(None);
+                    }
+                },
+                "Array" => match type_args {
+                    [PathArg::Type(t), PathArg::ConstCap(c)] => {
+                        let et = self.resolve_type(t, span, true)?;
+                        let n = self.resolve_const_cap(c, "Array", crate::types::MAX_CONTAINER_CAP)?;
+                        Ty::Array(Box::new(et), n)
+                    }
+                    _ => {
+                        self.emit_invalid_path_type_args("Array", "Array<T, N>", type_args.len(), span);
+                        return Some(None);
+                    }
+                },
+                "RingBuf" => match type_args {
+                    [PathArg::Type(t), PathArg::ConstCap(c)] => {
+                        let et = self.resolve_type(t, span, true)?;
+                        let n = self.resolve_const_cap(c, "RingBuf", crate::types::MAX_CONTAINER_CAP)?;
+                        Ty::RingBuf(Box::new(et), n)
+                    }
+                    _ => {
+                        self.emit_invalid_path_type_args("RingBuf", "RingBuf<T, N>", type_args.len(), span);
+                        return Some(None);
+                    }
+                },
+                "Option" => match type_args {
+                    [PathArg::Type(t)] => Ty::Option(Box::new(self.resolve_type(t, span, true)?)),
+                    _ => {
+                        self.emit_invalid_path_type_args("Option", "Option<T>", type_args.len(), span);
+                        return Some(None);
+                    }
+                },
+                "Result" => match type_args {
+                    [PathArg::Type(o), PathArg::Type(e)] => Ty::Result(
+                        Box::new(self.resolve_type(o, span, true)?),
+                        Box::new(self.resolve_type(e, span, true)?),
+                    ),
+                    _ => {
+                        self.emit_invalid_path_type_args("Result", "Result<T, E>", type_args.len(), span);
+                        return Some(None);
+                    }
+                },
+                _ => {
+                    self.emit_invalid_path_type_args(&head[0], "no type arguments", type_args.len(), span);
+                    return Some(None);
+                }
+            }
+        } else {
+            let Some(ty) = self.resolve_named_or_qualified_type(head, None, span) else {
+                return Some(None);
+            };
+            ty
+        };
+        let base = target_ty.strip_refinement();
+        if !self.type_implements_trait("Bytes", &base) {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_TRAIT_NOT_SATISFIED",
+                    "E_TRAIT_NOT_SATISFIED.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("ty", self.fmt_ty(&base))
+                .with_arg("trait_name", "Bytes"),
+            );
+            return Some(None);
+        }
+        let Some(wire) = self.static_wire_bytes_for_ty(&base) else {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_TRAIT_NOT_SATISFIED",
+                    "E_TRAIT_NOT_SATISFIED.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("ty", self.fmt_ty(&base))
+                .with_arg("trait_name", "Bytes"),
+            );
+            return Some(None);
+        };
+        let n = wire.max(1) as i128;
+        self.info
+            .resolved_paths
+            .insert(expr_id, ResolvedPathTarget::TypeBytesLen(base));
+        self.info
+            .folded_consts
+            .insert(expr_id, FoldedConst::Int(IntWidth::U64, n));
+        Some(Some((
+            Ty::Int {
+                width: IntWidth::U64,
+                range: Some((n, n)),
+            },
+            vec![],
+        )))
+    }
+
+    /// 校验内建类型安全 `format("<tpl>", args...) -> Str` 并落盘 `FormatPlan`。
+    pub(crate) fn check_format_expr(
+        &mut self,
+        expr_id: usize,
+        args: &[Expr],
+        span: Span,
+        env: &HashMap<String, VarEntry>,
+        ctx: &CheckCtx<'_>,
+    ) -> Option<(Ty, SliceRoots)> {
+        let Some(first) = args.first() else {
+            self.diags.push(Diagnostic::error_key(
+                "E_FORMAT_NOT_LITERAL",
+                "E_FORMAT_NOT_LITERAL.msg",
+                &self.file,
+                span,
+            ));
+            return None;
+        };
+        let ExprKind::StrLit(ref tpl) = first.kind else {
+            // 仍检查首参以防漏报未定义符号
+            let _ = self.check_expr_borrowed(first, env, ctx, None);
+            self.diags.push(Diagnostic::error_key(
+                "E_FORMAT_NOT_LITERAL",
+                "E_FORMAT_NOT_LITERAL.msg",
+                &self.file,
+                first.span,
+            ));
+            return None;
+        };
+        let mut literals: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = tpl.chars().peekable();
+        let mut syntax_err: Option<String> = None;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '{' => match chars.peek().copied() {
+                    Some('{') => {
+                        chars.next();
+                        cur.push('{');
+                    }
+                    Some('}') => {
+                        chars.next();
+                        literals.push(std::mem::take(&mut cur));
+                    }
+                    Some(other) => {
+                        syntax_err = Some(format!(
+                            "only `{{}}`, `{{{{` and `}}}}` are supported in format template, found `{{{other}`"
+                        ));
+                        break;
+                    }
+                    None => {
+                        syntax_err = Some("unclosed `{` in format template".to_string());
+                        break;
+                    }
+                },
+                '}' => {
+                    if chars.peek().copied() == Some('}') {
+                        chars.next();
+                        cur.push('}');
+                    } else {
+                        syntax_err = Some("unmatched `}` in format template (use `}}` to escape)".to_string());
+                        break;
+                    }
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if let Some(detail) = syntax_err {
+            self.diags.push(
+                Diagnostic::error_key("E_FORMAT_SYNTAX", "E_FORMAT_SYNTAX.msg", &self.file, first.span)
+                    .with_arg("detail", detail),
+            );
+            return None;
+        }
+        literals.push(cur);
+        let placeholder_count = literals.len() - 1;
+        let value_args = &args[1..];
+        if value_args.len() != placeholder_count {
+            self.diags.push(
+                Diagnostic::error_key(
+                    "E_FORMAT_ARG_COUNT",
+                    "E_FORMAT_ARG_COUNT.msg",
+                    &self.file,
+                    span,
+                )
+                .with_arg("expected", placeholder_count.to_string())
+                .with_arg("found", value_args.len().to_string()),
+            );
+        }
+
+        let mut arg_modes = Vec::with_capacity(value_args.len());
+        let mut seq_ctx = ctx.clone();
+        for (idx, arg) in value_args.iter().enumerate() {
+            let arg_ctx = self.ctx_with_extra_exprs(&seq_ctx, env, &value_args[idx + 1..]);
+            let Some((aty, aroots)) = self.check_expr_borrowed(arg, env, &arg_ctx, None) else {
+                continue;
+            };
+            self.freeze_if_slice(&mut seq_ctx, &aty, &aroots);
+            let base = aty.strip_refinement();
+            let eff_ty = match &base {
+                Ty::StateView(skey) => Ty::StateBlock(skey.clone()),
+                other => other.clone(),
+            };
+            let tkey = eff_ty.target_type_key();
+            if let Some(im) = self.info.impls.get(&("Debug".to_string(), tkey)).cloned() {
+                if !im.is_derived {
+                    if let Some(mi) = im.methods.get("debug_str") {
+                        // 校验用户自定义 `impl Debug::debug_str` 的 reads/uses 约束
+                        for ek in &mi.effects {
+                            if !ctx.allowed_effects.contains(ek) {
+                                let eff_disp = self.display_key(ek);
+                                self.diags.push(
+                                    Diagnostic::error_key(
+                                        "E_EFFECT_VIOLATION",
+                                        "E_EFFECT_VIOLATION.transitive.msg",
+                                        &self.file,
+                                        arg.span,
+                                    )
+                                    .with_arg("caller", &ctx.fn_name)
+                                    .with_arg("callee", "Debug::debug_str")
+                                    .with_arg("effect", &eff_disp)
+                                    .with_expected_found(
+                                        format!("uses [..., {eff_disp}]"),
+                                        eff_disp.clone(),
+                                    )
+                                    .with_hint_key("E_EFFECT_VIOLATION.transitive.hint"),
+                                );
+                            }
+                        }
+                        arg_modes.push(FormatArgMode::CustomDebugCall {
+                            fn_key: mi.fn_key.clone(),
+                            target_ty: eff_ty,
+                        });
+                        continue;
+                    }
+                }
+                arg_modes.push(FormatArgMode::LayoutDisplay(eff_ty));
+                continue;
+            }
+            if self.type_implements_trait("Debug", &eff_ty) {
+                arg_modes.push(FormatArgMode::LayoutDisplay(eff_ty));
+            } else {
+                self.diags.push(
+                    Diagnostic::error_key(
+                        "E_FORMAT_ARG_TYPE",
+                        "E_FORMAT_ARG_TYPE.msg",
+                        &self.file,
+                        arg.span,
+                    )
+                    .with_arg("index", (idx + 1).to_string())
+                    .with_arg("ty", self.fmt_ty(&base)),
+                );
+            }
+        }
+
+        if arg_modes.len() == placeholder_count {
+            self.info
+                .format_plans
+                .insert(expr_id, FormatPlan { literals, args: arg_modes });
+        }
+        Some((Ty::Str, vec![]))
     }
 
     /// 预判点号调用 `receiver.method(...)` 是否为特征 `mut self` 方法或迭代消费方法（用于在检查接收者前选定借用模式）。
@@ -2305,16 +3362,27 @@ impl Checker {
             }
             if let Some(im) = self.info.impls.get(&(tk.clone(), tkey.clone())) {
                 if let Some(mi) = im.methods.get(method) {
-                    cands.push(TraitMethodCandidate::UserOrDerivedImpl {
-                        trait_key: tk.clone(),
-                        fn_key: mi.fn_key.clone(),
-                        receiver: mi.receiver,
-                        target_ty: base.clone(),
-                        params: mi.params.clone(),
-                        ret_ty: mi.ret_ty.clone(),
-                        reads: mi.reads.clone(),
-                        effects: mi.effects.clone(),
-                    });
+                    if im.is_derived {
+                        cands.push(TraitMethodCandidate::BuiltinAuto {
+                            trait_key: tk.clone(),
+                            method_name: method.to_string(),
+                            receiver: mi.receiver,
+                            target_ty: base.clone(),
+                            params: mi.params.clone(),
+                            ret_ty: mi.ret_ty.clone(),
+                        });
+                    } else {
+                        cands.push(TraitMethodCandidate::UserOrDerivedImpl {
+                            trait_key: tk.clone(),
+                            fn_key: mi.fn_key.clone(),
+                            receiver: mi.receiver,
+                            target_ty: base.clone(),
+                            params: mi.params.clone(),
+                            ret_ty: mi.ret_ty.clone(),
+                            reads: mi.reads.clone(),
+                            effects: mi.effects.clone(),
+                        });
+                    }
                     continue;
                 }
             }
@@ -2548,6 +3616,16 @@ impl Checker {
             if let Some(mi) = im.methods.get(method) {
                 if via_state_view && mi.receiver != ReceiverKind::RefSelf {
                     return None;
+                }
+                if im.is_derived {
+                    return Some(TraitMethodCandidate::BuiltinAuto {
+                        trait_key: trait_key.to_string(),
+                        method_name: method.to_string(),
+                        receiver: mi.receiver,
+                        target_ty: eff_ty,
+                        params: mi.params.clone(),
+                        ret_ty: mi.ret_ty.clone(),
+                    });
                 }
                 return Some(TraitMethodCandidate::UserOrDerivedImpl {
                     trait_key: trait_key.to_string(),

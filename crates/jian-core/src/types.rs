@@ -1686,6 +1686,22 @@ pub enum ResolvedMethodTarget {
     },
 }
 
+/// `format(...)` 单个实参的编译期降级策略。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatArgMode {
+    /// 内置可显示类型或 `@derive(Debug)`：走 `LayoutDebug (aux=1)` Display 模式（顶层 `Str`/`FixedStr` 去引号）。
+    LayoutDisplay(Ty),
+    /// 用户手写 `impl Debug`：直接调用其自定义 `debug_str(self) -> Str`。
+    CustomDebugCall { fn_key: String, target_ty: Ty },
+}
+
+/// `format(...)` 解析与校验后的编译期降级计划。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatPlan {
+    pub literals: Vec<String>,
+    pub args: Vec<FormatArgMode>,
+}
+
 /// 静态检查收集的完整语义表，供 `codegen` 零歧义消费。
 #[derive(Clone, Debug, Default)]
 pub struct TypeInfo {
@@ -1748,6 +1764,10 @@ pub struct TypeInfo {
     pub derived_traits: HashMap<String, BTreeSet<String>>,
     /// Step 3B：需要合成 `__iter_next_*` 函数的拥有型一等值迭代器注册表（按规范键有序）。
     pub owned_iter_types: BTreeMap<String, IterPipeKind>,
+    /// Step 3B：`format(...)` 按 `expr.id` 索引的模板分段与实参降级计划。
+    pub format_plans: HashMap<usize, FormatPlan>,
+    /// Step 3B：数组重复 `[init; CAP]` 经静态解析后的常量容量表（按 `expr.id` 索引）。
+    pub resolved_const_caps: HashMap<usize, usize>,
 }
 
 impl TypeInfo {
